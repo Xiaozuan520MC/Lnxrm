@@ -26,6 +26,7 @@
 #include <sys/acpi.h>
 #include <sys/klog.h>
 #include <console.h>
+#include <io.h> /* outb/inw — ACPI_ENABLE + SCI_EN */
 #include <mm/mm.h> /* vmm_map_kernel_page, PG_P/PG_W */
 
 /* ---- ACPI tables (ACPI spec; x86 is little-endian) ---- */
@@ -67,6 +68,15 @@ static u32 s_ioapic_base;      /* first IOAPIC MMIO address from the MADT */
  * Writing SLP_TYP=5 (S5) | SLP_EN here asks the platform to power off --
  * QEMU honours it and exits cleanly instead of resetting. */
 static u32 s_pm1a_cnt;
+static u32 s_smi_cmd;    /* FADT SMI_CMD, 0 when firmware needs no enable */
+static u8  s_acpi_enable; /* value to write to SMI_CMD to set SCI_EN */
+static u8  s_slp_typ = 5; /* S5 SLP_TYP from DSDT \_S5 (5 = common default) */
+static bool s_slp_typ_dsdt; /* true when s_slp_typ came from \_S5 */
+
+/* DSDT copy: \_S5 lives here.  64 KiB covers every DSDT seen in practice;
+ * a larger one only loses the lookup and keeps the default. */
+#define ACPI_MAX_DSDT 0x10000
+static u8 s_dsdt[ACPI_MAX_DSDT];
 
 static bool sum_ok(const void *p, u32 len)
 {
@@ -263,21 +273,30 @@ static void parse_madt(const struct sdt_hdr *madt)
 
 /* ---- FADT ("FACP"): Fixed ACPI Description Table ----------------------- */
 
-/* Only the fields we need: header + pm1a_cnt_blk.  rev 1 keeps pm1a_cnt_blk
- * as a u16 I/O port at offset 0x34; rev >= 2 moves it into a 12-byte GAS
- * structure at offset 0x64 whose address field is at +8. */
+/* Only the fields we need: header + PM1a_CNT_BLK.  The legacy field is a
+ * 32-bit I/O port at 0x40; rev >= 2 adds the X_PM1a_CNT_BLK GAS at 0xac
+ * (space_id at 0xac, address at 0xb0).  The old offsets here (0x34/0x64)
+ * were wrong by the whole v1 block: 0x34 is ACPI_ENABLE and 0x64 is
+ * FLUSH_SIZE, so power-off read a garbage port and silently halted. */
 struct fadt {
-    struct sdt_hdr h;
-    /* rev 1 fields we skip: facs(0x24), dsdt(0x28), model(0x2c),
-     * hw_rev(0x2d), pmi_tmr_blk(0x2e), ... */
-    u16 pm1a_cnt_blk_v1;   /* offset 0x34, valid when h.revision == 1 */
-    u8  _pad_v1[0x64 - 0x36];
-    /* rev 2+ GAS pm1a_cnt_blk: space_id(0x64), bit_width(0x65),
-     * bit_offset(0x66), access_size(0x67), reserved(0x68..0x6a),
-     * address(0x6b..0x72) */
-    u8  gas_space_id;      /* offset 0x64 */
-    u8  _gas_pad[3];
-    u64 gas_address;       /* offset 0x6b */
+    struct sdt_hdr h;                  /* 0x00..0x23 */
+    u8  _skip_24_27[4];                /* 0x24 FIRMWARE_CTRL */
+    u32 dsdt;                          /* 0x28: legacy DSDT address */
+    u8  _skip_2c_2f[0x30 - 0x2c];      /* 0x2c..0x2f */
+    u32 smi_cmd;                       /* 0x30: ACPI_ENABLE/DISABLE port */
+    u8  acpi_enable;                   /* 0x34 */
+    u8  acpi_disable;                  /* 0x35 */
+    u8  _skip_36_3f[0x40 - 0x36];      /* S4BIOS_REQ..PM1b_EVT_BLK */
+    u32 pm1a_cnt_blk;                  /* 0x40: legacy PM1a_CNT_BLK port */
+    u8  _skip_44_83[0x84 - 0x44];      /* PM1b_CNT_BLK..PM_TMR_LEN */
+    u64 x_firmware_ctrl;               /* 0x84 */
+    u64 x_dsdt;                        /* 0x8c: 64-bit DSDT address */
+    u8  _skip_94_ab[0xac - 0x94];      /* 0x94..0xab */
+    u8  gas_space_id;                  /* 0xac: X_PM1a_CNT_BLK space id */
+    u8  gas_bit_width;                 /* 0xad */
+    u8  gas_bit_offset;                /* 0xae */
+    u8  gas_access_size;               /* 0xaf */
+    u64 gas_address;                   /* 0xb0 */
 } __attribute__((packed));
 
 /* Walk XSDT/RSDT for the FADT and return its physical address, or 0. */
@@ -312,13 +331,89 @@ static u64 find_fadt(const struct rsdp *r)
 static void parse_fadt(void)
 {
     const struct fadt *f = (const struct fadt *)s_madt;
-    if (f->gas_space_id == 1 && f->gas_address) {
-        s_pm1a_cnt = (u32)f->gas_address;
-    } else if (f->pm1a_cnt_blk_v1) {
-        s_pm1a_cnt = f->pm1a_cnt_blk_v1;
-    } else {
-        s_pm1a_cnt = 0;
+    u32 len = f->h.length;
+
+    /* s_madt is reused for the MADT, so never read past the FADT's own
+     * length: a short rev-1 table would otherwise inherit MADT bytes as
+     * "GAS" fields and yield a garbage PM1a_CNT port. */
+    s_pm1a_cnt = 0;
+    if (len >= 0xb8 && f->gas_space_id == 1 && f->gas_address)
+        s_pm1a_cnt = (u32)f->gas_address;      /* X_PM1a_CNT_BLK GAS */
+    else if (len >= 0x44 && f->pm1a_cnt_blk)
+        s_pm1a_cnt = f->pm1a_cnt_blk;          /* legacy 0x40 port */
+
+    s_smi_cmd = (len >= 0x34) ? f->smi_cmd : 0;
+    s_acpi_enable = (len >= 0x35) ? f->acpi_enable : 0;
+
+    klogf(LOG_DEBUG, "[acpi] FADT rev %u: PM1a_CNT=%#x SMI_CMD=%#x ACPI_ENABLE=%#x\n",
+          f->h.revision, s_pm1a_cnt, s_smi_cmd, s_acpi_enable);
+}
+
+/* Copy and validate the DSDT at `pa`; returns its length or 0. */
+static u32 read_dsdt(u64 pa)
+{
+    if (!pa) return 0;
+    acpi_copy(pa, s_dsdt, sizeof(struct sdt_hdr));
+    const struct sdt_hdr *t = (const struct sdt_hdr *)s_dsdt;
+    if (!sig_is(t->sig, "DSDT")) return 0;
+    if (t->length < sizeof(struct sdt_hdr) || t->length > sizeof(s_dsdt))
+        return 0;
+    if (t->length > sizeof(struct sdt_hdr))
+        acpi_copy(pa + sizeof(struct sdt_hdr),
+                  s_dsdt + sizeof(struct sdt_hdr),
+                  t->length - (u32)sizeof(struct sdt_hdr));
+    if (!sum_ok(s_dsdt, t->length)) return 0;
+    return t->length;
+}
+
+/* Extract the first integer of DSDT \_S5 -- the SLP_TYP value for S5.
+ * AML shape: NameOp [RootChar] "_S5" PackageOp PkgLength NumElements
+ * <first element>, where the element is Zero/One/Byte/Word/DWord. */
+static u8 dsdt_s5_slp_typ(u32 len)
+{
+    for (u32 i = 0; i + 8 < len; i++) {
+        if (s_dsdt[i] != 0x08) continue;       /* NameOp */
+        u32 j = i + 1;
+        if (j < len && s_dsdt[j] == 0x5C) j++; /* RootChar '\' */
+        if (j + 3 >= len) continue;
+        if (s_dsdt[j] != '_' || s_dsdt[j + 1] != 'S' || s_dsdt[j + 2] != '5')
+            continue;
+        j += 4; /* NameSeg is four bytes: _S5 is padded to "_S5_" */
+        if (j >= len || s_dsdt[j] != 0x12) continue; /* PackageOp */
+        s_slp_typ_dsdt = true;
+        j++;
+        if (j >= len) continue;
+        /* PkgLength: low 6 bits plus (lead >> 6) extra bytes. */
+        j += 1 + (s_dsdt[j] >> 6);
+        if (j >= len) continue;
+        j++; /* NumElements */
+        if (j >= len) continue;
+        switch (s_dsdt[j]) {
+        case 0x00: return 0; /* ZeroOp */
+        case 0x01: return 1; /* OneOp */
+        case 0x0A: return j + 1 < len ? s_dsdt[j + 1] : 5;
+        case 0x0B: return j + 2 < len
+                          ? (u8)(s_dsdt[j + 1] | (s_dsdt[j + 2] << 8)) : 5;
+        case 0x0C: return j + 4 < len ? (u8)rd32(&s_dsdt[j + 1]) : 5;
+        default:   return 5;
+        }
     }
+    return 5;
+}
+
+static u8 parse_dsdt_s5(const struct fadt *f)
+{
+    u64 pa = 0;
+    if (f->h.length >= 0x94 && f->x_dsdt)
+        pa = f->x_dsdt;
+    else if (f->h.length >= 0x2c)
+        pa = f->dsdt;
+    s_slp_typ_dsdt = false;
+    u32 len = read_dsdt(pa);
+    u8 v = len ? dsdt_s5_slp_typ(len) : 5;
+    klogf(LOG_DEBUG, "[acpi] DSDT %u bytes, _S5 %s, SLP_TYP=%u\n",
+          len, s_slp_typ_dsdt ? "found" : "default", v);
+    return v;
 }
 
 void acpi_init(void)
@@ -343,8 +438,9 @@ void acpi_init(void)
     u64 fadt_pa = find_fadt(r);
     if (fadt_pa) {
         parse_fadt();
-        klogf(LOG_DEBUG, "[acpi] FADT @ %p: PM1a_CNT = %#x\n",
-              (void *)fadt_pa, s_pm1a_cnt);
+        s_slp_typ = parse_dsdt_s5((const struct fadt *)s_madt);
+        klogf(LOG_DEBUG, "[acpi] FADT @ %p: PM1a_CNT = %#x, S5 SLP_TYP = %u\n",
+              (void *)fadt_pa, s_pm1a_cnt, s_slp_typ);
     }
 }
 
@@ -352,6 +448,26 @@ void acpi_init(void)
 u32 acpi_pm1a_cnt(void)
 {
     return s_pm1a_cnt;
+}
+
+/* S5 SLP_TYP value from the DSDT \_S5 package (defaults to 5). */
+u8 acpi_slp_typ(void)
+{
+    return s_slp_typ;
+}
+
+/* Put the PM block into ACPI mode (SCI_EN, PM1a_CNT bit 0) when the FADT
+ * says which SMI_CMD value does it.  Firmware that boots with SCI_EN
+ * already set is left alone; QEMU starts with it clear. */
+void acpi_enable_pm(void)
+{
+    if (!s_pm1a_cnt || !s_smi_cmd || !s_acpi_enable)
+        return;
+    if (inw((u16)s_pm1a_cnt) & 1)
+        return;
+    outb((u16)s_smi_cmd, s_acpi_enable);
+    for (int i = 0; i < 100000 && !(inw((u16)s_pm1a_cnt) & 1); i++)
+        ;
 }
 
 u32 acpi_collect_ap_ids(u32 *ids, u32 max)

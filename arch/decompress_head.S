@@ -5,9 +5,14 @@
 ; inflate blob (kernel/lib/inflate.c, linked @0x200000, converted to a
 ; raw binary and embedded via incbin).
 ;
-; Entered from arch/setup.asm after it has switched to long mode and built
-; the temporary identity page tables (so 0x100000..0x400000 are directly
-; addressable).
+; Two entries:
+;   decompress_entry     -- 32-bit, at 0x100000 (GRUB's code32_start).
+;                           Stashes ESI at 0x6F00, builds temporary page
+;                           tables, switches to long mode, then jumps into
+;                           the 64-bit body.
+;   decompress_entry64   -- 64-bit, used by arch/setup.asm, which has
+;                           already switched to long mode and built the
+;                           same tables (0x100000..0x400000 addressable).
 ;
 ; bzImage payload layout (loaded at 0x100000 by setup.bin):
 ;   [0x100000,             _decompress_end)   this stub + embedded inflate
@@ -30,15 +35,69 @@
 ;   compressed_size      -- size of gzip data in bytes (baked at build time)
 ;   inflate_main         -- entry of the inflate blob (0x200000)
 
-BITS 64
+BITS 32
 
 section .text
 global decompress_entry
+global decompress_entry64
 
 extern _decompress_end
 extern compressed_size
 extern inflate_main_addr
 extern kernel_entry_addr
+
+; ---- 32-bit entry: GRUB `linux` jumps here (code32_start = 0x100000) ----
+; Entered in 32-bit protected mode with ESI = boot_params and paging off.
+decompress_entry:
+    cli
+    cld
+    mov [0x6F00], esi            ; boot_params handoff (same as _start32)
+
+    ; Temporary GDT at 0x63000.  It must live OUTSIDE the decompression
+    ; output range: _start64 reloads DS after inflate, and a GDT inside the
+    ; stub would have been overwritten by the kernel image by then.
+    mov dword [0x63000], 0
+    mov dword [0x63004], 0
+    mov dword [0x63008], 0x0000FFFF
+    mov dword [0x6300c], 0x00CF9A00    ; 0x08 32-bit code
+    mov dword [0x63010], 0x0000FFFF
+    mov dword [0x63014], 0x00CF9200    ; 0x10 data
+    mov dword [0x63018], 0
+    mov dword [0x6301c], 0x00209A00    ; 0x18 64-bit code
+    mov word  [0x63020], 0x1F
+    mov dword [0x63022], 0x63000
+    lgdt [0x63020]
+
+    ; PML4[0] -> PDPT[0] -> PD[0..2]: identity map 0..6 MiB, 2 MiB pages.
+    mov dword [0x60000], 0x61003
+    mov dword [0x60004], 0
+    mov dword [0x61000], 0x62003
+    mov dword [0x61004], 0
+    mov dword [0x62000], 0x00000083
+    mov dword [0x62004], 0
+    mov dword [0x62008], 0x00200083
+    mov dword [0x6200c], 0
+    mov dword [0x62010], 0x00400083
+    mov dword [0x62014], 0
+
+    mov eax, cr4
+    or  eax, 0x20                ; CR4.PAE
+    mov cr4, eax
+
+    mov eax, 0x60000
+    mov cr3, eax
+
+    mov ecx, 0xC0000080
+    rdmsr
+    or  eax, 0x900               ; EFER.LME | EFER.NXE
+    wrmsr
+
+    mov eax, cr0
+    or  eax, 0x80010000          ; CR0.PG | CR0.WP
+    and eax, ~0x60000000         ; clear CD|NW
+    mov cr0, eax
+
+    jmp 0x18:decompress_entry64  ; GDT[3] = 64-bit code
 
 section .rodata
 align 8
@@ -55,8 +114,15 @@ inflate_bin_size:
 ; ---- minimal COM1 (0x3F8) putchar for early debug ----------------------
 COM1 equ 0x3F8
 
+BITS 64
 section .text
-decompress_entry:
+decompress_entry64:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov fs, ax
+    mov gs, ax
     cli
     cld
 

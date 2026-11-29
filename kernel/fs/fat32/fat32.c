@@ -411,17 +411,44 @@ static void *fat_reject(struct fat_mount *m)
 static bool fat_bpb_ok(const u8 *bpb, const struct fat_mount *m,
                        const struct blkdev *dev)
 {
-    if (bpb[510] != 0x55 || bpb[511] != 0xAA ||
-        memcmp(&bpb[82], "FAT32", 5) != 0 ||
-        !bpb[13] || (bpb[13] & (bpb[13] - 1)) != 0)
+    /* Name a few nearby formats explicitly: "not FAT32" without saying
+     * which one it is leaves the operator guessing.  Only log when the
+     * sector identifies itself, so probing an ext2 volume (empty boot
+     * block) stays silent. */
+    if (memcmp(&bpb[3], "EXFAT   ", 8) == 0) {
+        kprintf("[fat32] %s: exFAT is not FAT32\n", dev->name);
         return false;
-
+    }
+    if (memcmp(&bpb[3], "NTFS    ", 8) == 0) {
+        kprintf("[fat32] %s: NTFS is not FAT32\n", dev->name);
+        return false;
+    }
+    if (bpb[510] != 0x55 || bpb[511] != 0xAA) return false;
+    if (memcmp(&bpb[82], "FAT32", 5) != 0) {
+        if (memcmp(&bpb[82], "FAT", 3) == 0)
+            kprintf("[fat32] %s: FAT12/16 is not FAT32\n", dev->name);
+        return false;
+    }
+    if (!bpb[13] || (bpb[13] & (bpb[13] - 1))) {
+        kprintf("[fat32] %s: cluster factor %u is not a power of two\n", dev->name,
+                bpb[13]);
+        return false;
+    }
     if (m->bytes_per_sector != dev->sector_size ||
-        m->bytes_per_sector != CACHE_SECTOR_SIZE ||
-        !m->sectors_per_cluster || !m->fatsz || !m->reserved_sectors ||
-        (m->num_fats != 1 && m->num_fats != 2) || m->root_cluster < 2 ||
-        (*(u16 *)&bpb[22] && bpb[13]))
+        m->bytes_per_sector != CACHE_SECTOR_SIZE) {
+        kprintf("[fat32] %s: BPB sector %u, device %u, driver %u -- refused\n", dev->name,
+                m->bytes_per_sector, dev->sector_size, CACHE_SECTOR_SIZE);
         return false;
+    }
+    if (!m->sectors_per_cluster || !m->fatsz || !m->reserved_sectors ||
+        (m->num_fats != 1 && m->num_fats != 2) || m->root_cluster < 2) {
+        kprintf("[fat32] %s: bad BPB geometry\n", dev->name);
+        return false;
+    }
+    if (*(u16 *)&bpb[22] && bpb[13]) {
+        kprintf("[fat32] %s: FAT16-style layout, not FAT32\n", dev->name);
+        return false;
+    }
 
     return true;
 }

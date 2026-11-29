@@ -10,7 +10,7 @@
 >
 > **S3 动态链接（2026-11-26 `0c14cc6`）+ S3.2 syscall 入口（2026-11-27）+ S3.3 sysretq 出口（2026-11-28）**：ktest 预期 **171 cases / 5339 checks [2 skipped]**——账是 S3.1 的 `0c14cc6` 加 4 例（`t_elf.c` 的 `test_elf_interp_path`/`test_elf_get_phdrs`/`test_elf_image_range` + `t_mmap.c` 的 `test_mmap_fixed`，167+4=171、checks +49），**S3.2 与 S3.3 零新增**（S3.2 只改 `t_syscall.c` 头注释；S3.3 只改 `arch/cpu.c`、`arch/entry64.S`、`kernel/sched/task.c` 与文档，ktest 一字未动）。**2026-11-27 `make smoke -j8` 实测：smoke 270/270、ktest 171 cases / 5339 checks [2 skipped] 三档 0 failed**（early 25/426、mm 18/462、late 128/4451）；S3.2 三档 `fsyntax-only` 与 `make all user mod`（KTEST=0/1）零警告，详见 GAP_ANALYSIS_DONE.md 末条。**2026-11-28 实测（S3.3 后）**：smoke **270/270**；ktest 两轮 171 cases / 5340 与 **171/5339 [2 skipped] 0 failed**（late 档 checks ±1 摆动为既有运行期条件波动，第 2 轮精确命中基线），详见 GAP_ANALYSIS_DONE.md 末条。
 >
-> **S3.5 gzip 启动解压（2026-11-28）**：`bzImage = setup.bin + decompress.bin + vmlinux.bin.gz`；解压 stub 在 `0x100000`，inflate 器在 `0x200000`，gzip 副本在 `0x300000`，解压回 `0x100000` 后跳 `_start64` 物理入口。构建链新增 `inflate.elf`/`decompress.elf` 与三个构建期烘焙的 `.S`；ktest/smoke 计数不变。
+> **S3.5 gzip 启动解压（2026-11-28）**：`bzImage = setup.bin + decompress.bin + vmlinux.bin.gz`；解压 stub 在 `0x100000`，inflate 器在 `0x200000`，gzip 副本在 `0x300000`，解压回 `0x100000` 后跳 `_start64` 物理入口。stub 双入口：`setup.asm` 走 64 位 `decompress_entry64`，GRUB `linux` 从 `0x100000` 的 32 位入口进并自切长模式（保存 `ESI→0x6F00`）。构建链新增 `inflate.elf`/`decompress.elf` 与三个构建期烘焙的 `.S`；ktest/smoke 计数不变。
 >
 > 编号 C1–C72 是稳定 ID（README 与代码注释有交叉引用），不重排；主体只收**仍然开放**的条目，已关闭的全部在 `GAP_ANALYSIS_DONE.md`（原第 6 节）。
 
@@ -33,7 +33,7 @@
 | 设备驱动 | 3 | PS/2 键鼠中断驱动、AHCI 中断 + DMA、多盘挂载分流（C49/C51）；**`ide.c` 已删、smoke 切 q35（2026-11-18）**，全仓只剩 AHCI 一条块设备栈；PCI 配置机制半修（C56） |
 | 文件系统 | 3 | **ext2 挂根（S2，完整读/写 + 目录/改名，`e2fsck -n` 为判据）** + FAT32（on-disk redo journal）+ 时间戳 LRU 块缓存 + 簇链步数预算；FAT 边界/挂载批次已收口（C28–C47，见 GAP_ANALYSIS_DONE.md）；ext2 无 journal（靠 `ext2_finish` 失败路径也 flush + 每轮 e2fsck 兜底）、不落 uid/gid |
 | 图形 / 显示 | 3 | 帧缓冲控制台 + 双缓冲 `fb_flip` + `CAP_FB`/归属两道门；无图元（暂不作为缺口） |
-| 用户态 | 3 | 16 个 ELF64（init 静态 ET_EXEC + 15 个动态 ET_DYN，`/lib/ld.so` + `/lib/libulib.so`）+ 自带 crt0/迷你 libc，mmap 三件套；**`/mod` ring3 驱动模块已就位（S1b）**；**S3 动态链接与共享库收口（2026-11-25）**：用户态 ldso（ET_DYN + PT_INTERP）、libulib.so、MAP_FIXED 0x10、auxv 6 对（+AT_BASE）；**S3.1 ET_DYN（PIE）+ AT_BASE 收口**：全部 ET_DYN 由内核选基址（elf_place）、AT_BASE 发布解释器 bias、ld.so 经 PT_PHDR 自恢 program bias、Eager 重定位 RELATIVE/GLOB_DAT/JUMP_SLOT/64、sysv hash；16 个 program 全部通过 execve 装载 |
+| 用户态 | 3 | 19 个 ELF64（init 静态 ET_EXEC + 18 个动态 ET_DYN，`/lib/ld.so` + `/lib/libulib.so`）+ 自带 crt0/迷你 libc，mmap 三件套；**`/mod` ring3 驱动模块已就位（S1b）**；**S3 动态链接与共享库收口（2026-11-25）**：用户态 ldso（ET_DYN + PT_INTERP）、libulib.so、MAP_FIXED 0x10、auxv 6 对（+AT_BASE）；**S3.1 ET_DYN（PIE）+ AT_BASE 收口**：全部 ET_DYN 由内核选基址（elf_place）、AT_BASE 发布解释器 bias、ld.so 经 PT_PHDR 自恢 program bias、Eager 重定位 RELATIVE/GLOB_DAT/JUMP_SLOT/64、sysv hash；19 个 program 全部通过 execve 装载 |
 | 安全模型 | 2 | `cred` + 3 能力位 + `setuid` 单向降权；NXE/WP/SMEP/SMAP + **W^X 已收口（2026-11-12）**；无 gid、RLIMIT、文件属主、KASLR、栈保护 |
 | 测试 | 3 | ktest **171/5339 [2 skipped]**（S3.1 `0c14cc6` 加 `t_elf` 三例 + `test_mmap_fixed` 共 4 例，167+4；S3.2 零新增；2026-11-27 `make smoke` 实测三档 0 failed，上一版 2026-11-24 为 167/5290、2026-11-19 为 162/4974）、smoke **270/270**（S2 换根后构成变、总数不变；最近实测 **2026-11-27**）、`--repeat 2` 连跑 487/487（2026-11-15，本轮未复跑）；无 CI、无宿主单测 |
 | 可观测性 | 3 | 串口日志、分阶段启动、`ps` 内存列、块缓存统计；**loglevel + 崩溃环 + backtrace 已收口（2026-11-15）**；无 `/proc` |

@@ -5,8 +5,10 @@
 ;   offset 0x1F1 setup_sects, 0x202 "HdrS", 0x200 entry point.
 ; Loaded by SeaBIOS/QEMU at 0x9000:0000, entered at 0x9000:0200.
 ; Job: enable A20 -> protected mode -> build temporary page tables ->
-;      activate long mode -> far jump to the decompression stub at 0x100000,
+;      activate long mode -> far jump to decompress_entry64 in the stub,
 ;      which inflates the gzip payload and enters _start64.
+;      (GRUB bypasses this file and enters the stub's 32-bit entry at
+;      code32_start = 0x100000 directly, which switches to long mode.)
 
 BITS 16
 ORG 0
@@ -32,7 +34,7 @@ kernel_version: dw kvstr - $$       ; offset of version string
 type_of_loader: db 0
 loadflags:      db 0x81             ; LOADED_HIGH | CAN_USE_HEAP
 setup_move_size: dw 0x8000
-code32_start:   dd 0x100000         ; payload load address
+code32_start:   dd 0x100000         ; payload load address / GRUB 32-bit stub entry
 ramdisk_image:  dd 0
 ramdisk_size:   dd 0
 bootsect_kludge: dd 0
@@ -562,7 +564,7 @@ pm_entry:
     mov DWORD [0x6F00], 0
 
 pm_jmp64:
-    jmp 0x18:0xF00DFACE             ; patched by build -> 0x100000 (decompress stub)
+    jmp 0x18:0xF00DFACE             ; patched by build -> decompress_entry64
 
 ; ------------------------------------------------------------------ data ---
 align 8

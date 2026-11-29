@@ -22,7 +22,7 @@
 - 运行队列是**尾插 FIFO/RR**（`enqueue_on` 追尾、`pick_next` 取头且读在 `runq_lock` 内，C4/C62）；重排 current 走 `runqueue_add_local()`；`sched_wake_task` 不得持 `runq_lock` 调 `runqueue_add`。
 - 信号只在 `iretq` 前带 ring-3 守卫处投递，一次一帧；**`current->tf` 只发布 ring-3 帧**；restorer 页是唯一 `exec=true` 的用户页。
 - `blk_io_read/write` 是全内核唯一调 `dev->read/write` 的地方（ktest-only 的 AHCI 中断自测除外）；驱动函数只在 `blk_drain_locked()` 持**该设备** `io_lock` 时执行，嵌套恒为「分区 → 父盘」；**FAT 区永不进块缓存**，一个扇区只走一条读写路，FAT 表只走三个 helper；**ext2 相反——每个字节都必须进块缓存**（挂载期也不许直读），写回缓存是 flush 前唯一的真相。
-- 路径路由只认**最长前缀 + 组件边界**，`ops`/`priv` 成对取自它；`vfs_close_file` 只减真有的引用；`vfs_umount` 不 free priv；`blk_register` 满槽大声拒绝且表不变。
+- 路径路由只认**最长前缀 + 组件边界**，`ops`/`priv` 成对取自它；`vfs_close_file` 只减真有的引用；`vfs_umount` 不 free priv；`/` 不可被 mount 覆盖或 umount 弹出；`blk_register` 满槽大声拒绝且表不变。
 - shm 是两条线一扇门：表项那份 file 引用**只由 `shm_unlink` 放**，故 `close_node` 恒在 unlink **之后**触发并无条件 `kfree(ent)`；`shm_unlink` 必须「锁内摘表 → **解锁** → `vfs_close_file`」，`kmalloc` 必须在锁外并**二次查表**（输者直接 `kfree`，不走 `vfs_close_file`）。
 - dipc 同一扇门的第二条：`dipc_destroy` **只摘表 + 解锁后放 entry 引用**（绝不 `-EBUSY`，park 中的 recv 靠自己的 fd pin 住），`dipc_close_node` 恰好一次里先 `pmm_free(ring_pa)` 再 `kfree(d)`（cache 的引用仍在，帧死于第二次释放）；**wake 恒在 `dipc_lock` 之外**且先取 `next` 再唤醒；`ring_take` 的 `rd` 只在两段拷贝**都成功**后推进（`EFAULT` 不消耗数据）；索引在帧内、越界由 `ring_check` 归零。
 - AHCI 的写都以 `0xE7` CACHE FLUSH 收尾——`ahciBlkWrite` 每次 `blk_io_write` 请求发一次；失败打印 `[ahci] FLUSH CACHE (E7) failed …` 但**不改写写的结果**（盘已收下扇区，flush 失败不把一次完成的写变成失败；`ahciFlushCache` 注释写明了这个取舍，port 探针 1/3 也拿 0xE7 验非数据路径）。`ide.c` 已删，全仓只剩这一处块设备写。

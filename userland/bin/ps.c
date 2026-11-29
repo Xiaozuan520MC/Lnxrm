@@ -65,7 +65,7 @@ int main(int argc, char **argv)
     /* MEM/PEAK (T-032): KiB of user pages the kernel mapped for the task,
      * and the largest it has ever held.  Idle shows 0/0 -- it owns no user
      * space at all. */
-    xputs("  PID PPID  CPU STATE      KIND  UID   MEM  PEAK NAME\n");
+    xputs("  PID PPID  CPU STATE      KIND  UID    MEM   PEAK NAME\n");
     for (long i = 0; i < n; i++) {
         pad_i(procs[i].pid, 5);
         putc_(' ');

@@ -60,6 +60,14 @@ u32 acpi_ioapic_base(void);
  * QEMU honours it and exits cleanly instead of resetting. */
 u32 acpi_pm1a_cnt(void);
 
+/* Enter ACPI mode (SCI_EN) through the FADT's SMI_CMD when firmware asks
+ * for it; a no-op when SCI_EN is already set or the fields are absent. */
+void acpi_enable_pm(void);
+
+/* SLP_TYP value for S5, read from the DSDT \_S5 package (5 when the table
+ * is missing or unparseable).  Write (slp_typ << 10) then set SLP_EN. */
+u8 acpi_slp_typ(void);
+
 #ifdef __cplusplus
 }
 #endif

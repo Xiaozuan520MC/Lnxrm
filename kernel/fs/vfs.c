@@ -117,9 +117,8 @@ static int register_mount(struct fs_ops *ops, void *priv, const char *prefix)
     return 0;
 }
 
-/* Publish {ops, priv} under `prefix`.  There is no mount(2): mounting stays
- * a kernel decision (the disk probe and the home-volume walk make it), and
- * this is the one entry point they share so that a second mount point
+/* Publish {ops, priv} under `prefix`.  The boot probe, the home-volume walk
+ * and mount(58) share this one entry point so that a second mount point
  * cannot be wired up in a way umount() then cannot undo (C47). */
 int vfs_mount_fs(struct fs_ops *ops, void *priv, const char *prefix)
 { return register_mount(ops, priv, prefix); }
@@ -1124,6 +1123,52 @@ static int mounts_active(void)
     return n;
 }
 
+/* mount(58) core: resolve `devname` in the block registry and probe ONLY
+ * ext2/FAT32 on that exact device.  It never walks partitions and never
+ * falls back to another volume: "the disk has a partition table" is not a
+ * reason to mount one of its partitions behind the caller's back.  All
+ * refusal checks run before the probe, so a rejected mount changes neither
+ * the namespace nor the registry.  "/" is the boot root -- mount will not
+ * replace it, and umount will not remove it. */
+int vfs_mount_dev(const char *devname, const char *prefix)
+{
+    if (!devname || !devname[0] || !prefix || prefix[0] != '/') return LNXRM_EINVAL;
+    if (prefix[1] == 0) return LNXRM_EINVAL;
+
+    size_t plen = strlen(prefix);
+    if (plen >= sizeof(mounts[0].prefix)) return LNXRM_ENAMETOOLONG;
+    if (prefix[plen - 1] == '/') return LNXRM_EINVAL;
+    if (prefix_taken(prefix)) return LNXRM_EEXIST;
+    if (mounts_active() >= MAX_MOUNTS) return LNXRM_ENOSPC;
+
+    struct blkdev *bd = NULL;
+    for (int i = 0; i < blk_count; i++) {
+        if (!strcmp(blk_list[i]->name, devname)) {
+            bd = blk_list[i];
+            break;
+        }
+    }
+    if (!bd) return LNXRM_ENOENT;
+
+    blk_cache_flush(bd);
+    void *priv = ext2_mount(bd);
+    struct fs_ops *ops = &ext2_ops;
+    if (!priv) {
+        priv = fat_mount(bd);
+        ops = &fat32_ops;
+    }
+    if (!priv) {
+        kprintf("[vfs] mount %s at %s refused: not ext2/FAT32\n", devname, prefix);
+        return LNXRM_EINVAL;
+    }
+
+    int rc = register_mount(ops, priv, prefix);
+    if (rc == 0)
+        kprintf("[vfs] %s mounted at %s (device %s, explicit)\n",
+                ops == &ext2_ops ? "ext2" : "FAT32", prefix, devname);
+    return rc;
+}
+
 /* Does this volume carry the program the kernel spawns as pid 1?  Asked by
  * a direct lookup, not by mounting the candidate at "/" and looking there:
  * that would put a data disk in the root slot first and displace it
@@ -1159,10 +1204,10 @@ static const char *home_volume(bool has_init)
 
 /* Find the first volume on `bd` that can be mounted -- whole disk first
  * (the shipped image is a superfloppy), then each MBR partition -- WITHOUT
- * mounting it.  Partitions are published as devices on the way (C28), so
- * diskinfo sees every one of them whether or not this volume is the one
- * that gets used.  `whole`/`part` say where the answer came from, for the
- * mount line. */
+ * mounting it.  Every non-extended partition is published as a device
+ * before any probe runs (C28), so diskinfo sees the full MBR list whether
+ * or not a volume can be mounted.  `whole`/`part` say where the answer came
+ * from, for the mount line. */
 static int find_volume(struct blkdev *bd, struct fs_ops **ops, void **priv,
                        bool *whole, int *part)
 {
@@ -1199,11 +1244,39 @@ static int find_volume(struct blkdev *bd, struct fs_ops **ops, void **priv,
         return 0;
     }
 
-    /* 2. Check for MBR partition table */
-    kprintf("[vfs] trying MBR partition table...\n");
+    /* 2. Partition table.  A GPT disk carries a protective MBR whose only
+     * 0xEE entry covers the whole disk; publishing that entry would register
+     * a "partition" containing the GPT header, not a filesystem.  Parse the
+     * GPT array first and use it in place of the MBR table. */
+    kprintf("[vfs] trying MBR/GPT partition table...\n");
     struct mbr_info mbr;
+    struct mbr_info gpt;
+    bool have_table = false;
     if (mbr_parse(bd, &mbr) == 0 && mbr.part_count > 0) {
-        kprintf("[vfs] MBR detected, %d partitions\n", mbr.part_count);
+        have_table = true;
+        bool protective = false;
+        for (int i = 0; i < mbr.part_count; i++)
+            if (mbr.parts[i].type == PART_TYPE_GPT_PROTECTIVE) protective = true;
+
+        if (protective) {
+            if (gpt_parse(bd, &gpt) == 0 && gpt.part_count > 0) {
+                mbr = gpt;
+                kprintf("[vfs] GPT detected, %d partitions\n", mbr.part_count);
+            } else {
+                kprintf("[vfs] protective MBR but no usable GPT header\n");
+            }
+        } else {
+            kprintf("[vfs] MBR detected, %d partitions\n", mbr.part_count);
+        }
+    }
+    if (have_table) {
+
+        /* Phase 1: publish every non-extended partition before probing any
+         * of them.  Registration used to share the probe loop and stop at
+         * the first mountable partition, leaving every later partition
+         * invisible to diskinfo even though the MBR listed it. */
+        struct blkdev *part_devs[MBR_MAX_PARTITIONS];
+        for (int i = 0; i < MBR_MAX_PARTITIONS; i++) part_devs[i] = NULL;
 
         for (int i = 0; i < mbr.part_count; i++) {
             if (mbr.parts[i].type == PART_TYPE_NONE) continue;
@@ -1232,48 +1305,51 @@ static int find_volume(struct blkdev *bd, struct fs_ops **ops, void **priv,
                     kfree(part_dev);
                     continue;
                 }
-                /* From here on the registry owns it -- it must outlive a
-                 * failed mount attempt, or diskinfo would be publishing a
-                 * pointer this loop then freed.  Ownership moves to the
-                 * mount only when fat_mount() succeeds, and even then it
-                 * stays in the table. */
-
-                void *pm = NULL;
-
-                /* Try ext2 and FAT32 regardless of the partition's *type
-                 * byte*.  That byte is a label written by whatever formatted
-                 * the disk and it lies routinely: Windows puts FAT32 in 0x06
-                 * as often as 0x0B, a GPT protective MBR stamps 0xEE over a
-                 * perfectly good FAT32 partition, and hand-built/USB images
-                 * carry whatever the tool felt like.  Restricting to
-                 * 0x0B/0x0C meant a mountable disk was rejected on a
-                 * formality.  What actually decides which filesystem is on
-                 * the partition is the probe itself: ext2_mount() reads the
-                 * superblock magic at byte 1024, fat_mount() reads the boot
-                 * sector and checks the geometry -- so a Linux or NTFS
-                 * partition fails there in one sector read instead of by
-                 * name. */
-                kprintf("[vfs]   trying ext2 on partition %d...\n", i);
-                pm = ext2_mount(part_dev);
-                if (pm) {
-                    *ops = &ext2_ops;
-                    *priv = pm;
-                    *whole = false;
-                    *part = i;
-                    return 0;
-                }
-                kprintf("[vfs]   trying FAT32 on partition %d...\n", i);
-                pm = fat_mount(part_dev);
-                if (pm) {
-                    *ops = &fat32_ops;
-                    *priv = pm;
-                    *whole = false;
-                    *part = i;
-                    return 0;
-                }
+                /* The registry owns it from here: a failed probe in phase 2
+                 * must not free a pointer diskinfo is publishing. */
+                part_devs[i] = part_dev;
                 continue;
             }
             kfree(part_dev);
+        }
+
+        /* Phase 2: walk the published partitions in MBR order and mount the
+         * first volume that answers.  Registration is already complete, so
+         * partitions after the winner stay visible to diskinfo/ldisk. */
+        for (int i = 0; i < mbr.part_count; i++) {
+            struct blkdev *part_dev = part_devs[i];
+            if (!part_dev) continue;
+
+            /* Try ext2 and FAT32 regardless of the partition's *type byte*.
+             * That byte is a label written by whatever formatted the disk
+             * and it lies routinely: Windows puts FAT32 in 0x06 as often as
+             * 0x0B, a GPT protective MBR stamps 0xEE over a perfectly good
+             * FAT32 partition, and hand-built/USB images carry whatever the
+             * tool felt like.  Restricting to 0x0B/0x0C meant a mountable
+             * disk was rejected on a formality.  What actually decides which
+             * filesystem is on the partition is the probe itself:
+             * ext2_mount() reads the superblock magic at byte 1024,
+             * fat_mount() reads the boot sector and checks the geometry --
+             * so a Linux or NTFS partition fails there in one sector read
+             * instead of by name. */
+            kprintf("[vfs]   trying ext2 on partition %d...\n", i);
+            void *pm = ext2_mount(part_dev);
+            if (pm) {
+                *ops = &ext2_ops;
+                *priv = pm;
+                *whole = false;
+                *part = i;
+                return 0;
+            }
+            kprintf("[vfs]   trying FAT32 on partition %d...\n", i);
+            pm = fat_mount(part_dev);
+            if (pm) {
+                *ops = &fat32_ops;
+                *priv = pm;
+                *whole = false;
+                *part = i;
+                return 0;
+            }
         }
     }
 

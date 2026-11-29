@@ -34,9 +34,10 @@ SECTIONS
         *(.data .data.*)
     }
 
-    /* _decompress_end 必须对齐到 512 字节，与 decompress.bin 的
-     * objcopy 填充一致，这样 stub 从 _decompress_end 读取的 gzip
-     * 数据才与 bzImage 中紧随其后的 vmlinux.bin.gz 对齐。 */
+    /* _decompress_end must be 512-byte aligned to match the padding the
+     * Makefile applies to decompress.bin, so the gzip data the stub reads
+     * at _decompress_end is exactly the vmlinux.bin.gz that cat appended
+     * to bzImage right after decompress.bin. */
     _decompress_end = ALIGN(512);
     decompress_size = _decompress_end - DECOMPRESS_BASE;
 

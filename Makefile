@@ -10,7 +10,6 @@ PYTHON3 := python3
 BUILD   := build
 ARCHDIR := arch
 
-# Root directory for `make install` (mirrors the ext2 root layout).
 INSTALL_DIR ?= $(BUILD)/install
 
 ISO_TREE := $(BUILD)/iso
@@ -149,11 +148,11 @@ $(BUILD)/vmlinux.bin: $(BUILD)/vmlinux.elf
 	@printf "  OBJCOPY $(SHORT)\n"
 	@$(OBJCOPY) -O binary $< $@
 	
-$(BUILD)/setup.bin: $(ARCHDIR)/setup.asm | $(BUILD)
+$(BUILD)/setup.bin: $(ARCHDIR)/setup.asm $(BUILD)/decompress.elf | $(BUILD)
 	@printf "  NASM    $(SHORT)\n"
 	@$(NASM) -f bin -o $@ $<
 	@python3 -c "d=open('$@','rb').read();pad=(2048-len(d)%2048)%2048;open('$@','wb').write(d+b'\x00'*pad)"
-	@$(PYTHON3) scripts/patch_setup_jmp.py $@
+	@$(PYTHON3) scripts/patch_setup_jmp.py $@ 0x$$(nm $(BUILD)/decompress.elf | awk '/ T decompress_entry64$$/{print $$1}')
 
 $(BUILD)/inflate.o: kernel/lib/inflate.c | $(OBJDIR)
 	@mkdir -p $(dir $@)
@@ -212,6 +211,7 @@ $(BUILD)/vmlinux.bin.gz: $(BUILD)/vmlinux.bin | $(BUILD)
 
 $(BUILD)/bzImage: $(BUILD)/setup.bin $(BUILD)/decompress.bin $(BUILD)/vmlinux.bin.gz
 	@printf "  BZIMAGE $(SHORT)\n"
+	@$(PYTHON3) scripts/check_decompress.py $(BUILD)/vmlinux.bin $(BUILD)/vmlinux.bin.gz
 	@cat $(BUILD)/setup.bin $(BUILD)/decompress.bin $(BUILD)/vmlinux.bin.gz > $@
 	@$(PYTHON3) scripts/patch_bzimage.py $@ $$(stat -c%s $(BUILD)/setup.bin)
 	@printf "  SIZE    %s bytes\n" $$(stat -c%s $@)

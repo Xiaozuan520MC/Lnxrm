@@ -158,6 +158,34 @@ static void t_pids(void)
     say("getppid.gt0", ppid > 0);
 }
 
+/* ---- hello demo (merged from the former /bin/hello) ----
+ * Fork + sleep + exit-status + brk growth, with the results printed as
+ * tags so the out-of-tree checker sees them like any other test. */
+static void t_hello(void)
+{
+    int st = 0;
+    long got;
+
+    xputs("hello from userland!\n");
+    say("hello.pid", kgetpid());
+
+    long pid = kfork();
+    if (pid == 0) {
+        xputs("hello.child=");
+        xprinti(kgetpid());
+        xputs("\n");
+        ksleep_ms(200, 0);
+        kexit(7);
+    }
+    got = kwaitpid(pid, &st, 0);
+    say("hello.wait", got == pid);
+    say("hello.status", st); /* 7 */
+
+    char *old = (char *)kbrk(0);
+    char *nw = (char *)kbrk((long)old + 8192);
+    say("hello.brk.grow", (long)nw - (long)old);
+}
+
 /* ---- 2 open, 4 lseek, 0 read, 3 close ---- */
 static void t_open_seek_read(void)
 {
@@ -1443,6 +1471,7 @@ int main(int argc, char **argv)
     }
     t_uname();
     t_pids();
+    t_hello();
     t_open_seek_read();
     t_write();
     t_brk();

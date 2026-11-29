@@ -192,11 +192,14 @@ int mbr_get_partition(struct mbr_info *mbr, int index, struct blkdev *out_dev,
     pd->start_lba = mbr->parts[index].lba_first;
     pd->size_sectors = mbr->parts[index].sectors_count;
 
-    /* Build name manually since kernel doesn't have snprintf */
+    /* Build name manually since kernel doesn't have snprintf.  The suffix is
+     * decimal: partition 9 is "sda10", not "sda:". */
     int nlen = 0;
     const char *src = parent->name;
     while (*src && nlen < 12) pd->name[nlen++] = *src++;
-    pd->name[nlen++] = '0' + index + 1;
+    int partno = index + 1;
+    if (partno >= 10) pd->name[nlen++] = (char)('0' + partno / 10);
+    pd->name[nlen++] = (char)('0' + partno % 10);
     pd->name[nlen] = 0;
 
     out_dev->name = pd->name;
@@ -244,7 +247,123 @@ const char *mbr_type_name(u8 type)
         return "Linux (ext2/3/4)";
     case PART_TYPE_LINUX_SWAP:
         return "Linux Swap";
+    case PART_TYPE_GPT_PROTECTIVE:
+        return "GPT";
     default:
         return "Unknown";
     }
+}
+
+/* Read the first 128 bytes of GPT entry `index`.  That prefix carries the
+ * type GUID and the first/last LBA; an entry can straddle a 512-byte sector
+ * when a tool uses a larger entry size, so the tail is read too. */
+static bool gpt_read_entry(struct blkdev *dev, u64 array_lba, u32 entry_size,
+                           u32 index, u8 *out)
+{
+    u64 off = (u64)index * entry_size;
+    u64 lba = array_lba + off / CACHE_SECTOR_SIZE;
+    u32 in = (u32)(off % CACHE_SECTOR_SIZE);
+    u8 sec[2 * CACHE_SECTOR_SIZE];
+
+    if (lba >= dev->num_sectors) return false;
+    if (blk_io_read(dev, lba, 1, sec)) return false;
+    if (in + 128 > CACHE_SECTOR_SIZE) {
+        if (lba + 1 >= dev->num_sectors ||
+            blk_io_read(dev, lba + 1, 1, sec + CACHE_SECTOR_SIZE))
+            return false;
+    }
+    memcpy(out, sec + in, 128);
+    return true;
+}
+
+/* Parse the GPT entry array behind a protective MBR (type 0xEE).  The MBR's
+ * 0xEE placeholder is not a filesystem and must never be registered, so
+ * find_volume() calls this before any partition is published.  The 32-bit
+ * LBA cap is the existing blkdev/struct mbr_info contract; a partition above
+ * it is reported and skipped rather than wrapped. */
+int gpt_parse(struct blkdev *dev, struct mbr_info *out)
+{
+    u8 hdr[512];
+
+    memset(out, 0, sizeof(*out));
+    out->dev = dev;
+    out->boot_ind = -1;
+    out->total_sectors = dev->num_sectors;
+
+    if (dev->sector_size != CACHE_SECTOR_SIZE) {
+        kprintf("[gpt] %u-byte sectors are not supported\n", dev->sector_size);
+        return LNXRM_EFAIL;
+    }
+    if (blk_io_read(dev, 1, 1, hdr)) {
+        kprintf("[gpt] failed to read header at LBA 1\n");
+        return LNXRM_EFAIL;
+    }
+    if (memcmp(hdr, "EFI PART", 8) != 0) {
+        kprintf("[gpt] no EFI PART signature at LBA 1\n");
+        return LNXRM_EFAIL;
+    }
+
+    u32 header_size = *(u32 *)&hdr[12];
+    u64 array_lba = *(u64 *)&hdr[72];
+    u32 entry_count = *(u32 *)&hdr[80];
+    u32 entry_size = *(u32 *)&hdr[84];
+
+    if (header_size < 92 || header_size > 512 || entry_size < 128 ||
+        (entry_size & 7) || entry_count == 0) {
+        kprintf("[gpt] bad header geometry (hdr=%u entry=%u count=%u)\n",
+                header_size, entry_size, entry_count);
+        return LNXRM_EFAIL;
+    }
+    u64 array_sectors = ((u64)entry_count * entry_size + 511) / 512;
+    if (array_lba < 2 || array_lba + array_sectors > dev->num_sectors) {
+        kprintf("[gpt] entry array LBA %llu (+%llu) is outside the disk\n",
+                array_lba, array_sectors);
+        return LNXRM_EFAIL;
+    }
+
+    u32 scan = entry_count < MBR_MAX_PARTITIONS ? entry_count : MBR_MAX_PARTITIONS;
+    kprintf("[gpt] header OK: %u entries x %u B at LBA %llu (scanning %u)\n",
+            entry_count, entry_size, array_lba, scan);
+
+    for (u32 i = 0; i < scan; i++) {
+        u8 e[128];
+        if (!gpt_read_entry(dev, array_lba, entry_size, i, e)) {
+            kprintf("[gpt] entry %u unreadable -- stop\n", i);
+            break;
+        }
+
+        bool empty = true;
+        for (int j = 0; j < 16; j++) {
+            if (e[j]) {
+                empty = false;
+                break;
+            }
+        }
+        if (empty) continue;
+
+        u64 first = *(u64 *)&e[32];
+        u64 last = *(u64 *)&e[40];
+        if (first == 0 || last < first || last >= dev->num_sectors) {
+            kprintf("[gpt] entry %u: invalid LBA range %llu..%llu -- dropped\n", i, first,
+                    last);
+            continue;
+        }
+        u64 count = last - first + 1;
+        if (first > 0xFFFFFFFFULL || count > 0xFFFFFFFFULL) {
+            kprintf("[gpt] entry %u: LBA range beyond 32 bits -- dropped\n", i);
+            continue;
+        }
+
+        if (out->part_count >= MBR_MAX_PARTITIONS) break;
+        out->parts[out->part_count].type = PART_TYPE_GPT_PROTECTIVE;
+        out->parts[out->part_count].lba_first = (u32)first;
+        out->parts[out->part_count].sectors_count = (u32)count;
+        out->parts[out->part_count].is_extended = false;
+        kprintf("[gpt] partition %u: lba=%llu sectors=%llu (%llu MB)\n", i, first, count,
+                count / 2048);
+        out->part_count++;
+    }
+
+    kprintf("[gpt] found %d partition(s)\n", out->part_count);
+    return out->part_count > 0 ? 0 : LNXRM_EFAIL;
 }

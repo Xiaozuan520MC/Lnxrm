@@ -54,7 +54,7 @@ enum lnxrm_syscall_number {
 };
 
 #define LNXRM_SYSCALL_FIRST 0
-#define LNXRM_SYSCALL_LAST  57
+#define LNXRM_SYSCALL_LAST  59
 
 /* arch_prctl(56) codes -- S3.4 TLS.  Values are Linux's own
  * (arch/x86/include/uapi/asm/prctl.h) so a ported test can compare them

@@ -83,6 +83,15 @@
  * only reader of IA32_KERNEL_GS_BASE, which is why ARCH_SET_GS does not
  * touch IA32_GS_BASE at all -- see h_arch_prctl().
  *
+ * mount/umount took 58/59 (2026-11-29): explicit namespace control.  Arity is
+ * two (mount(device, dir)) and one (umount(dir)); both name USER strings in
+ * the ordinary rdi/rsi positions.  mount() resolves the device against the
+ * block registry and probes ONLY ext2/FAT32 on that exact device -- it never
+ * walks partitions or falls back to another filesystem, so an unsupported
+ * volume is refused instead of mounted by accident.  Both carry GATE_ADMIN:
+ * changing what every path resolves through is administrative.  "/" is the
+ * boot root: umount refuses it, and mount refuses to replace it.
+ *
  * shutdown took 57 (2026-11-28, S4.0): halt / power off / reset.  Arity is
  * one -- shutdown(cmd) with cmd one of LNXRM_RB_HALT / LNXRM_RB_REBOOT /
  * LNXRM_RB_POWER_OFF from lnxrm_abi.h.  It carries GATE_ADMIN: halting,
@@ -160,3 +169,5 @@ LNXRM_SYS(dipc_recv, 54)
 LNXRM_SYS(dipc_send, 55)
 LNXRM_SYS(arch_prctl, 56)
 LNXRM_SYS(shutdown, 57)
+LNXRM_SYS(mount, 58)
+LNXRM_SYS(umount, 59)

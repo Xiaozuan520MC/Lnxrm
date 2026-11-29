@@ -1000,23 +1000,45 @@ static void machine_power_off(void)
         /* SLP_TYP = 5 (S5/soft off) at bits 10..12, SLP_EN = 1 at bit 13.
          * The high word must be the SLPTYP value; QEMU reads this and
          * exits with status 0 instead of resetting. */
-        u16 val = (u16)((5 << 10) | (1u << 13));
-        outw(port, val);
+        acpi_enable_pm();
+        u8 typ = acpi_slp_typ() & 7;
+        u16 cur = inw(port);
+        u16 val = (u16)((cur & ~(0x7u << 10)) | ((u16)typ << 10));
+        kprintf("[sys] shutdown: PM1a_CNT=%#x SLP_TYP=%u SCI_EN=%u\n",
+                port, typ, cur & 1);
+        outw(port, val);                     /* SLP_TYP, SLP_EN=0 */
+        outw(port, (u16)(val | (1u << 13))); /* then SLP_EN */
         /* If the platform did not take it, nothing else to try: halt. */
+    } else {
+        kprintf("[sys] shutdown: no ACPI PM1a_CNT, halting\n");
     }
     for (;;) __asm__ volatile("cli; hlt");
+}
+
+/* ~10 ms of I/O-port reads: lets a reset command take effect before the
+ * next (stronger) door fires. */
+static void reset_delay(void)
+{
+    for (int i = 0; i < 10000; i++)
+        (void)inb(0x80);
 }
 
 static void machine_reset(void)
 {
     kprintf("[sys] shutdown: reboot\n");
-    /* Two reset doors, in the order the hardware offers them: 0x64/0xFE
-     * pulses the 8042 keyboard controller's reset line (QEMU and anything
-     * AT-compatible answers it), then 0xCF9 = 0x02 asks the chipset for a
-     * soft reset (the port a box with no 8042 actually has).  If NEITHER
-     * answers, the CPU stops with interrupts off rather than returning. */
+    /* Warm reset first: wait for the 8042 input buffer (a full one drops
+     * the command), pulse 0xFE, and give the controller time to act.
+     * Without that gap the 0xCF9 hard reset below wins the race, which on
+     * real boards can look like a power-off + power-on instead of a
+     * reboot.  0x02 is the soft reset; 0x06 (SYS_RST|RST_CPU) is the last
+     * door for boards with no 8042. */
+    for (int i = 0; i < 100000 && (inb(0x64) & 0x02); i++)
+        ;
     outb(0x64, 0xFE);
+    reset_delay();
     outb(0xCF9, 0x02);
+    reset_delay();
+    outb(0xCF9, 0x06);
     for (;;) __asm__ volatile("cli; hlt");
 }
 
@@ -1044,6 +1066,25 @@ static long h_getcwd(struct intr_frame *f, u64 a3)
 static long h_reboot(struct intr_frame *f, u64 a3) { return sys_shutdown(LNXRM_RB_REBOOT); }
 /* shutdown(57): gate already passed, just dispatch on the command in rdi. */
 static long h_shutdown(struct intr_frame *f, u64 a3) { return sys_shutdown((int)f->rdi); }
+/* mount(58)/umount(59): both names arrive as USER addresses.  mount is
+ * (device, dir) in rdi/rsi; umount is (dir) in rdi.  The table row owns the
+ * CAP_SYS_ADMIN gate.  "/" is the boot root: vfs_mount_dev() refuses to
+ * replace it, and the check here keeps umount from detaching it. */
+static long h_mount(struct intr_frame *f, u64 a3)
+{
+    char dev[32];
+    char dir[128];
+    if (copy_user_str(dev, f->rdi, sizeof(dev)) != 0) return LNXRM_EFAULT;
+    if (copy_user_str(dir, f->rsi, sizeof(dir)) != 0) return LNXRM_EFAULT;
+    return vfs_mount_dev(dev, dir);
+}
+static long h_umount(struct intr_frame *f, u64 a3)
+{
+    char dir[128];
+    if (copy_user_str(dir, f->rdi, sizeof(dir)) != 0) return LNXRM_EFAULT;
+    if (strcmp(dir, "/") == 0) return LNXRM_EINVAL;
+    return vfs_umount(dir);
+}
 
 /* shm_open(51) / shm_unlink(52): the name arrives as a USER address, so it
  * is copied out here exactly as open(2)/unlink(2) copy theirs -- copy_user_str
@@ -1231,6 +1272,11 @@ static const struct sysent sysents[LNXRM_SYSCALL_LAST + 1] = {
     /* 57: GATE_ADMIN.  Halting, powering off or resetting the machine is an
      * administrative act -- root passes, a plain user answers -EACCES. */
     [SYS_shutdown]   = { h_shutdown,   GATE_ADMIN, "shutdown" },
+    /* 58/59: GATE_ADMIN.  A mount changes what every path in the system
+     * resolves through (and umount takes a subtree away); the root volume
+     * stays "/" -- neither call can detach it. */
+    [SYS_mount]      = { h_mount,      GATE_ADMIN, "mount" },
+    [SYS_umount]     = { h_umount,     GATE_ADMIN, "umount" },
 };
 
 /* Look the row up, refuse what the gates refuse, then run it.  Register

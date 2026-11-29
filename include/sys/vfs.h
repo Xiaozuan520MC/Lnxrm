@@ -122,11 +122,16 @@ int vfs_try_mount_disk(void);
  * just not one this kernel can spawn /bin/init from". */
 bool vfs_data_volume_ready(void);
 /* Publish {ops, priv} under `prefix` and take it back out again (C47).
- * Neither is a syscall -- mounting stays a kernel decision -- but both are the
- * single implementation the disk probe and the home-volume walk share.
- * vfs_umount() answers LNXRM_ENOENT when nothing is mounted there. */
+ * These are the single implementation the boot probe, the home-volume walk
+ * and mount(58)/umount(59) share.  vfs_umount() answers LNXRM_ENOENT when
+ * nothing is mounted there. */
 int vfs_mount_fs(struct fs_ops *ops, void *priv, const char *prefix);
 int vfs_umount(const char *prefix);
+/* mount(58) core: find `devname` in the block registry, probe ONLY ext2/FAT32
+ * on that device, and publish it at `prefix`.  Refuses "/" and a prefix that
+ * is already mounted; an unsupported volume answers LNXRM_EINVAL without
+ * changing the mount table. */
+int vfs_mount_dev(const char *devname, const char *prefix);
 /* Free space of the filesystem owning `path`, in bytes, or a negative LNXRM
  * error (C39: the one caller that makes fs_ops->freespace real). */
 long vfs_free_space(const char *path);
@@ -274,8 +279,10 @@ struct blkdev {
 };
 /* Capacity of the block registry below: a fixed array rather than a growable
  * list because nothing ever grows it at runtime -- drivers register at init,
- * partitions at probe, and the count is what diskinfo reports. */
-#define BLK_MAX 8
+ * partitions at probe, and the count is what diskinfo reports.  One disk can
+ * publish up to MBR_MAX_PARTITIONS (36) partition devices, so 8 slots no
+ * longer covered even a single fully partitioned disk. */
+#define BLK_MAX 64
 
 /* Publish `b` in the block registry that diskinfo enumerates (C28).  Returns
  * 0, or LNXRM_EFAIL when a full table refuses the newcomer out loud. */

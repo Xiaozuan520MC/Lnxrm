@@ -55,7 +55,7 @@ decompress_head.S（incbin inflate.bin）+ 生成的 compressed_size.S / inflate
     ─ld.lld -T arch/decompress.ld─► decompress.elf ─objcopy─► decompress.bin（补零 512 B）
 
 setup.asm ─nasm─► 补零 2 KiB 整数倍 ─patch_setup_jmp.py─► setup.bin
-setup.bin + decompress.bin + vmlinux.bin.gz ─cat─► patch_bzimage.py ─► bzImage
+setup.bin + decompress.bin + vmlinux.bin.gz ─check_decompress.py─cat─► patch_bzimage.py ─► bzImage
 
 userland/bin/*.c + crt0.S + ulib.c ─► build/user/<名>（init 静态 ELF 链在 `0x7f8000400000`；其余程序 `-pie` 链的 ET_DYN，link-at-0，基址由内核 `elf_place()` 选并在 `AT_BASE`/`AT_ENTRY` 里公布）
 userland/mod/*.c + crt0.S + ulib.c ─► build/mod/<名>.km（同上 ET_DYN，装进 `/mod` 由 `init` 扫目录拉起；`.km` 是链接目标名的一部分）
@@ -66,11 +66,12 @@ build/user/* + build/mod/* + README.md ──mke2fs + debugfs──► build/dis
 - 对象按 `KTEST` 分目录（`build/obj0` / `build/obj1`），两种模式并存，`make` ↔ `make KTEST=1` 切换只重链一次（0.2 s、零 `CC`），不再全量重编 70 个 TU——旧的 `build/.ktest-mode-<n>` stamp 因此删除。**模式标记 `build/.mode-<n>` 必须挂在 `vmlinux.elf` 上、不能挂在对象上**：翻转后每个 `.o` 都比 elf 旧，标记不挂链上，`make` 就会认定上一模式的 `bzImage` 仍最新，把 `KTEST=1` 的内核当 `KTEST=0` 发给你；挂回对象上则又变回全量重编。**该规则还必须排在 `all:` 之后**——它是 Makefile 里第一个不以 `.` 开头的目标，写在 `all:` 前面会夺走默认目标，`make` 从此只检查这个标记、再也不建 `bzImage`。产物一律仍在 `build/` 根（`smoke_test.py` 硬编码 `bzImage`/`vmlinux.elf`/`setup.bin`/`disk.img`/`user/`），`make clean` 照旧整个删。
 - 关键标志：`-ffreestanding -fno-stack-protector -fno-omit-frame-pointer -mno-red-zone -mno-sse* -mcmodel=kernel -Os -g -ffunction-sections -fno-pic`（优化档是 **`-Os`** 而非 -O2；`-fno-omit-frame-pointer` 是 PP2 backtrace 的前提——`-Os` 下 clang 默认丢 rbp，帧指针走链会当场断掉）；用户态编译 `-ffreestanding -fno-pic -mcmodel=large`（静态 init）、`-ffreestanding -fPIC ... -Ilib -I../include`（动态程序与 ld.so，`-fno-pie` 改为 `-pie`，不再烙 `--image-base`）；链接 `-nostdlib -nostartfiles -static`（静态 init，`USERLDFLAGS`，链接专用开关单独放，混进编译命令会被 clang 报 `-Wunused-command-line-argument`）、`-nostdlib -nostartfiles -fuse-ld=lld -pie -Wl,--hash-style=sysv -Wl,--dynamic-linker=/lib/ld.so -L$(LIBDIR) -lulib`（动态程序），ld.so 自身用 `--dynamic-linker=`（空，避免给解释器本身挂 PT_INTERP）。链接在 `0x7f8000400000`（静态 init）；动态程序 link-at-0。
 - `vmlinux.elf` 查符号：`grep <sym> build/vmlinux.map` 或 `nm build/vmlinux.elf`。
-- `trampoline.S` 走两段式（裸二进制 → ELF 对象，符号改名防被通配进 `.image`）；它在 `arch/kernel.ld` 里**显式摆成 `.trampoline` 段**（VMA = `.image` 末尾、LMA 紧随其后），不能留作孤儿段——GNU ld 与 ld.lld 对孤儿段的摆放不同，lld 会因 `.trampoline` 压在 `.bss` 负载地址上直接报 `load address range overlaps with .bss` 而拒链。`setup.bin` 现在只依赖 `setup.asm`：`patch_setup_jmp.py` 把哨兵 `0xF00DFACE` 固定改成 `0x100000`（解压 stub 入口），不再查内核符号；`patch_bzimage.py` 填 boot protocol 头（`setup_sects`/`syssize`/`init_size`）并断言 `HdrS`/`0x55AA`/对齐。
+- `trampoline.S` 走两段式（裸二进制 → ELF 对象，符号改名防被通配进 `.image`）；它在 `arch/kernel.ld` 里**显式摆成 `.trampoline` 段**（VMA = `.image` 末尾、LMA 紧随其后），不能留作孤儿段——GNU ld 与 ld.lld 对孤儿段的摆放不同，lld 会因 `.trampoline` 压在 `.bss` 负载地址上直接报 `load address range overlaps with .bss` 而拒链。`setup.bin` 依赖 `setup.asm` 与 `decompress.elf`：`patch_setup_jmp.py` 把哨兵 `0xF00DFACE` 回填成 stub 的 64 位入口 `decompress_entry64`（GRUB 则从 `code32_start = 0x100000` 的 32 位入口进）；`patch_bzimage.py` 填 boot protocol 头（`setup_sects`/`syssize`/`init_size`）并断言 `HdrS`/`0x55AA`/对齐。
 - 链接器与对象工具是 LLVM 一套（2026-11-14 换链：`ld` → `ld.lld`、`objcopy` → `llvm-objcopy`）。几个坑：lld 不认 GNU 的 `--no-warn-rwx-segments`（它本身也没有 RWX 段警告，直接删）；link map 要写成 `-Map <file>`（空格形式），`-Map=<file>` 不产文件。
 - 换链后 `nm`/`strings` 逐字节比对 GNU 产物会看到差异，属预期而非回归：lld 对 `.rodata.str1.1` 这类 `SHF_MERGE|SHF_STRINGS` 段会做尾串合并并**裁掉无人引用的死串**（如无调用者的 `kmalloc_or_panic` 的 panic 格式串），GNU ld 留着；段内布局随之位移，`.text` 里 `mov rdi, imm32` 的 rodata 地址、以及 data 段的对齐填充（GNU `nop` / lld `int3`）都会不同。判定口径是**符号表 + 运行时**，不是 payload 字节。
 - 可复现：设 `SOURCE_DATE_EPOCH` 后 `bzImage` SHA256 稳定。
 - 解压链的常量全部构建期烘焙：`compressed_size`（`vmlinux.bin.gz` 大小）、`kernel_entry_phys`（`arch/kernel.ld` 的 `ABSOLUTE(_start64 - (KERNEL_VMA - KERNEL_LMA))`）、`inflate_main`（`nm build/inflate.elf`）分别生成 `build/compressed_size.S`、`build/kernel_entry.S`、`build/inflate_main.S`，链进 `decompress.elf`。
+- 解压的内存预算也在构建期断言（`scripts/check_decompress.py`，在 `bzImage` 里 cat 之前跑）：解压输出区是 `0x100000..0x200000`（再大就压到正执行的 inflate 代码），gzip 输入区是 `0x300000..0x3F0000`（栈从 `0x400000` 向下长）。当前 `vmlinux.bin` 约 149 KiB、`vmlinux.bin.gz` 约 82 KiB，离上限很远；越界时构建直接报错而不是在目标机上三重故障。
 - `make -j$(nproc)` 安全；`_start64` 相对位置变了不用手工清产物：`kernel_entry.S` 依赖 `vmlinux.elf`，会自动重算并重链解压 stub。
 
 ### 3.2 产物
@@ -80,7 +81,7 @@ build/user/* + build/mod/* + README.md ──mke2fs + debugfs──► build/dis
 | `build/bzImage` | 最终可引导镜像：`setup.bin` + `decompress.bin` + `vmlinux.bin.gz`（大小随 KTEST 变） |
 | `build/vmlinux.elf` / `.bin` / `.map` | 符号+调试信息 / 裸 payload / 链接映射 |
 | `build/vmlinux.bin.gz` | `gzip -n -9` 压缩后的内核，接在 `decompress.bin` 之后 |
-| `build/setup.bin` | 真模式 setup（已补零；哨兵已回填为 `0x100000` 解压 stub） |
+| `build/setup.bin` | 真模式 setup（已补零；哨兵已回填为解压 stub 的 64 位入口 `decompress_entry64`） |
 | `build/inflate.elf` / `inflate.bin` | 启动解压器（独立链接在 `0x200000`）/ incbin 进 stub 的裸二进制 |
 | `build/decompress.elf` / `decompress.bin` | 解压 stub（链接在 `0x100000`，补零到 512 B）/ bzImage payload 前缀 |
 | `build/{compressed_size,kernel_entry,inflate_main}.S` | 构建期生成并 `nasm` 的常量：gzip 长度、`_start64` 物理入口、`inflate_main` 地址 |

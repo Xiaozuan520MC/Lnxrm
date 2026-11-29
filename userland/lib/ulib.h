@@ -210,6 +210,15 @@ static inline long kreboot(void)
 static inline long kshutdown(int cmd)
 { return syscall1(SYS_shutdown, (long)cmd); }
 
+/* mount(58)/umount(59): explicit namespace control, CAP_SYS_ADMIN.
+ * mount resolves `dev` (a name from diskinfo/ldisk) and probes ONLY ext2 or
+ * FAT32 on that exact device; anything else answers -EINVAL.  "/" is the
+ * boot root: neither call can detach it. */
+static inline long kmount(const char *dev, const char *dir)
+{ return syscall2(SYS_mount, (long)dev, (long)dir); }
+static inline long kumount(const char *dir)
+{ return syscall1(SYS_umount, (long)dir); }
+
 /* chdir(49): move THIS task's working directory.  A shell's `cd` is a
  * builtin because of exactly this: a forked child would chdir its own
  * copy and take it along on exit, leaving the parent where it was. */

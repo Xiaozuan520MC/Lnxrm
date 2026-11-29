@@ -39,6 +39,7 @@ struct mbr_entry {
 #define PART_TYPE_EXT_LBA    0x0F
 #define PART_TYPE_LINUX      0x83 /* ext2/ext3/ext4 */
 #define PART_TYPE_LINUX_SWAP 0x82
+#define PART_TYPE_GPT_PROTECTIVE 0xEE /* MBR entry covering a GPT disk */
 
 /* Max partitions we track: the MBR's 4 primaries plus one logical per EBR
  * along the bounded chain mbr_parse() walks (see EBR_CHAIN_MAX in mbr.c). */
@@ -59,6 +60,10 @@ struct mbr_info {
 
 /* Parse MBR from a block device. Returns 0 on success. */
 int mbr_parse(struct blkdev *dev, struct mbr_info *out);
+/* Parse the GPT entry array behind a protective MBR.  Fills `out` with the
+ * usable partitions (32-bit LBA range only), or returns LNXRM_EFAIL when the
+ * header is absent/malformed.  Never touches the MBR's 0xEE placeholder. */
+int gpt_parse(struct blkdev *dev, struct mbr_info *out);
 
 /* Get partition as a virtual block device (for reading partition contents) */
 int mbr_get_partition(struct mbr_info *mbr, int index, struct blkdev *out_dev,
