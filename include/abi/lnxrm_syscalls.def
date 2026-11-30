@@ -110,6 +110,18 @@
  * together; that is what `make user` and the disk image rule already do.
  * The same argument for S3.2: the register layout is part of the ABI too,
  * which is why the entry stubs and the frame readers changed in one commit.
+ *
+ * ps2_claim/release/cmd/write/read/irq took 60..65 (2026-11-30, S4.3):
+ * the PS/2 bus broker (kernel/drivers/ps2-bus.c).  The keyboard and mouse
+ * .km modules own their device's initialization and protocol; ring3 cannot
+ * touch 0x60/0x64 directly, so these six calls are the whole privileged
+ * surface they get: claim/release a role, write a controller command
+ * (0x64) or device byte (0x60, mouse auto-prefixed with 0xD4), read one
+ * reply byte (EAGAIN when the port is empty), and enable/disable the
+ * role's IRQ.  All six carry GATE_ADMIN: raw controller access is the
+ * same administrative surface as kbd_get/input_pop.  Arity is one
+ * (claim/release/read), two (cmd/write/irq) in the ordinary rdi/rsi
+ * positions.
  */
 LNXRM_SYS(read, 0)
 LNXRM_SYS(write, 1)
@@ -171,3 +183,9 @@ LNXRM_SYS(arch_prctl, 56)
 LNXRM_SYS(shutdown, 57)
 LNXRM_SYS(mount, 58)
 LNXRM_SYS(umount, 59)
+LNXRM_SYS(ps2_claim, 60)
+LNXRM_SYS(ps2_release, 61)
+LNXRM_SYS(ps2_cmd, 62)
+LNXRM_SYS(ps2_write, 63)
+LNXRM_SYS(ps2_read, 64)
+LNXRM_SYS(ps2_irq, 65)

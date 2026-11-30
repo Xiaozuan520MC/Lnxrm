@@ -11,8 +11,12 @@
  * boots single-core.  The MADT is the architecturally correct list; every
  * general-purpose kernel reads it for exactly this reason.
  *
- * The RSDP lives in the BIOS areas below 1 MiB and is read directly
- * through the identity map.  The tables it points at are NOT low-memory
+ * The RSDP is found in one of three places: boot_params.acpi_rsdp_addr
+ * (protocol 2.15), the EFI configuration table reached through the EFI
+ * system table, or the BIOS areas below 1 MiB.  The BIOS areas are read
+ * directly through the identity map; the EFI-supplied addresses may sit
+ * anywhere in RAM and go through the bounce window like the tables they
+ * point at.  The tables are NOT low-memory
  * citizens: real firmware parks them at the top of low RAM — routinely
  * above the identity window, where a plain dereference either faults or
  * (past 2 GiB, through the linear alias) reads an unrelated frame.  That
@@ -28,6 +32,7 @@
 #include <console.h>
 #include <io.h> /* outb/inw — ACPI_ENABLE + SCI_EN */
 #include <mm/mm.h> /* vmm_map_kernel_page, PG_P/PG_W */
+#include <boot.h>  /* bootinfo.params_pa / efi_systab */
 
 /* ---- ACPI tables (ACPI spec; x86 is little-endian) ---- */
 
@@ -98,6 +103,11 @@ static u32 rd32(const u8 *p)
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
 
+static u64 rd64(const u8 *p)
+{
+    return (u64)rd32(p) | ((u64)rd32(p + 4) << 32);
+}
+
 /* ---- RSDP ---- */
 
 /* BDA word 0x40E: the EBDA base as a segment.  Read with a literal-address
@@ -127,13 +137,99 @@ static const struct rsdp *scan_rsdp(u64 start, u64 end)
     return NULL;
 }
 
+static void acpi_copy(u64 pa, void *dst0, u32 len); /* below */
+
+/* ---- RSDP from EFI ---------------------------------------------------- */
+
+/* EFI configuration-table GUIDs as their 16 in-memory bytes: EFI_GUID has
+ * little-endian Data1/Data2/Data3 fields, so the textual
+ * 8868e871-e4f1-11d3-bc22-0080c73c8881 appears as 71 e8 68 88 ... . */
+static const u8 guid_acpi20[16] = {
+    0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11,
+    0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81,
+};
+static const u8 guid_acpi10[16] = {
+    0x30, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11,
+    0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,
+};
+
+/* EFI_SYSTEM_TABLE offsets (x86_64). */
+#define EFI_ST_NR_TABLES 0x68
+#define EFI_ST_CFG_TABLE 0x70
+#define EFI_CFG_ENTRY_SIZE 24   /* EFI_CONFIGURATION_TABLE */
+#define EFI_CFG_VENDOR_TABLE 16 /* offset of VendorTable inside the entry */
+
+/* Copied RSDP: EFI firmware may park it above the identity map, and the
+ * extended checksum needs up to `length` bytes. */
+static u8 s_rsdp_buf[0x1000];
+
+static bool guid_is(const u8 *g, const u8 *want)
+{
+    for (int i = 0; i < 16; i++)
+        if (g[i] != want[i]) return false;
+    return true;
+}
+
+/* Validate the RSDP at physical `pa`, copying it (and its rev-2 tail) into
+ * s_rsdp_buf.  Returns a pointer into that buffer, or NULL. */
+static const struct rsdp *rsdp_at(u64 pa)
+{
+    if (!pa) return NULL;
+    acpi_copy(pa, s_rsdp_buf, sizeof(struct rsdp));
+    struct rsdp *r = (struct rsdp *)s_rsdp_buf;
+    if (r->sig[0] != 'R' || r->sig[1] != 'S' || r->sig[2] != 'D' ||
+        r->sig[3] != ' ' || r->sig[4] != 'P' || r->sig[5] != 'T' ||
+        r->sig[6] != 'R' || r->sig[7] != ' ')
+        return NULL;
+    if (!sum_ok(r, 20)) return NULL;
+    if (r->revision >= 2 && r->length > sizeof(struct rsdp) &&
+        r->length <= sizeof(s_rsdp_buf))
+        acpi_copy(pa + sizeof(struct rsdp), s_rsdp_buf + sizeof(struct rsdp),
+                  r->length - (u32)sizeof(struct rsdp));
+    return r;
+}
+
+/* Walk the EFI system table's configuration table for an ACPI RSDP.  The
+ * table array is firmware memory and may be anywhere, so both the entries
+ * and the system table header are read through the bounce window. */
+static u64 efi_acpi_rsdp(u64 systab)
+{
+    if (!systab) return 0;
+    u8 st[0x78];
+    acpi_copy(systab, st, sizeof(st));
+    u32 n = rd32(st + EFI_ST_NR_TABLES);
+    u64 tab = rd64(st + EFI_ST_CFG_TABLE);
+    if (!tab) return 0;
+    if (n > 512) n = 512; /* sanity cap; real firmware has < 32 */
+    for (u32 i = 0; i < n; i++) {
+        u8 ent[EFI_CFG_ENTRY_SIZE];
+        acpi_copy(tab + (u64)i * EFI_CFG_ENTRY_SIZE, ent, sizeof(ent));
+        if (guid_is(ent, guid_acpi20) || guid_is(ent, guid_acpi10))
+            return rd64(ent + EFI_CFG_VENDOR_TABLE);
+    }
+    return 0;
+}
+
 static const struct rsdp *find_rsdp(void)
 {
+    /* EFI first: ACPI tables are firmware-described and may sit anywhere in
+     * RAM.  boot_params.acpi_rsdp_addr is protocol 2.15 (GRUB 2.14 does not
+     * fill it, but handover-capable loaders may); the EFI system table comes
+     * from the handover entry or from boot_params.efi_info. */
+    if (bootinfo.params_pa) {
+        const struct boot_params *bp =
+            (const struct boot_params *)(u64)bootinfo.params_pa;
+        const struct rsdp *r = rsdp_at(bp->acpi_rsdp_addr);
+        if (r) return r;
+    }
+    {
+        const struct rsdp *r = rsdp_at(efi_acpi_rsdp(bootinfo.efi_systab));
+        if (r) return r;
+    }
+
     /* BDA word 0x40E holds the EBDA base as a segment; scan its first KiB,
      * then the classic BIOS ROM area.  Both live below 1 MiB (QEMU SeaBIOS
-     * and legacy BIOS boot — the GRUB imageiso path goes through the same
-     * firmware areas).  An EFI-set-up RSDP would NOT be found here; that
-     * costs only the MADT, not the boot (probe fallback). */
+     * and legacy BIOS/GRUB paths). */
     u32 ebda = (u32)bda_word() << 4;
     const struct rsdp *r = NULL;
     if (ebda && ebda < 0xA0000UL)

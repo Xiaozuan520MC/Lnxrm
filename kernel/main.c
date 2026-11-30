@@ -48,6 +48,51 @@ bool kern_text_ptr(u64 p)
 /* setup.asm stores VBE framebuffer info here (phys) */
 #define VBE_FB_INFO_ADDR 0x8C00UL
 
+/* arch/decompress_head.S publishes the EFI loader's 64-bit boot_params (and
+ * the EFI system table, when the loader passes one) here before it inflates
+ * the kernel.  Under EFI boot_params may live above 4 GiB, which the 0x6F00
+ * dword sentinel cannot represent.  Layout:
+ *   +0x00 u64 boot_params, +0x08 u64 EFI_SYSTEM_TABLE *,
+ *   +0x10 u32 magic,        +0x18 u64 EFI image handle. */
+#define EFI_HANDOFF_ADDR 0x4D0000UL
+#define EFI_HANDOFF_MAGIC 0x21494645UL /* "EFI!" */
+
+#define EFI_LOADER_SIG_EL64 0x34364C45UL /* "EL64" in boot_params.efi_info */
+
+/* Physical address of boot_params: the EFI handoff block first, then the
+ * 32-bit sentinel the BIOS paths use (setup.asm writes 0 there, entry64.S
+ * and decompress_head.S's 32-bit entry store ESI). */
+static u64 boot_params_pa(void)
+{
+    if (*(volatile u32 *)(EFI_HANDOFF_ADDR + 0x10) == EFI_HANDOFF_MAGIC)
+        return *(volatile u64 *)EFI_HANDOFF_ADDR;
+    return *(volatile u32 *)0x6F00;
+}
+
+static u64 boot_efi_systab(void)
+{
+    if (*(volatile u32 *)(EFI_HANDOFF_ADDR + 0x10) != EFI_HANDOFF_MAGIC)
+        return 0;
+    return *(volatile u64 *)(EFI_HANDOFF_ADDR + 0x08);
+}
+
+/* Record the loader's boot_params and EFI system table.  The EFI handover
+ * entry passes the table in %rsi; GRUB's 64-bit boot protocol (2.13+) passes
+ * only boot_params, whose efi_info block carries the same pointer for
+ * protocol >= 2.08.  Both are 0 on the BIOS paths. */
+static void boot_read_efi_info(void)
+{
+    bootinfo.params_pa = boot_params_pa();
+    bootinfo.efi_systab = boot_efi_systab();
+    if (bootinfo.params_pa && !bootinfo.efi_systab) {
+        const struct boot_params *bp =
+            (const struct boot_params *)(u64)bootinfo.params_pa;
+        if (bp->efi_info.signature == EFI_LOADER_SIG_EL64)
+            bootinfo.efi_systab =
+                ((u64)bp->efi_info.systab_hi << 32) | bp->efi_info.systab;
+    }
+}
+
 /* Collect the E820 memory map into bootinfo.
  * QEMU -kernel:  setup.asm writes E820 to fixed phys addresses (0x6FFC/0x7000)
  *                and stores 0 at 0x6F00 as the "not GRUB" sentinel.
@@ -57,11 +102,11 @@ bool kern_text_ptr(u64 p)
 static void boot_collect_e820(void)
 {
     bootinfo.map_len = 0;
-    /* Both writers store a DWORD (setup.asm writes 0, entry64.S moves esi),
-     * so read a DWORD: the old 8-byte load picked up whatever BIOS/GRUB left
-     * in 0x6F04..0x6F07 on real hardware and turned a good low physical
-     * address into a wild pointer. */
-    u32 grub_params_pa = *(volatile u32 *)0x6F00;
+    /* boot_params_pa() keeps the old DWORD read for 0x6F00: the old 8-byte
+     * load picked up whatever BIOS/GRUB left in 0x6F04..0x6F07 on real
+     * hardware and turned a good low physical address into a wild pointer.
+     * The EFI handoff block is a real 64-bit pointer. */
+    u64 grub_params_pa = boot_params_pa();
 
     if (grub_params_pa) {
         /* GRUB path: read E820 from boot_params */
@@ -101,7 +146,7 @@ static void boot_read_vbe(void)
 {
     memset(&bootinfo.fb, 0, sizeof(bootinfo.fb));
 
-    u32 grub_params_pa = *(volatile u32 *)0x6F00; /* DWORD, see boot_collect_e820() */
+    u64 grub_params_pa = boot_params_pa(); /* see boot_collect_e820() */
     if (grub_params_pa) {
         const struct screen_lfb *si =
             (const struct screen_lfb *)(u64)grub_params_pa;
@@ -217,8 +262,8 @@ static void serial_irq_init(void)
 static void boot_read_cmdline(void)
 {
     bootinfo.cmdline[0] = 0;
-    u32 params = *(volatile u32 *)0x6F00; /* DWORD, see boot_collect_e820() */
-    u32 ptr = params ? *(volatile u32 *)(u64)(params + 0x228) : 0;
+    u64 params = boot_params_pa(); /* see boot_collect_e820() */
+    u32 ptr = params ? *(volatile u32 *)(params + 0x228) : 0;
     if (!ptr)
         ptr = CMDLINE_QEMU_PA;
     const volatile char *s = (const volatile char *)(u64)ptr;
@@ -244,6 +289,7 @@ void start_kernel(void)
     cpu_set_gs_base((u64)&cpu_table[0]); /* get_current() must not walk GS base 0 */
     idt_init();
 
+    boot_read_efi_info();
     boot_collect_e820();
 
     kprintf("\nlnxrm v0.09 --x86-64\n");
@@ -379,9 +425,9 @@ void start_kernel(void)
      * need (kmalloc, the ring frames) is up and before pid 1, so init's
      * /mod scan finds channels that already answer.
      *
-     * Until these lines dipc_push_if_listening("kbd")/("mouse") answer
-     * false: no channel of that name exists, so the IRQ stubs decode
-     * locally and nothing is lost -- there was no ring3 reader yet. */
+     * Until these lines the "kbd"/"mouse" channels do not exist, so the
+     * /mod modules' kdipc_open() would answer -ENOENT; the IRQ stubs decode
+     * locally and nothing is lost -- there is no ring3 reader yet. */
     kbd_decode_init();
     mouse_decode_init();
 

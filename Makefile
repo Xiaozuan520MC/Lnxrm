@@ -51,7 +51,7 @@ BASEFLAGS := -ffreestanding -fno-stack-protector -fno-omit-frame-pointer -fno-pi
              -ffunction-sections -fdata-sections $(KTEST_DEFS)
 KERNFLAGS := $(BASEFLAGS) -std=gnu11
 
-.PHONY: all clean run user mod install smoke imageiso help
+.PHONY: all clean run user mod install smoke imageiso systest help
 all: $(BUILD)/bzImage
 
 KASM_ALL := $(shell find arch -name '*.S' 2>/dev/null)
@@ -121,7 +121,7 @@ install: user mod $(BUILD)/README.md
 $(USER_ELFS): $(BUILD)/user/%: userland/bin/%.c userland/lib/ulib.c userland/lib/crt0.S | user
 	@test -f $@
 
-USER_LIBS := $(BUILD)/lib/ld.so $(BUILD)/lib/libulib.so
+USER_LIBS := $(BUILD)/lib/ld.so $(BUILD)/lib/libulib.so $(BUILD)/lib/libs4.so
 
 $(USER_LIBS): | user
 	@test -f $@
@@ -213,7 +213,8 @@ $(BUILD)/bzImage: $(BUILD)/setup.bin $(BUILD)/decompress.bin $(BUILD)/vmlinux.bi
 	@printf "  BZIMAGE $(SHORT)\n"
 	@$(PYTHON3) scripts/check_decompress.py $(BUILD)/vmlinux.bin $(BUILD)/vmlinux.bin.gz
 	@cat $(BUILD)/setup.bin $(BUILD)/decompress.bin $(BUILD)/vmlinux.bin.gz > $@
-	@$(PYTHON3) scripts/patch_bzimage.py $@ $$(stat -c%s $(BUILD)/setup.bin)
+	@$(PYTHON3) scripts/patch_bzimage.py $@ $$(stat -c%s $(BUILD)/setup.bin) \
+	  $$(nm $(BUILD)/decompress.elf | awk '/ T efi_handover_entry$$/{print "0x" $$1}')
 	@printf "  SIZE    %s bytes\n" $$(stat -c%s $@)
 	@printf "  Done!\n"
 
@@ -229,6 +230,7 @@ help:
 	@echo 'make install INSTALL_DIR=<dir>'
 	@echo make run
 	@echo make smoke
+	@echo make systest
 	@echo make imageiso
 	@echo make mod
 
@@ -249,6 +251,18 @@ SMOKE_QEMU_ARGS ?= -machine q35
 smoke:
 	@MAKEFLAGS="$(filter-out KTEST=%,$(MAKEFLAGS))" KTEST=1 \
 	  $(PYTHON3) scripts/smoke_test.py --qemu-args "$(SMOKE_QEMU_ARGS)" $(SMOKE_FLAGS)
+
+NOMOD_DISK := $(BUILD)/disk-nomod.img
+
+$(NOMOD_DISK): $(BUILD)/disk.img
+	@printf "  NOMOD   $(SHORT)\n"
+	@cp $< $@
+	@for f in $$(debugfs -R 'ls /mod' $@ 2>/dev/null | awk '$$NF ~ /\.km$$/ {print $$NF}'); do \
+	  debugfs -w -R "rm /mod/$$f" $@ >/dev/null 2>&1 || true; \
+	done
+
+systest: user mod $(BUILD)/bzImage $(NOMOD_DISK)
+	@$(PYTHON3) scripts/systest_ps2.py $(NOMOD_DISK)
 
 imageiso: $(ISO)
 

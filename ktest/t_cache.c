@@ -1,44 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* T-007 (C24) and T-008 (C26): what the block cache promises.
+/* Block cache tests: victim policy, coherence and lock discipline.
  *
- * T-007 -- the victim.  The cache used to choose its victim with a single
- * `used` bit a hit set and nothing cleared, so once all 64 slots were "used"
- * the only move was to clear every bit and take slot 0: a working set larger
- * than the cache recycled the same slots forever.  Two cases pin the policy:
+ *  - LRU: with all 64 slots used, a 65th sector evicts the oldest untouched
+ *    slot, never the one just touched; a hot set survives a cold stream
+ *    within a small writeback slack (only dirty evictions cost I/O).
+ *  - Coherence: a value written through the cache reads back identical
+ *    while resident and after the cache is dropped; FAT sectors bypass the
+ *    cache entirely (one path per region).
+ *  - Lock: at the instant a transfer starts the cache no longer owns
+ *    cache_lock -- measured by a probe, not read off the code -- so one
+ *    slow disk cannot block every CPU touching the cache.
  *
- *   test_lru_victim_is_the_least_recently_used
- *       fills all 64 slots, touches one, asks for a 65th sector and checks
- *       that the *oldest untouched* one went and the touched one stayed.
- *   test_hot_sectors_survive_a_cold_stream
- *       rewrites 8 sectors 6 times while streaming 96 others past them.
- *       Staging a resident sector costs nothing and only evicting a dirty one
- *       costs a device write, so "<= 8 + slack writebacks" is exactly "the hot
- *       set was never evicted".
- *
- * The write-back cache is measured, not asserted about: blk_cache_stats()
- * counts hits, misses, evictions, writebacks and the transfers that really
- * reached a driver.
- *
- * T-008 -- coherence.  C26 claimed the read path bypassed the cache while the
- * write path did not, so a read could return what was on disk before the
- * write.  That split is gone, but the rule deserves a test rather than a
- * comment: a value written through the cache must come back identical, both
- * while resident and after the cache has been thrown away.  The other half is
- * that each region uses exactly one path -- the FAT is written straight to the
- * device and read from m->fat_pages, never from the cache; if a FAT sector
- * ever became resident the two answers could disagree.
- *
- * Everything here is destructive only on sectors the case itself created, or
- * read-only, and every case leaves the cache empty of its own traffic.
- *
- * C7 (2026-11-13) -- the lock itself.  cache_lock used to be held across the
- * whole device transfer on both paths, stacked under fat_fs_lock, so one slow
- * disk held up every CPU touching the cache or the filesystem.
- * test_cache_lock_is_released_across_device_io below asks the cache, at the
- * instant it is about to run a transfer, whether it still owns its own lock --
- * the claim is measured rather than read off the code, and the probe answers
- * with a plain flag read so a wrong answer fails instead of spinning. */
+ * blk_cache_stats() supplies the hit/miss/eviction/writeback numbers.
+ * Cases are destructive only on sectors they created and leave no traffic
+ * of their own behind. */
 #include <sys/ktest.h>
 #include <console.h>
 #include <disk.h>

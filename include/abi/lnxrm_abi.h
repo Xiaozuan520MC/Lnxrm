@@ -18,6 +18,7 @@ enum lnxrm_errno {
     LNXRM_ENOMEM = -12,
     LNXRM_EACCES = -13,
     LNXRM_EFAULT = -14,
+    LNXRM_EBUSY = -16,
     LNXRM_EEXIST = -17,
     LNXRM_EXDEV = -18,
     LNXRM_ENOTDIR = -20,
@@ -54,7 +55,7 @@ enum lnxrm_syscall_number {
 };
 
 #define LNXRM_SYSCALL_FIRST 0
-#define LNXRM_SYSCALL_LAST  59
+#define LNXRM_SYSCALL_LAST  65
 
 /* arch_prctl(56) codes -- S3.4 TLS.  Values are Linux's own
  * (arch/x86/include/uapi/asm/prctl.h) so a ported test can compare them
@@ -273,35 +274,19 @@ LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_timespec) == 16, "timespec ABI");
 
 /* ---- stat (45): one file's metadata, without opening it ----
  *
- * A deliberate SUBSET of Linux's struct stat, in Linux's field order for
- * the fields it shares: enough for a `ls -l`, a type check before exec and
- * a size check before read, and nothing this filesystem cannot actually
- * answer (see the per-field notes).  The size is fixed by the static
- * assert below, so growing it later means appending fields, never
- * moving them.
+ * A deliberate subset of Linux's struct stat in Linux's field order; the
+ * static assert fixes the size, so growth means appending fields.
  *
- *  - st_dev:  the mount slot the node resolved through, numbered from 1
- *             so 0 stays meaningful: 0 means "no volume behind this node"
- *             (the synthesised /dev nodes, a path resolved while nothing
- *             is mounted).  Two paths sharing a st_dev share a volume.
- *  - st_ino:  a number stable for this file across reboots on the same
- *             volume -- FAT32 packs (containing cluster, byte offset of
- *             its 8.3 record), 0 only where the node is not backed by a
- *             record at all (a mount root, a synthesised device).
- *  - st_mode: LNXRM_S_IF* | permission bits.  FAT32 has no mode bits, so
- *             the type is what the directory entry says and the
- *             permissions are the FILE's read-only attribute widened to
- *             the usual owner/group/other triple (0555 read-only, 0755
- *             otherwise); a synthesised device node reports 0666.
- *  - st_nlink: always 1 here -- FAT32 has no hard
- *             links, and reporting 0 would tell every caller the file is
- *             already gone.
- *  - st_uid/st_gid: always 0 for now: this kernel has no per-file owner
- *             (see GAP_ANALYSIS 3.3), so every node reports root's.
- *  - st_size: the size the filesystem reports RIGHT NOW (the same source
- *             vfs_file_size_now() uses), never the open-time snapshot.
- *  - st_blksize/st_blocks: the transfer unit the volume reads in (512,
- *             one sector) and the file's size in those units, rounded up.
+ *  - st_dev: mount slot (>=1), shared by paths on one volume; 0 means the
+ *    node has no volume behind it (synthesised /dev nodes).
+ *  - st_ino: stable across reboots on one volume (FAT32: containing cluster
+ *    + 8.3 record offset); 0 when no directory record backs the node.
+ *  - st_mode: LNXRM_S_IF* | permission bits; FAT32 maps the read-only
+ *    attribute to 0555/0755, synthesised devices report 0666.
+ *  - st_nlink: always 1 (FAT32 has no hard links; 0 would read as deleted).
+ *  - st_uid/st_gid: always 0 (no per-file owner yet).
+ *  - st_size: the size RIGHT NOW, never an open-time snapshot.
+ *  - st_blksize/st_blocks: 512-byte sectors and the size in them, rounded up.
  */
 struct lnxrm_stat {
     uint64_t st_dev;
@@ -452,12 +437,16 @@ LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_mouse_info) == 32, "mouse_info ABI");
  *    numbers in emission order).
  *  - type: INPUT_EV_*, never 0 -- a zeroed struct always means "no
  *    event", which a caller that memsets its receiver can trust.
- *  - a/b: the payload (KEY: the decoded character; REL: screen-space
- *    dx,dy; BTN: the button mask after the change; WHEEL: signed scroll).
- *  - flags: INPUT_MOD_* for KEY -- why the map produced this character.
- *    The character is already transformed; these are the recipe, for
- *    programs that act on the transformation itself (a text editor's
- *    cursor word-motions, a shell's history).  0 for the other types.
+ *  - a/b: the payload (KEY: the decoded character; KEYCODE: a is the
+ *    lnxrm_keys.h keycode and b is 0 release / 1 press / 2 repeat; REL:
+ *    screen-space dx,dy; BTN: the button mask after the change; WHEEL:
+ *    signed scroll).
+ *  - flags: INPUT_MOD_* -- for KEY the SHIFT|CAPS recipe behind the
+ *    character; for KEYCODE the full modifier/lock state (shift, caps,
+ *    ctrl, alt, gui, num, scroll) at the moment of the event.  KEY's
+ *    character is already transformed; these are the recipe, for programs
+ *    that act on the transformation itself (a text editor's cursor
+ *    word-motions, a shell's history).  0 for the other types.
  *  - resv: zero forever, room to grow without breaking the ABI. */
 enum input_event_type {
     INPUT_EV_NONE  = 0, /* zeroed struct: no event */
@@ -466,11 +455,23 @@ enum input_event_type {
     INPUT_EV_BTN   = 3, /* a: the button mask, bit0 left bit1 middle
                          * bit2 right -- the PS/2 flags byte's own f&7 */
     INPUT_EV_WHEEL = 4, /* a: signed scroll delta, positive = down */
+    INPUT_EV_KEYCODE = 5, /* a: lnxrm_keys.h KEY_*, b: 0/1/2 see above */
 };
 
-#define INPUT_MOD_SHIFT 0x1u /* shift was held when the key decoded */
-#define INPUT_MOD_CAPS  0x2u /* capslock was on -- why the letter is upper */
-#define INPUT_MOD_MASK  0x3u /* everything a producer may ever set */
+#define INPUT_MOD_SHIFT  0x1u /* shift was held when the key decoded */
+#define INPUT_MOD_CAPS   0x2u /* capslock was on -- why the letter is upper */
+#define INPUT_MOD_CTRL   0x4u /* either ctrl is down (KEYCODE only) */
+#define INPUT_MOD_ALT    0x8u /* either alt is down (KEYCODE only) */
+#define INPUT_MOD_GUI   0x10u /* either meta/super is down (KEYCODE only) */
+#define INPUT_MOD_NUM   0x20u /* numlock latched (KEYCODE only) */
+#define INPUT_MOD_SCROLL 0x40u /* scrolllock latched (KEYCODE only) */
+#define INPUT_MOD_MASK  0x7fu /* everything a producer may ever set */
+
+/* ps2_claim(60..65) roles: one ring3 driver owns each i8042 device port.
+ * The controller itself is shared; the kernel broker serializes command
+ * sequences during initialization. */
+#define LNXRM_PS2_KBD   0
+#define LNXRM_PS2_MOUSE 1
 
 struct lnxrm_input_event {
     uint32_t seq;
@@ -486,8 +487,9 @@ LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_input_event) == 24, "input event ABI");
 /* input_info (40): the unified queue's counters, the same shape and the
  * same honesty as kbd_info (36) and mouse_info (38): capacity/pending
  * describe the 63 slots, pushed_total/dropped the acceptance bookkeeping,
- * and keys/rel/btn/wheel count every accepted event per type -- so their
- * sum is exactly pushed_total. */
+ * and keys/rel/btn/wheel count every accepted event per type -- keys
+ * covers both INPUT_EV_KEY and INPUT_EV_KEYCODE, so their sum is exactly
+ * pushed_total. */
 struct lnxrm_input_info {
     uint32_t capacity;
     uint32_t pending;

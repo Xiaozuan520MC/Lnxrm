@@ -9,7 +9,7 @@ sudo apt install make clang lld llvm binutils nasm python3 \
                  e2fsprogs qemu-system-x86 gdb
 ```
 
-可选：`grub-pc-bin` + `xorriso`（`make imageiso`）、`e2fsck`（smoke 检查，缺则 SKIP）、`g++`（构建不用，但 smoke 工具链检查要求在 PATH）。
+可选：`grub-pc-bin` + `grub-efi-amd64-bin` + `xorriso` + `mtools`（`make imageiso`，同时产出 BIOS/UEFI 可引导 ISO）、`e2fsck`（smoke 检查，缺则 SKIP）、`g++`（构建不用，但 smoke 工具链检查要求在 PATH）。
 
 `binutils` 仍要装：编译/链接/取 payload 已经全走 LLVM（`clang` → `ld.lld` → `llvm-objcopy`），但 Makefile 仍用 `nm` 从 `inflate.elf`/`vmlinux.elf` 取 `inflate_main`、`kernel_entry_phys` 烘焙进解压 stub，且 smoke 的工具链检查把 `ld`/`objcopy` 列为必需，缺则整个 smoke 起不来。
 
@@ -26,8 +26,9 @@ sudo apt install make clang lld llvm binutils nasm python3 \
 | `mod` | 全部 ring3 驱动模块 → `build/mod/<名>.km`（`userland/mod/*.c` 自动发现，S1b；`disk.img` 会自动触发） |
 | `install` | 按 ext2 根布局装到 `INSTALL_DIR`（默认 `build/install`）：`user/` → `bin/`、`mod/` → `mod/`、`lib/` → `lib/`，外加 `README.md`；不清目标目录 |
 | `run` | `user` + `mod` + `bzImage` + `disk.img` 后启动 QEMU（唯一自动挂盘的常用入口） |
-| `smoke` | 六阶段冒烟，强制 `KTEST=1` |
-| `imageiso` | `build/lnxrm.iso`（GRUB，不重建 `disk.img`） |
+| `smoke` | 六阶段冒烟，强制 `KTEST=1`；含 PS/2 60–65 的负路径断言 |
+| `systest` | 无 `/mod` 镜像上跑 `/bin/systest`，断言 PS/2 60–65 的 24 条正路径（claim/echo/config/irq/release/exit/child-conflict） |
+| `imageiso` | `build/lnxrm.iso`（GRUB，BIOS+UEFI hybrid，不重建 `disk.img`） |
 | `clean` | 删整个 `build/` |
 
 | 变量 | 默认 | 作用 |
@@ -66,7 +67,7 @@ build/user/* + build/mod/* + README.md ──mke2fs + debugfs──► build/dis
 - 对象按 `KTEST` 分目录（`build/obj0` / `build/obj1`），两种模式并存，`make` ↔ `make KTEST=1` 切换只重链一次（0.2 s、零 `CC`），不再全量重编 70 个 TU——旧的 `build/.ktest-mode-<n>` stamp 因此删除。**模式标记 `build/.mode-<n>` 必须挂在 `vmlinux.elf` 上、不能挂在对象上**：翻转后每个 `.o` 都比 elf 旧，标记不挂链上，`make` 就会认定上一模式的 `bzImage` 仍最新，把 `KTEST=1` 的内核当 `KTEST=0` 发给你；挂回对象上则又变回全量重编。**该规则还必须排在 `all:` 之后**——它是 Makefile 里第一个不以 `.` 开头的目标，写在 `all:` 前面会夺走默认目标，`make` 从此只检查这个标记、再也不建 `bzImage`。产物一律仍在 `build/` 根（`smoke_test.py` 硬编码 `bzImage`/`vmlinux.elf`/`setup.bin`/`disk.img`/`user/`），`make clean` 照旧整个删。
 - 关键标志：`-ffreestanding -fno-stack-protector -fno-omit-frame-pointer -mno-red-zone -mno-sse* -mcmodel=kernel -Os -g -ffunction-sections -fno-pic`（优化档是 **`-Os`** 而非 -O2；`-fno-omit-frame-pointer` 是 PP2 backtrace 的前提——`-Os` 下 clang 默认丢 rbp，帧指针走链会当场断掉）；用户态编译 `-ffreestanding -fno-pic -mcmodel=large`（静态 init）、`-ffreestanding -fPIC ... -Ilib -I../include`（动态程序与 ld.so，`-fno-pie` 改为 `-pie`，不再烙 `--image-base`）；链接 `-nostdlib -nostartfiles -static`（静态 init，`USERLDFLAGS`，链接专用开关单独放，混进编译命令会被 clang 报 `-Wunused-command-line-argument`）、`-nostdlib -nostartfiles -fuse-ld=lld -pie -Wl,--hash-style=sysv -Wl,--dynamic-linker=/lib/ld.so -L$(LIBDIR) -lulib`（动态程序），ld.so 自身用 `--dynamic-linker=`（空，避免给解释器本身挂 PT_INTERP）。链接在 `0x7f8000400000`（静态 init）；动态程序 link-at-0。
 - `vmlinux.elf` 查符号：`grep <sym> build/vmlinux.map` 或 `nm build/vmlinux.elf`。
-- `trampoline.S` 走两段式（裸二进制 → ELF 对象，符号改名防被通配进 `.image`）；它在 `arch/kernel.ld` 里**显式摆成 `.trampoline` 段**（VMA = `.image` 末尾、LMA 紧随其后），不能留作孤儿段——GNU ld 与 ld.lld 对孤儿段的摆放不同，lld 会因 `.trampoline` 压在 `.bss` 负载地址上直接报 `load address range overlaps with .bss` 而拒链。`setup.bin` 依赖 `setup.asm` 与 `decompress.elf`：`patch_setup_jmp.py` 把哨兵 `0xF00DFACE` 回填成 stub 的 64 位入口 `decompress_entry64`（GRUB 则从 `code32_start = 0x100000` 的 32 位入口进）；`patch_bzimage.py` 填 boot protocol 头（`setup_sects`/`syssize`/`init_size`）并断言 `HdrS`/`0x55AA`/对齐。
+- `trampoline.S` 走两段式（裸二进制 → ELF 对象，符号改名防被通配进 `.image`）；它在 `arch/kernel.ld` 里**显式摆成 `.trampoline` 段**（VMA = `.image` 末尾、LMA 紧随其后），不能留作孤儿段——GNU ld 与 ld.lld 对孤儿段的摆放不同，lld 会因 `.trampoline` 压在 `.bss` 负载地址上直接报 `load address range overlaps with .bss` 而拒链。`setup.bin` 依赖 `setup.asm` 与 `decompress.elf`：`patch_setup_jmp.py` 把哨兵 `0xF00DFACE` 回填成 stub 的 64 位入口 `decompress_entry64`（GRUB 则从 `code32_start = 0x100000` 的 32 位入口进）；`patch_bzimage.py` 填 boot protocol 头（`setup_sects`/`syssize`/`init_size`/`handover_offset`）并断言 `HdrS`/`0x55AA`/对齐。`handover_offset`（0x264）取 `nm build/decompress.elf` 的 `efi_handover_entry`，按 Linux 的约定存 `入口 - (0x100000 + 0x200)`（loader 会再加回 0x200）。
 - 链接器与对象工具是 LLVM 一套（2026-11-14 换链：`ld` → `ld.lld`、`objcopy` → `llvm-objcopy`）。几个坑：lld 不认 GNU 的 `--no-warn-rwx-segments`（它本身也没有 RWX 段警告，直接删）；link map 要写成 `-Map <file>`（空格形式），`-Map=<file>` 不产文件。
 - 换链后 `nm`/`strings` 逐字节比对 GNU 产物会看到差异，属预期而非回归：lld 对 `.rodata.str1.1` 这类 `SHF_MERGE|SHF_STRINGS` 段会做尾串合并并**裁掉无人引用的死串**（如无调用者的 `kmalloc_or_panic` 的 panic 格式串），GNU ld 留着；段内布局随之位移，`.text` 里 `mov rdi, imm32` 的 rodata 地址、以及 data 段的对齐填充（GNU `nop` / lld `int3`）都会不同。判定口径是**符号表 + 运行时**，不是 payload 字节。
 - 可复现：设 `SOURCE_DATE_EPOCH` 后 `bzImage` SHA256 稳定。
@@ -175,4 +176,24 @@ qemu-system-x86_64 -machine q35 -m 2048 -smp 2 -cpu qemu64,+smep,+smap \
 ```
 
 走 GRUB 的判据：串口有 `BOOT_IMAGE=/boot/bzImage`，帧缓冲来自 `boot_params.screen_info`。
+
+### 5.3 UEFI（手工 OVMF 启动）
+
+用 UEFI 固件启动同一个 hybrid ISO。OVMF 的 pflash 需要一个可写的 VARS 副本，先复制再启动：
+
+```sh
+cp /usr/share/OVMF/OVMF_VARS_4M.fd build/OVMF_VARS.fd
+qemu-system-x86_64 -machine q35 -m 512 -smp 2 -cpu qemu64,+smep,+smap \
+  -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+  -drive if=pflash,format=raw,unit=1,file=build/OVMF_VARS.fd \
+  -cdrom build/lnxrm.iso \
+  -drive file=build/disk.img,format=raw,if=ide,index=0,media=disk \
+  -serial file:/tmp/efi.log -display none -no-reboot
+```
+
+判据：串口出现 `E`（EFI 入口）→ `D12I` → 内核横幅；`[acpi]` 行（`loglevel=3` 时）显示 RSDP/MADT/FADT 来自 EFI configuration table；能挂 `sda` 并出现 `root@lnxrm$`。GRUB 2.14 的 EFI loader 走 `code32_start + 0x200` 的 64 位启动协议，旧 GRUB（≤2.12）走 `handover_offset` 指向的 `0x100400` 入口，两条入口共用同一解压主体。
+
+### 5.4 PS/2 契约测试（`make systest`）
+
+普通镜像带 `/mod/ps2-*.km`，两个角色都被 claim，`systest` 在 smoke 里只能验证拒绝路径（EBUSY/EACCES/EINVAL）。`make systest` 复制 `disk.img` 并用 `debugfs` 删掉 `/mod/*.km`，在无模块镜像上跑同一份 `/bin/systest`，验证 24 条正路径：claim/幂等、`0xEE` 回显（238）、`cmd(0x20)` 读配置字节、irq off/on、坏参数、release、子进程退出自动释放、子进程 claim 冲突。产物 transcript 在 `build/smoke/serial-systest-nomod.log`。
 

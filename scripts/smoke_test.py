@@ -340,6 +340,21 @@ SYSTEST_TAGS = [
     ("mouse aux reset acked", br"mouse\.info\.inited=1"),
     ("user mouse_get refused", br"user\.mouse\.get=-13"),
     ("user mouse_info open", br"user\.mouse\.info=0"),
+    # ps2 60-65 (S4.3): on the normal image both .km modules own the roles,
+    # so claim is EBUSY and every device call is refused away from its owner.
+    # The positive half (0xEE echo, 0x20 config, exit auto-release, forked
+    # conflict) runs on the no-module image behind `make systest`.
+    ("ps2 claim kbd = EBUSY", br"ps2\.claim\.kbd=-16\b"),
+    ("ps2 claim mouse = EBUSY", br"ps2\.claim\.mouse=-16\b"),
+    ("ps2 claim bad role = -EINVAL", br"ps2\.claim\.badrole=-22\b"),
+    ("ps2 release non-owner = -EACCES", br"ps2\.release\.owner=-13\b"),
+    ("ps2 cmd non-owner = -EACCES", br"ps2\.cmd\.owner=-13\b"),
+    ("ps2 write non-owner = -EACCES", br"ps2\.write\.owner=-13\b"),
+    ("ps2 read non-owner = -EACCES", br"ps2\.read\.owner=-13\b"),
+    ("ps2 irq non-owner = -EACCES", br"ps2\.irq\.owner=-13\b"),
+    ("ps2 cmd bad value = -EINVAL", br"ps2\.cmd\.badval=-22\b"),
+    ("ps2 write bad value = -EINVAL", br"ps2\.write\.badval=-22\b"),
+    ("ps2 irq bad value = -EINVAL", br"ps2\.irq\.badval=-22\b"),
     # unified input queue 39-40-41: headless boot has no real input producer,
     # so 41 is only testable through the timeout/nonblocking/refusal paths;
     # a real wakeup needs a key/mouse interrupt or ktest injection.

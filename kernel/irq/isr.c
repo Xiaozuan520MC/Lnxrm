@@ -4,8 +4,7 @@
 #include <sys/cpu.h>
 #include <sys/input.h>
 #include <sys/apic.h>
-#include <sys/dipc.h>
-#include <abi/ps2-keyboard.h> /* LNXRM_KBD_CHANNEL: S1c raw-byte door to the ring3 decoder */
+#include <sys/ps2.h> /* S4.3: ps2_irq_pump() -- one locked 0x60 reader */
 #include <io.h>
 #include <console.h>
 #include <sys/sched.h>
@@ -16,15 +15,12 @@
 
 /* ---- keyboard: IRQ1's stub ----
  *
- * The decode itself (tables, shift/caps/E0 state machine) lives in
- * drivers/ps2-keyboard.c behind include/abi/ps2-keyboard.h, which
- * userland/mod/ps2-keyboard.c includes too -- S1b moved it out of here so that the
- * ring0 and ring3 halves of the channel run ONE table.  What stays is the
- * hardware door: take the byte off port 0x60, count it, then hand it to
- * exactly ONE decoder (S1c): the ring3 module while a descriptor holds
- * the "kbd" channel open, this kernel's decoder otherwise. */
-#define KBD_DATA 0x60
-
+ * S4.3: the broker owns every 0x60 read.  ps2_irq_pump() takes at most one
+ * non-AUX byte under ps2_lock, refuses while the ring3 driver is in its
+ * claim window, and routes the byte to that module's dipc ring or to the
+ * kernel decoder.  Keeping the read and the route in one critical section
+ * is what stops IRQ1/IRQ12/release-drain from double-reading OBF or
+ * reordering two scancodes across CPUs. */
 /* kbd_info bookkeeping: keys the ring accepted vs. lost to a full ring,
  * and how many scancodes IRQ1 ever carried (the keyboard detector).
  * All monotonic, atomic, never reset. */
@@ -32,21 +28,9 @@ static volatile u32 in_pushed, in_dropped, kbd_scans;
 
 void kbd_irq_handler(struct intr_frame *f)
 {
-    u8 sc = inb(KBD_DATA);
-    __atomic_add_fetch(&kbd_scans, 1u, __ATOMIC_RELAXED);
-    /* S1c: mirror the RAW byte to the ring3 reader while one holds the
-     * channel open -- it decodes and sends each character back through
-     * the channel's sink (drivers/ps2-keyboard.c), so this stub either MIRRORS
-     * or DECODES, never both.  No reader (no .km on the image, or the
-     * module exited) means the byte is decoded here exactly as before the
-     * channel existed; before kbd_decode_init() there is no channel of
-     * that name and dipc_push_if_listening answers false for the same
-     * reason, losing nothing.  Only this stub pushes: kbd_inject 35 types
-     * ASCII into the console inbuf from a syscall, and a stream that
-     * claims to be "what the hardware carried" must not contain bytes the
-     * hardware never saw. */
-    if (!dipc_push_if_listening(LNXRM_KBD_CHANNEL, &sc, 1))
-        kbd_process_sc(sc);
+    (void)f;
+    if (ps2_irq_pump(LNXRM_PS2_KBD))
+        __atomic_add_fetch(&kbd_scans, 1u, __ATOMIC_RELAXED);
 }
 
 /* ktest plumbing: one scancode byte down the exact decode path an IRQ1
@@ -132,7 +116,15 @@ void input_push(char c)
     while (w) {
         struct task *next = w->con_next;
         w->con_next = NULL;
-        if (w->state == T_SLEEPING) {
+        /* A task that is still EXECUTING (cpu_id != -1) is inside
+         * console_read's arm-then-recheck window: it has set T_SLEEPING
+         * but has not switched away yet.  Enqueueing it now would let a
+         * second CPU run it while its kernel stack is still live on the
+         * first -- the double-run runqueue_add's contract forbids.  The
+         * byte is already in the ring, so that task's own recheck (or its
+         * 1-jiffy timeout) sees it; only a sleeper that has genuinely
+         * switched away (cpu_id == -1) is woken here. */
+        if (w->state == T_SLEEPING && w->cpu_id == (u32)-1) {
             w->state = T_RUNNABLE;
             runqueue_add(w);
         }

@@ -1,35 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* The PS/2 aux (mouse) packet decode: the SINGLE source of it, compiled
- * into both halves of the S1b mouse channel.
+ * into both halves of the mouse channel.
  *
  *   kernel/drivers/ps2-mouse.c   ring0 -- the IRQ12 path, syscalls 37/38
  *   userland/mod/ps2-mouse.c        ring3 -- the /mod driver module
  *
- * WHY IT IS A HEADER AND NOT A .C
- *   The two halves live in different address spaces and are linked by
- *   different linkers, so "one source" here cannot mean "one object".  It
- *   means one file: a second copy of this reassembly state machine is a
- *   second copy that drifts the first time somebody fixes the sign
- *   convention and forgets which of the two they were editing.  (The
- *   keyboard's tables live the same way -- see abi/ps2-keyboard.h.)
+ * It is a header because the halves are linked by different linkers: one
+ * file keeps the reassembly state machine from drifting.  Each side keeps
+ * its own struct lnxrm_mouse_dec -- IRQ12 gives each byte to exactly one
+ * decoder, so a half-assembled packet in one must never be finished by the
+ * other, and the kernel's copy is what 37/38 answer with.
  *
- * WHY THE STATE IS NOT SHARED
- *   Each side keeps its OWN struct lnxrm_mouse_dec, on purpose.  IRQ12
- *   gives each byte to exactly ONE of them -- the module while a
- *   descriptor holds the channel open (S1c), the kernel under ms_lock
- *   otherwise -- so a half-assembled packet in one must never be finished
- *   by the other, and the kernel's copy is the one 37/38 answer with,
- *   which has to keep behaving exactly as it did before the channel
- *   existed.
- *
- * WHY FRAMING IS A FIELD AND NOT A CONSTANT
- *   A packet is 3 bytes on a plain PS/2 mouse and 4 once the IntelliMouse
- *   rate probe switches the device into wheel mode; the kernel learns
- *   which at boot from the 0xF2 identify reply.  The field lives in the
- *   decoder so each side states its own framing: the kernel's is
- *   authoritative (it negotiated it), the ring3 module has to work its
- *   own out -- see userland/mod/ps2-mouse.c. */
+ * bytes is a field, not a constant: a plain mouse sends 3-byte packets, the
+ * IntelliMouse probe switches to 4; each side states its own framing (the
+ * kernel's is the one it negotiated, the module derives its own). */
 #pragma once
 
 #ifdef __cplusplus

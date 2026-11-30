@@ -2,32 +2,20 @@
 
 /* shm_open(51) / shm_unlink(52): named shared-memory objects (S0).
  *
- * A shm object is the minimum a microkernel needs to let two address spaces
- * agree on bytes: the kernel keeps a NAME -> object table and hands every
- * opener THE SAME struct file, so mm/filepage.c's shared-frame cache (whose
- * key is the struct file pointer) finds one entry for the pair and both
- * mappings are installed over one physical frame.  Nothing else -- no
- * ownership, no byte order, no synchronisation -- lives here; those are
- * userland's business.
+ * The kernel keeps a NAME -> object table and hands every opener the SAME
+ * struct file, so mm/filepage.c's pointer-keyed shared-frame cache finds one
+ * entry and all mappings land on one physical frame.  No ownership, byte
+ * order or synchronisation lives here -- that is userland's business.
  *
- * The descriptor's shape is deliberately the ordinary one: a V_REG vnode
- * behind file->priv (never `drv`, so C42 stays true and sys_mmap's
- * "!priv / type != V_REG" gate opens for it), a size fixed at creation, a
- * read door that answers zeros and a write door that answers success and
- * stores nothing -- the frames ARE the bytes, so there is nowhere for a
- * write-back to put them.  That is what lets mmap, the demand pager, the
- * write-back path and fork's shared-VMA handling all be reused untouched.
+ * The descriptor is an ordinary V_REG vnode behind file->priv (never drv),
+ * with a size fixed at creation; read answers zeros and write stores
+ * nothing, because the frames ARE the bytes.  That lets mmap, the demand
+ * pager and fork's shared-VMA handling be reused untouched.
  *
- * Lifetime is two independent lines, and the entry's own reference is what
- * joins them: shm_open() gives the entry ONE reference on the file that no
- * descriptor ever drops, and shm_unlink() is the only thing that releases
- * it.  Until then the object -- name, size, frames -- survives every close,
- * which is POSIX's "the object lives until unlinked" and is also what makes
- * a rendezvous work when the two ends never overlap their open windows.
- * The entry itself is freed by fs_ops->close_node, which runs exactly once
- * when the file's last reference goes (i.e. after unlink AND after the last
- * descriptor and mapping are gone).
- */
+ * Lifetime: the entry holds one reference that only shm_unlink() drops, so
+ * the object survives every close (POSIX "lives until unlinked").
+ * close_node frees the entry once unlink happened and the last descriptor
+ * and mapping are gone. */
 #pragma once
 #include <types.h>
 

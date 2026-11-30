@@ -2,62 +2,52 @@
 
 /* ld.so -- this system's dynamic linker (userland/ldso).
  *
- * The kernel maps a PT_INTERP image alongside the program, fills in an
- * auxiliary vector describing both, and jumps here.  Everything after that
- * is this file's job: read the program's PT_DYNAMIC, load every DT_NEEDED
- * object at a base of our choosing, apply every relocation, and return the
- * program's entry point for entry.S to jump to.
+ * The kernel maps a PT_INTERP image beside the program, fills an auxiliary
+ * vector and jumps here.  This file reads the program's PT_DYNAMIC, loads
+ * every DT_NEEDED object at a chosen base, applies every relocation, and
+ * returns the program's entry for entry.S.
  *
- * Two deliberate choices keep it small:
+ * Two choices keep it small: it carries no PT_DYNAMIC of its own, so it
+ * needs no self-relocation before it can work; and binding is eager, so the
+ * PLT's lazy resolver is never entered and no link_map state exists.
+ * Objects are mapped straight from their files -- only the ELF header and
+ * phdrs are read here.
  *
- *   - It is position-independent but needs no relocation of its own.
- *     Linked as an ET_DYN image with nothing to link against, it carries
- *     no PT_DYNAMIC and no dynamic relocation, so there is no
- *     self-referential bootstrap to solve: every address in here is
- *     already correct the moment the kernel jumps to it.  AT_BASE reports
- *     where the kernel put it, and is not needed -- a loader that must
- *     relocate itself before it can relocate anything else is one broken
- *     instruction away from not running at all.
- *
- *   - Binding is eager.  Every JUMP_SLOT is filled in while loading, so the
- *     PLT's lazy-resolver path is never entered and no link_map state
- *     exists to maintain.  The PLT still ships -- it is what the program's
- *     calls go through -- it simply never falls back.
- *
- * A shared object is mapped straight from its file: mmap supplies the pages
- * on demand, so the only bytes ever read into memory here are the ELF
- * header and the program header table.
- *
- * Nothing in this file may link against libulib.so -- it is what ld.so
- * exists to load.  It uses ulib's syscall wrappers (static inline in the
- * header) and xstrlen from the static ulib.o, and nothing else.
- */
+ * It must not link libulib.so (it is what ld.so loads); ulib's static
+ * inline syscall wrappers are all it uses. */
 #include "ulib.h"
 #include <types.h> /* PAGE_SIZE and the alignment macros: the same values
                     * the kernel maps with, so a segment cannot be placed
                     * one way here and rounded another way there. */
 #include <elf.h>
 
-/* The program plus its DT_NEEDED closure.  Eight is far more than any link
- * in this tree needs, and it is a hard stop rather than an overrun. */
-#define MAX_OBJS 8
+/* The program plus its DT_NEEDED closure.  These are hard stops rather
+ * than overruns, and they are deliberately larger than the current tree
+ * (one program -> libs4 -> libulib) so a deeper chain fails by name. */
+#define MAX_OBJS 16
+#define MAX_NEEDED 8
+#define PATH_MAX 96
 
 /* Where unqualified sonames are found.  There is no search path and no
  * LD_LIBRARY_PATH: a DT_NEEDED name resolves here or fails. */
 #define LIB_DIR "/lib/"
 
 struct object {
-    char path[48];
+    char path[PATH_MAX];
     u64 base; /* load bias: link address 0 lands here, so every address
                * in the object is base + its link address */
     const Elf64_Dyn *dyn;
     const Elf64_Sym *syms;
     const char *strtab;
+    u64 strsz; /* DT_STRSZ: bounds for every st_name / DT_NEEDED offset */
     u64 nsyms; /* DT_HASH's nchain -- the only count this ABI can offer */
     const Elf64_Rela *rela;
     u64 nrela;
     const Elf64_Rela *plt;
     u64 nplt;
+    u64 needed[MAX_NEEDED]; /* DT_NEEDED values, resolved against strtab */
+    int nneeded;
+    bool queued; /* already in the BFS worklist */
 };
 
 static struct object g_obj[MAX_OBJS];
@@ -95,10 +85,11 @@ static int streq(const char *a, const char *b)
     return *a == *b;
 }
 
-static void copy_str(char *dst, size_t cap, const char *src)
+static void copy_path(char *dst, size_t cap, const char *src)
 {
     size_t i = 0;
-    while (src[i] && i + 1 < cap) {
+    while (src[i]) {
+        if (i + 1 >= cap) fail("path too long", src);
         dst[i] = src[i];
         i++;
     }
@@ -128,20 +119,26 @@ static void child_path(char *dst, size_t cap, const char *name)
     size_t i = 0;
     if (name[0] != '/') {
         const char *p = LIB_DIR;
-        while (*p && i + 1 < cap) dst[i++] = *p++;
+        while (*p) {
+            if (i + 1 >= cap) fail("dependency path too long", name);
+            dst[i++] = *p++;
+        }
     }
-    while (*name && i + 1 < cap) dst[i++] = *name++;
+    while (*name) {
+        if (i + 1 >= cap) fail("dependency path too long", name);
+        dst[i++] = *name++;
+    }
     dst[i] = 0;
 }
 
 /* ---- symbol resolution ----------------------------------------------- */
 
-/* First definition of `name` anywhere in the link, searching the program
- * first and then the objects it pulled in, which is the scope a static
- * linker would have resolved against.  Returns 0 when nobody defines it --
- * the caller turns that into a named error rather than a call through a
- * zero slot. */
-static u64 lookup(const char *name)
+/* First definition of `name` in the global scope, searching the program
+ * first and then the BFS dependency order.  Only GLOBAL/WEAK symbols are
+ * visible: a local or hidden symbol with the same name must never win a
+ * GLOB_DAT lookup.  `found` distinguishes "resolved to 0" from "absent",
+ * which is what weak undefined references need. */
+static bool lookup(const char *name, u64 *out)
 {
     for (int i = 0; i < g_nobj; i++) {
         const struct object *o = &g_obj[i];
@@ -151,10 +148,17 @@ static u64 lookup(const char *name)
         for (u64 j = 1; j < o->nsyms; j++) {
             const Elf64_Sym *s = &o->syms[j];
             if (s->st_shndx == SHN_UNDEF) continue;
-            if (streq(name, o->strtab + s->st_name)) return o->base + s->st_value;
+            if (ELF64_ST_BIND(s->st_info) == STB_LOCAL) continue;
+            u8 vis = ELF64_ST_VISIBILITY(s->st_other);
+            if (vis == STV_HIDDEN || vis == STV_INTERNAL) continue;
+            if (o->strsz && s->st_name >= o->strsz) continue;
+            if (streq(name, o->strtab + s->st_name)) {
+                *out = o->base + s->st_value;
+                return true;
+            }
         }
     }
-    return 0;
+    return false;
 }
 
 static void apply(struct object *o, const Elf64_Rela *r)
@@ -179,12 +183,21 @@ static void apply(struct object *o, const Elf64_Rela *r)
         if (!o->syms || !o->strtab || idx >= o->nsyms)
             fail("relocation names a symbol outside the table", o->path);
         const Elf64_Sym *s = &o->syms[idx];
+        if (o->strsz && s->st_name >= o->strsz)
+            fail("symbol name outside dynstr", o->path);
         const char *name = o->strtab + s->st_name;
-        u64 v = lookup(name);
-        if (!v) fail("undefined symbol", name);
+        u64 v = 0;
+        if (!lookup(name, &v)) {
+            /* A weak undefined reference is allowed to stay zero.  A strong
+             * one is a link-time promise this loader could not keep. */
+            if (ELF64_ST_BIND(s->st_info) != STB_WEAK)
+                fail("undefined symbol", name);
+        }
         *where = (type == R_X86_64_64) ? v + (u64)r->r_addend : v;
         break;
     }
+    case R_X86_64_COPY:
+        fail("R_X86_64_COPY is not supported (link with -fPIC GOT)", o->path);
     default: {
         char nb[24];
         dec(nb, type);
@@ -201,27 +214,33 @@ static void relocate(struct object *o)
 
 /* ---- dynamic section -------------------------------------------------- */
 
-static struct object *load_object(const char *path); /* defined below */
-
+/* Read the metadata and DT_NEEDED offsets only.  Mapping the children is
+ * the BFS closure's job (load_closure), so that the symbol scope order is
+ * program -> direct dependencies -> their dependencies, the same order the
+ * static linker used. */
 static void parse_dynamic(struct object *o)
 {
-    u64 hash = 0, strtab = 0, symtab = 0;
+    u64 hash = 0, strtab = 0, strsz = 0, symtab = 0;
     u64 rela = 0, relasz = 0, jmprel = 0, pltrelsz = 0;
-    u64 needed[4];
-    int nneeded = 0;
+
+    o->nneeded = 0;
 
     for (const Elf64_Dyn *d = o->dyn; d->d_tag != DT_NULL; d++) {
         switch (d->d_tag) {
         case DT_NEEDED:
-            /* d_val is an offset into .dynstr, not an address. */
-            if (nneeded < (int)(sizeof needed / sizeof needed[0]))
-                needed[nneeded++] = d->d_un.d_val;
+            /* d_val is an offset into .dynstr, not an address.  Storing the
+             * offset (rather than resolving it here) keeps this pass free
+             * of string reads until DT_STRTAB/DT_STRSZ are known. */
+            if (o->nneeded == MAX_NEEDED)
+                fail("too many DT_NEEDED entries", o->path);
+            o->needed[o->nneeded++] = d->d_un.d_val;
             break;
         /* Every pointer tag is relative to the object's link base, which
          * is what `base` is: 0 for a program linked at absolute addresses,
          * the load bias for anything linked at 0. */
         case DT_HASH:     hash = o->base + d->d_un.d_ptr; break;
         case DT_STRTAB:   strtab = o->base + d->d_un.d_ptr; break;
+        case DT_STRSZ:    strsz = d->d_un.d_val; break;
         case DT_SYMTAB:   symtab = o->base + d->d_un.d_ptr; break;
         case DT_RELA:     rela = o->base + d->d_un.d_ptr; break;
         case DT_RELASZ:   relasz = d->d_un.d_val; break;
@@ -232,6 +251,7 @@ static void parse_dynamic(struct object *o)
     }
 
     o->strtab = (const char *)strtab;
+    o->strsz = strsz;
     o->syms = (const Elf64_Sym *)symtab;
     /* The sysv hash header's nchain IS the symbol count.  DT_GNU_HASH
      * cannot be counted this way, which is the whole reason the link uses
@@ -243,23 +263,21 @@ static void parse_dynamic(struct object *o)
     o->nrela = relasz / sizeof(Elf64_Rela);
     o->plt = (const Elf64_Rela *)jmprel;
     o->nplt = pltrelsz / sizeof(Elf64_Rela);
-
-    /* Dependencies first: every object has to be mapped before any
-     * relocation can name a symbol living in one.  load_object() records
-     * the object before recursing, so a cycle terminates. */
-    for (int i = 0; i < nneeded; i++) {
-        char child[64];
-        child_path(child, sizeof child, o->strtab + needed[i]);
-        load_object(child);
-    }
 }
 
 /* ---- loading ---------------------------------------------------------- */
 
-static struct object *load_object(const char *path)
+static struct object *find_object(const char *path)
 {
     for (int i = 0; i < g_nobj; i++)
         if (streq(g_obj[i].path, path)) return &g_obj[i];
+    return NULL;
+}
+
+static struct object *map_object(const char *path)
+{
+    struct object *existing = find_object(path);
+    if (existing) return existing;
     if (g_nobj == MAX_OBJS) fail("too many shared objects", path);
 
     int fd = kopen(path, 0); /* O_RDONLY: this kernel's open takes no mode */
@@ -332,16 +350,19 @@ static struct object *load_object(const char *path)
     kclose(fd);
 
     struct object *o = &g_obj[g_nobj++];
-    copy_str(o->path, sizeof o->path, path);
+    copy_path(o->path, sizeof o->path, path);
     o->base = base;
     o->dyn = 0;
     o->syms = 0;
     o->strtab = 0;
+    o->strsz = 0;
     o->nsyms = 0;
     o->rela = 0;
     o->nrela = 0;
     o->plt = 0;
     o->nplt = 0;
+    o->nneeded = 0;
+    o->queued = false;
 
     /* PT_DYNAMIC sits inside a segment that is now mapped, so the object's
      * own metadata is read from memory rather than from the file. */
@@ -354,6 +375,39 @@ static struct object *load_object(const char *path)
 
     parse_dynamic(o);
     return o;
+}
+
+/* Breadth-first closure: the program's direct DT_NEEDED entries are all
+ * queued before any of their children, which is the global symbol scope
+ * ELF specifies.  find_object() makes a dependency cycle terminate. */
+static void load_closure(struct object *prog)
+{
+    struct object *queue[MAX_OBJS];
+    int head = 0, tail = 0;
+
+    prog->queued = true;
+    queue[tail++] = prog;
+
+    while (head < tail) {
+        struct object *o = queue[head++];
+        for (int i = 0; i < o->nneeded; i++) {
+            u64 off = o->needed[i];
+            if (!o->strtab) fail("DT_NEEDED without DT_STRTAB", o->path);
+            if (o->strsz && off >= o->strsz)
+                fail("DT_NEEDED outside dynstr", o->path);
+
+            char child[PATH_MAX];
+            child_path(child, sizeof child, o->strtab + off);
+
+            struct object *c = find_object(child);
+            if (!c) c = map_object(child);
+            if (!c->queued) {
+                if (tail == MAX_OBJS) fail("too many shared objects", child);
+                c->queued = true;
+                queue[tail++] = c;
+            }
+        }
+    }
 }
 
 /* ---- entry ------------------------------------------------------------- */
@@ -414,16 +468,19 @@ long ldso_main(long argc, char **argv, char **envp, const u64 *auxv)
         fail("program has no PT_PHDR (cannot recover its load bias)", 0);
 
     struct object *prog = &g_obj[g_nobj++];
-    copy_str(prog->path, sizeof prog->path, "(program)");
+    copy_path(prog->path, sizeof prog->path, "(program)");
     prog->base = pbias;
     prog->dyn = 0;
     prog->syms = 0;
     prog->strtab = 0;
+    prog->strsz = 0;
     prog->nsyms = 0;
     prog->rela = 0;
     prog->nrela = 0;
     prog->plt = 0;
     prog->nplt = 0;
+    prog->nneeded = 0;
+    prog->queued = false;
 
     for (u64 i = 0; i < phnum; i++)
         if (pph[i].p_type == PT_DYNAMIC) {
@@ -432,7 +489,8 @@ long ldso_main(long argc, char **argv, char **envp, const u64 *auxv)
         }
     if (!prog->dyn) fail("program has no PT_DYNAMIC", 0);
 
-    parse_dynamic(prog); /* maps DT_NEEDED, which appends the shared objects */
+    parse_dynamic(prog);
+    load_closure(prog); /* maps the whole DT_NEEDED graph, program first */
 
     /* Eager binding: everything is resolved before the program runs, so no
      * relocation can be reached half-applied. */

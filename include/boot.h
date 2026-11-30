@@ -14,10 +14,29 @@ struct e820_entry {
     u32 type;
 } __attribute__((packed));
 
+/* boot_params.efi_info (protocol >= 2.08, offset 0x1c0).  GRUB fills this
+ * even when it enters through the 64-bit boot protocol, which passes no EFI
+ * system table pointer in a register: it is how the kernel recovers the
+ * system table (and thus the ACPI configuration tables) under EFI. */
+struct boot_efi_info {
+    u32 signature;      /* 0x1c0: 0x34364C45 = "EL64" (GRUB, x86_64) */
+    u32 systab;         /* 0x1c4: EFI_SYSTEM_TABLE *, low 32 bits */
+    u32 memdesc_size;   /* 0x1c8 */
+    u32 memdesc_version;/* 0x1cc */
+    u32 memmap;         /* 0x1d0: EFI memory map, low 32 bits */
+    u32 memmap_size;    /* 0x1d4 */
+    u32 systab_hi;      /* 0x1d8: EFI_SYSTEM_TABLE *, high 32 bits */
+    u32 memmap_hi;      /* 0x1dc: EFI memory map, high 32 bits */
+} __attribute__((packed));
+
 struct boot_params {
-    u8 _pad0[0x1e8];
+    u8 _pad0[0x70];
+    u64 acpi_rsdp_addr;             /* 0x70, protocol 2.15 */
+    u8 _pad1[0x1c0 - 0x78];
+    struct boot_efi_info efi_info;  /* 0x1c0 */
+    u8 _pad2[0x1e8 - 0x1e0];
     u8 e820_entries;
-    u8 _pad1[0x2d0 - 0x1e9];
+    u8 _pad3[0x2d0 - 0x1e9];
     struct e820_entry e820_map[128];
 } __attribute__((packed));
 
@@ -95,11 +114,21 @@ struct boot_info {
     struct e820_entry map[64];
     int map_len;
     struct fb_info fb;
+    u64 params_pa;  /* physical address of boot_params (0 when none) */
+    u64 efi_systab; /* EFI_SYSTEM_TABLE *, 0 on BIOS (see acpi.c) */
 };
 
 extern struct boot_info bootinfo;
 
 #ifndef __cplusplus
+_Static_assert(offsetof(struct boot_params, acpi_rsdp_addr) == 0x70,
+               "boot_params layout");
+_Static_assert(offsetof(struct boot_params, efi_info) == 0x1c0,
+               "boot_params layout");
+_Static_assert(offsetof(struct boot_params, e820_entries) == 0x1e8,
+               "boot_params layout");
+_Static_assert(offsetof(struct boot_params, e820_map) == 0x2d0,
+               "boot_params layout");
 _Static_assert(sizeof(struct screen_lfb) == 0x3e, "screen_info layout");
 _Static_assert(offsetof(struct screen_lfb, lfb_width) == 0x12, "screen_info layout");
 _Static_assert(offsetof(struct screen_lfb, lfb_linelength) == 0x24, "screen_info layout");

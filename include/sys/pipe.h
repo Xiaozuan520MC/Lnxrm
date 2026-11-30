@@ -2,39 +2,22 @@
 
 /* pipe(47): a unidirectional byte stream between two descriptors (PP3).
  *
- * SHAPE
- *   One `struct pipe` owns the bytes and both ends point at it through
- *   `file->drv`: pipe(2) allocates it, hands back a READ end (pipe_rd_fops,
- *   O_RDONLY) and a WRITE end (pipe_wr_fops, O_WRONLY).  The two ends are
- *   separate struct files on purpose -- dup2/fork share one file and only
- *   bump its refcnt, so the pipe's own `nreaders`/`nwriters` count FILE
- *   DESCRIPTIONS, and the last one to go is what produces EOF / EPIPE.
+ * One struct pipe owns the bytes; both ends reach it through file->drv and
+ * are separate struct files, so dup2/fork share a FILE (refcnt) and the
+ * pipe counts file DESCRIPTIONS -- the last reader/writer going is what
+ * produces EOF and EPIPE.
  *
- * THE WAIT QUEUE (this is the half that makes a pipe a pipe)
- *   A reader finding the ring empty and a writer finding it full park on
- *   one of two queues, `rwait` and `wwait`.  Each is a push-front singly
- *   linked list threaded through task->wait_next -- the same field
- *   input_event's evq list uses, which is safe because a task parks in
- *   exactly ONE place at a time (it is blocked inside one syscall), so the
- *   two lists can never claim the same node.  Both queues are guarded by
- *   the pipe's own lock, never by a lock of their own: the waiter must
- *   link itself in the very same critical section that proved the
- *   condition false, or the wake that lands in between is lost.
+ * Waiters park on rwait/wwait through task->wait_next, both guarded by the
+ * pipe's own lock: the link happens in the same critical section that saw
+ * the condition false, or the wake is lost.  A task parks in exactly one
+ * place, so the two lists never share a node.
  *
- * WAKE DISCIPLINE (two rules, both load-bearing)
- *   1. Detach under the pipe lock, wake OUTSIDE it.  sched_wake_task()
- *      takes runq_lock, and this codebase never nests that lock inside a
- *      queue lock (input_event's evq_wake and isr.c's input_push both
- *      detach-then-wake for the same reason).
- *   2. Wake EVERY waiter of the affected direction.  Waking one reader
- *      and letting the others sleep while data sits in the ring is a hang
- *      waiting for a write that may never come -- the same reasoning
- *      T-054 wrote down for the console ring.
+ * Wake rules: detach under the pipe lock and wake OUTSIDE it (runq_lock is
+ * never nested inside a queue lock), and wake EVERY waiter of the affected
+ * direction -- waking one can leave data sitting with sleepers.
  *
- * BLOCKING CAN NEVER HANG THE BOOT: a ktest that would block would hang
- * before the timer runs (the LAPIC timer does not start until after the
- * late stage), so every path the self-test walks is one that does not
- * park -- room for the whole write, bytes to read, EOF, or EPIPE. */
+ * ktest paths never park: the LAPIC timer starts only after the late stage,
+ * so a blocking case would hang the boot. */
 #pragma once
 #include <types.h>
 #include <sys/spinlock.h>

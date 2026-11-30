@@ -1,36 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* T-OOM: the out-of-memory killer.
+/* The out-of-memory killer.
  *
- * No reclaim, no swap (docs/GAP_ANALYSIS.md): the only way back from a real
- * shortage is to end the process holding the most user pages.
- * cred_mem_quota() stops a *process* before the machine runs dry, but not
- * several processes each inside their own quota (or one root task with no
- * quota).  That ask arrives as a #PF with no frame to give, and the default
- * SIGSEGV would be paid by whichever task happened to fault -- rarely the one
- * that emptied the pool -- so pick the largest holder and SIGKILL it.  It dies
- * through the ordinary exit path and its frames return when it is reaped.
+ * No reclaim, no swap: when a #PF has no frame to give, the only way back is
+ * to SIGKILL the process holding the most user pages -- the faulting task is
+ * rarely the one that emptied the pool.  It dies through the normal exit path
+ * and its frames return when it is reaped.
  *
- * Deliberately NOT:
- *
- *   - triggering on a failure that can be ANSWERED (brk's ENOMEM, kmalloc's
- *     NULL, an unbuildable page table -- T-004/T-032 pin all of those as
- *     returns).  A caller with an answer has a way out; only the fault path,
- *     whose alternative is certain death, spends a life on it.
- *
- *   - killing twice for one shortage: a kill latches until
- *     oom_frame_granted() sees a frame handed out, so a fault storm cannot
- *     walk the process table one victim at a time.  The victim's frames only
- *     return when it is reaped -- a context switch a #PF handler cannot make
- *     -- so the kill is for the NEXT attempt.
- *
- *   - touching a task with nothing to give back: idle and init hold the
- *     machine together, a kxld task IS the kernel's side of it, an embryo or
- *     zombie is not live, one already carrying SIGKILL cannot be killed twice.
+ * Deliberately not: triggering on failures that can be answered (brk's
+ * ENOMEM, kmalloc's NULL and unbuildable page tables stay returns,
+ * T-004/T-032); killing twice for one shortage (a kill latches until
+ * oom_frame_granted() sees a frame handed out); or touching idle/init, a
+ * kxld task, an embryo/zombie or an already-killed victim.
  *
  * Selection is a pure function of the task table (oom_select_victim()), so
- * ktest pins the heuristic without allocating a frame; oom_kill_largest() is
- * the whole policy: choose, announce, SIGKILL, latch. */
+ * ktest pins the heuristic without allocating; oom_kill_largest() chooses,
+ * announces, SIGKILLs and latches. */
 #include <sys/sched.h>
 #include <mm/mm.h>
 #include <console.h>

@@ -2,39 +2,18 @@
 
 /* shm_open(51) / shm_unlink(52): named shared-memory objects (S0).
  *
- * The design in one paragraph.  A shm object is a name in its OWN table
- * (never a path, never a directory entry) bound to ONE struct file, and
- * every shm_open of that name hands out a reference to that same file.
- * That single choice is what buys everything else for free: mm/filepage.c
- * keys its shared-frame cache on the struct file POINTER, so two openers
- * necessarily hash to one entry and both mappings land on one physical
- * frame; sys_mmap's "!priv / type != V_REG" gate opens because the object
- * carries a real vnode in file->priv; vfs_pread/vfs_pwrite/vfs_file_size*
- * all resolve through that vnode's fs_ops; and fork's vma_fork_shared()
- * keeps the pair shared because it copies the same file pointer.  Nothing
- * in mm/ is touched by this file at all.
+ * A shm object is a name in its own table bound to ONE struct file; every
+ * open hands out a reference to that same file.  That single choice buys
+ * the rest: mm/filepage.c keys its shared-frame cache on the file pointer,
+ * so all mappings land on one frame; the synthesised V_REG vnode in
+ * file->priv passes every VFS gate; fork keeps the mapping shared by
+ * copying the file pointer.
  *
- * The vnode is a synthesised V_REG with no mount behind it (mnt_data NULL,
- * dev 0), so it is a regular file to every VFS door and a non-file to the
- * filesystem, which never sees it.
- *
- * Lifetime.  The entry holds ONE reference on the file that no descriptor
- * ever takes away, and shm_unlink() is the only thing that drops it.  Until
- * then the object survives every close -- POSIX's "lives until unlinked",
- * and the property a rendezvous needs when the two ends never overlap their
- * open windows.  fs_ops->close_node runs exactly once, behind
- * vfs_close_file()'s refcount gate, when the file's last reference goes:
- * unlink has happened AND the last descriptor and mapping are gone.  That
- * is where the entry is freed.  Two lines of lifetime, one door:
- *
- *   ent (the name)  : in the table until shm_unlink() takes it out
- *   file (the bytes): entry reference + descriptors + mappings, until all
- *                     three are gone -- which is what close_node reports
- *
- * Known limitation, deliberate: an object nobody ever unlinks stays forever
- * (name, file, frames).  That is POSIX behaviour, and LNXRM_SHM_MAX_OBJECTS
- * is the pressure valve -- creation past it answers ENOSPC instead of
- * growing without bound. */
+ * Lifetime: the table entry holds one reference that only shm_unlink()
+ * drops, so the object survives every close (POSIX).  close_node frees it
+ * once unlink happened AND the last descriptor/mapping is gone.
+ * Deliberate limitation: an object never unlinked stays forever;
+ * LNXRM_SHM_MAX_OBJECTS answers ENOSPC instead of growing without bound. */
 #include <sys/shm.h>
 #include <sys/vfs.h>
 #include <sys/spinlock.h>

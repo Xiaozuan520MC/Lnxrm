@@ -1,78 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* dipc_open(53) / dipc_recv(54) / dipc_send(55): driver inter-process
- * communication channels (S1a).
+ * communication channels.
  *
- * WHAT A CHANNEL IS
- *   A name in the kernel's OWN table (never a path) bound to ONE struct
- *   file, plus a byte ring that lives in a shared frame.  Every dipc_open
- *   of that name hands out a reference to the same file, exactly as
- *   shm_open(51) does -- which is the whole trick: mm/filepage.c keys its
- *   shared-frame cache on the struct file POINTER, so two openers hash to
- *   one entry and both mappings land on ONE physical frame.  mm/ is not
- *   touched by this file at all.
+ * A channel is a name in the kernel's own table (never a path) bound to ONE
+ * struct file plus a byte ring in a shared frame.  Every open hands out a
+ * reference to that same file, so mm/filepage.c's pointer-keyed cache maps
+ * all openers onto one physical frame.  Channels are deliberately absent
+ * from shm's namespace: no process can shm_open() its way to a driver's raw
+ * stream.  The vnode is a synthesised V_REG behind file->priv, so the
+ * ordinary mmap/demand-pager doors work untouched.
  *
- *   The file is deliberately NOT registered in shm's name table: a channel
- *   is a kernel object, not a user-named segment, and leaving it out of
- *   shm_open's namespace means no process can shm_open() its way to the
- *   raw byte stream behind the driver's back.  The descriptor still looks
- *   ordinary to every other VFS door (a synthesised V_REG vnode behind
- *   file->priv, never `drv`), so sys_mmap's "!priv / type != V_REG" gate
- *   opens for it and the demand pager works untouched.
+ * The ring is one order-0 frame: a struct dipc_hdr (rd, wr) followed by the
+ * payload.  The indices live in the frame so a mapping consumer can see how
+ * much is waiting without a syscall; only the kernel writes them.  One
+ * producer and one consumer; full is ring_next(wr) == rd, and a push into a
+ * full ring drops the byte and counts it (an IRQ handler cannot block).
  *
- * WHO OWNS THE BYTES
- *   The ring is one order-0 frame reached through filepage_get(f, 0): the
- *   first caller allocates and seeds it, later callers bump the refcount,
- *   and there is NO eviction (mm/filepage.h), so the kernel's own ring
- *   pointer stays valid for the channel's whole life.  The channel holds
- *   its OWN reference on that frame -- dropped by dipc_close_node, which
- *   runs behind vfs_close_file's refcount gate -- and that is what keeps
- *   the bytes alive after every name, fd and VMA has gone.
+ * A consumer finding the ring empty parks on the channel's wait list
+ * (task->wait_next), guarded by dipc_lock; every wake happens outside it.
+ * dipc_send uses no ring: it copies the caller's bytes into a kernel buffer
+ * and calls the channel's sink, installed at create time.
  *
- * THE FRAME'S LAYOUT (one page, shared between ring 0 and ring 3)
- *
- *      0                 8                                    4096
- *      +-----------------+------------------------------------+
- *      | struct dipc_hdr | payload: LNXRM_DIPC_PAY_SIZE bytes |
- *      |   rd, wr        | the byte ring itself               |
- *      +-----------------+------------------------------------+
- *
- *   The indices live IN the frame, not in struct dipc, so a consumer that
- *   maps the page can read how much is waiting without a syscall -- that is
- *   the point of putting the ring in shared memory at all.  They are
- *   written by the kernel only; a ring3 writer that scribbles on them gets
- *   ring_check()'s reset rather than an out-of-frame index.
- *
- * FLOW CONTROL
- *   One producer (the IRQ side) and one consumer (the ring3 driver) push
- *   and pop a single byte stream; full is `ring_next(wr) == rd`, capacity
- *   LNXRM_DIPC_CAPACITY.  Pushing into a full ring drops the byte and
- *   counts it in `dropped`: an IRQ handler cannot block, and losing a
- *   keystroke under flood beats stalling interrupt delivery.
- *
- * THE DOORBELL (this half is what makes it an IPC)
- *   A consumer finding the ring empty parks on `waiters`, a push-front
- *   singly linked list threaded through task->wait_next -- the same field
- *   pipe's rwait/wwait and input_event's evq list use, which is safe
- *   because a task parks in exactly ONE place at a time.  The list is
- *   guarded by dipc_lock; every wake happens OUTSIDE that lock, the rule
- *   irq/isr.c and drivers/input_event.c already follow.
- *
- * THE REVERSE DIRECTION
- *   dipc_send does not use the ring at all: it copies the caller's bytes
- *   into a kernel buffer and calls the channel's sink (installed at create
- *   time, never changed).  A decoded keystroke or mouse packet is under 32
- *   bytes and travels once per event, so a second ring and its pump would
- *   cost more than the copy it saves.  S1c (2026-11-19) is exactly this
- *   door: the "kbd" and "mouse" channels install sinks so the ring3
- *   module's decoded result can travel back into the kernel's input
- *   queues, while the ring carries raw bytes the other way.
- *
- * CAPABILITY.  All three calls sit behind GATE_ADMIN in the dispatch
- *   table: enumerating or speaking to a driver channel is administrative,
- *   exactly like the raw key bytes and the event queue.  A root process
- *   (init, and anything it forks) passes; a plain user answers -EACCES.
- */
+ * All three calls are GATE_ADMIN: speaking to a driver channel is
+ * administrative, exactly like the raw key bytes and the event queue. */
 #pragma once
 #include <types.h>
 #include <sys/spinlock.h>
@@ -144,17 +95,6 @@ struct dipc *dipc_find(const char *name);
  * bytes were stored; a full ring stores none and counts the rest in
  * dropped.  Answers 0 when no channel of that name exists. */
 u32 dipc_push(const char *name, const u8 *buf, u32 len);
-
-/* The producer's door for a byte the RING3 reader owns (S1c): store it
- * only while some descriptor other than the entry's own holds the channel
- * open -- the file's refcnt is that one reference plus one per dipc_open
- * -- and answer whether the byte went to the ring.  False means "no
- * reader, or no channel" and stores nothing: the caller decodes in ring0
- * itself, which is what keeps a boot with no .km module on the image a
- * working boot.  The module's exit closes its descriptor and hands the
- * decode straight back.  IRQ-safe, never parks, same wake rule as
- * dipc_push. */
-bool dipc_push_if_listening(const char *name, const u8 *buf, u32 len);
 
 /* The channel behind `fd`, or NULL -- NULL covers "no such slot", "an empty
  * slot" and "a descriptor that is not a channel".  Takes no lock: the

@@ -100,6 +100,7 @@ typedef struct {
  * up its own internal pointers.  GLOB_DAT/JUMP_SLOT look a name up in the
  * global scope -- GOT slots and PLT slots respectively. */
 #define R_X86_64_64       1
+#define R_X86_64_COPY     5
 #define R_X86_64_GLOB_DAT 6
 #define R_X86_64_JUMP_SLOT 7
 #define R_X86_64_RELATIVE 8
@@ -108,12 +109,18 @@ typedef struct {
 #define ELF64_R_TYPE(i) ((u32)(i))
 #define ELF64_ST_BIND(i) ((i) >> 4)
 #define ELF64_ST_TYPE(i) ((i) & 0xf)
+#define ELF64_ST_VISIBILITY(i) ((i) & 0x3)
 
 #define STB_LOCAL  0
 #define STB_GLOBAL 1
+#define STB_WEAK   2
 #define STT_NOTYPE 0
 #define STT_OBJECT 1
 #define STT_FUNC   2
+#define STV_DEFAULT  0
+#define STV_INTERNAL 1
+#define STV_HIDDEN   2
+#define STV_PROTECTED 3
 #define SHN_UNDEF  0
 
 /* sysv hash header sitting at DT_HASH: nbucket, nchain, buckets[],

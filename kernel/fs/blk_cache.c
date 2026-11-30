@@ -1,37 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Block cache: LRU sector cache for improving disk I/O performance.
- * All device traffic (including this file's own) goes through the
- * blk_io_read()/blk_io_write() pair declared in <disk.h> -- the single choke
- * point where a transfer can be validated or, for the boot self-test, made to
- * fail (T-005 fault injection).  Since C10 it is also where a transfer is
- * QUEUED: each request rides the owning device's FIFO under that device's
- * io_lock, and the drivers keep no lock of their own.
+/* Block cache: LRU sector cache for disk I/O.
  *
- * ---- C7: cache_lock is a METADATA lock, and no transfer runs under it ----
- * It used to be the middle layer of three irqsave locks all held across the
- * same device transfer (fat_fs_lock -> cache_lock -> dev->io_lock), so one
- * slow disk froze the whole machine rather than one device.  The rule now:
+ * All device traffic goes through blk_io_read()/blk_io_write() in <disk.h>
+ * -- the single choke point where a transfer can be validated or made to
+ * fail (T-005), and where it is QUEUED on the owning device's FIFO under
+ * dev->io_lock.
  *
- *   hold cache_lock for the array (valid/dirty/dev/lba/stamp/ownership),
- *   RESERVE the slot that is about to move, drop the lock, let the device
- *   run, re-take the lock to publish the result.
- *
- * Reservation is the whole mechanism, in two shapes:
- *
- *   fill    valid is cleared (no reader can find it) and busy is set, so the
- *           driver may write data[] directly while nobody else can see,
- *           evict or reuse the slot;
- *   write   dirty is cleared, busy is set, and the bytes are copied to a
- *           caller-owned bounce buffer first -- readers may still hit the
- *           slot (their copy is still correct) and a writer staging over it
- *           only re-dirties it, which the finish step leaves alone.
- *
- * Either way the slot cannot be chosen as a victim or purged while busy, so
- * the two facts that used to need the lock held through the I/O -- "this
- * data[] belongs to me" and "nobody changes it under the driver" -- are
- * carried by the entry itself.  dev->io_lock still covers the transfer (per
- * device, by design); what is gone is the machine-wide layer. */
+ * cache_lock is a METADATA lock: it covers the array (valid/dirty/busy/
+ * dev/lba/stamp) but never a transfer.  A slot about to move is reserved --
+ * fill clears valid and sets busy; write clears dirty, sets busy and copies
+ * the bytes to a bounce buffer -- so no reader, victim selection or purge
+ * can touch it while the device runs.  The lock is dropped for the I/O and
+ * re-taken to publish the result; only dev->io_lock spans the transfer. */
 #include <disk.h>
 #include <console.h>
 #include <mm/mm.h>

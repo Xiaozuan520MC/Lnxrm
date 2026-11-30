@@ -1,43 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Kernel self-test framework: the kernel asserts its own invariants while it
- * boots, so "I believe pmm hands back aligned frames" becomes "pmm proved it
- * on this machine, on this boot".
+/* Kernel self-test framework: the kernel proves its invariants on every boot.
  *
- * HOW IT WORKS
- *   Every case is one `struct ktest_case` in the `.ktest` section (KEEP'd by
- *   arch/kernel.ld, so --gc-sections cannot throw it away).  The runner walks
- *   that section and calls the cases whose stage matches: nothing is registered
- *   at runtime, so adding a test means one function and one KTEST() line.
+ * Each case is one struct ktest_case in the .ktest section (KEEP'd by
+ * arch/kernel.ld), so --gc-sections cannot drop it; ktest_run(stage) walks
+ * the section and calls the matching stage.  A case is `static void f(void)`
+ * plus one KTEST("suite", STAGE, f) line -- nothing registers at runtime.
  *
- * ADDING A TEST
- *     static void test_pmm_alignment(void)          // static, void, no args
- *     {
- *         u64 pa = pmm_alloc_order(0);
- *         K_ASSERT(pa != 0);                        // failure aborts the case
- *         K_EXPECT_EQ(pa & 0xfff, 0);               // failure is recorded only
- *     }
- *     KTEST("mm", KTEST_MM, test_pmm_alignment);
+ * Stages: EARLY after console_init(); MM after pmm/vmm/kheap/cpu; LATE
+ * after the root filesystem and scheduler, before the first user process.
  *
- * STAGES  (start_kernel runs them in this order)
- *   KTEST_EARLY  right after console_init(): no allocator yet, stack only.
- *   KTEST_MM     after pmm/vmm/kheap/cpu are up.
- *   KTEST_LATE   after the root filesystem and the scheduler, before the
- *                first user process is spawned.
- *
- * REPORTING
- *   Every failed check prints one greppable line:
- *       [ktest] FAIL <suite>.<name> <file>:<line>: <expr> [got=.. want=..]
- *   Checks outside a case (or a bare ASSERT() in kernel code) print as
- *   [selftest] FAIL <file>:<line>: ...; see console.h for the ASSERT/WARN/
- *   BUG_ON triple and the counters they share with the macros above.
- *   Each stage ends with a count line, and ktest_summary() prints the two
- *   verdicts the smoke test looks for:
- *       [ktest] selftest PASS (N cases, M checks)
- *       [selftest] N/M pass
- *   A failure prints [selftest] FAILED and panics before any user process is
- *   spawned.  `ktest=continue` boots on past a failure -- but never past a
- *   BUG_ON; `ktest=off` skips the whole framework. */
+ * A failed check prints
+ *   [ktest] FAIL <suite>.<name> <file>:<line>: <expr> [got=.. want=..]
+ * and a failing stage panics before user space unless ktest=continue;
+ * ktest=off skips the framework.  ktest_summary() prints the two verdicts
+ * smoke greps: [ktest] selftest PASS (N cases, M checks) and
+ * [selftest] N/M pass.  ASSERT/WARN/BUG_ON outside a case report through
+ * console.h's own counters. */
 #pragma once
 #include <types.h>
 

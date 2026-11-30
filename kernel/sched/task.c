@@ -11,6 +11,7 @@
 #include <mm/pagefault.h>
 #include <elf.h>
 #include <sys/cpu.h>
+#include <sys/ps2.h>
 #include <sys/spinlock.h>
 
 /* The user-visible state numbering in <abi/lnxrm_abi.h> is what `ps`
@@ -725,6 +726,12 @@ void sys_exit(int code)
 
     for (int i = 0; i < NR_FDS; i++)
         if (current->fds[i]) sys_close(i);
+
+    /* S4.3: a dying ring3 PS/2 driver hands its device back to the kernel
+     * fallback.  This runs AFTER the descriptor close above so the
+     * restore path's pending bytes are decoded by the kernel, not pushed
+     * into a ring whose only reader is this zombie. */
+    ps2_task_exit(current);
 
     /* Reparent children to init (pid 1).  A dying init cannot adopt
      * itself and a zombie cannot raise children either: in both cases the

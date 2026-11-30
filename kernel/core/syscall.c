@@ -10,6 +10,7 @@
 #include <sys/pipe.h>
 #include <sys/shm.h>
 #include <sys/dipc.h>
+#include <sys/ps2.h>
 #include <sys/sched.h>
 #include <sys/cpu.h>
 #include <sys/input.h>
@@ -1086,6 +1087,19 @@ static long h_umount(struct intr_frame *f, u64 a3)
     return vfs_umount(dir);
 }
 
+/* ps2_claim/release/cmd/write/read/irq (60..65): the ring3 driver's whole
+ * privileged surface on the i8042.  The table rows own the CAP_SYS_ADMIN
+ * gate; these wrappers only unpack rdi/rsi. */
+static long h_ps2_claim(struct intr_frame *f, u64 a3) { return sys_ps2_claim(f->rdi); }
+static long h_ps2_release(struct intr_frame *f, u64 a3) { return sys_ps2_release(f->rdi); }
+static long h_ps2_cmd(struct intr_frame *f, u64 a3)
+{ return sys_ps2_cmd(f->rdi, f->rsi); }
+static long h_ps2_write(struct intr_frame *f, u64 a3)
+{ return sys_ps2_write(f->rdi, f->rsi); }
+static long h_ps2_read(struct intr_frame *f, u64 a3) { return sys_ps2_read(f->rdi); }
+static long h_ps2_irq(struct intr_frame *f, u64 a3)
+{ return sys_ps2_irq(f->rdi, f->rsi); }
+
 /* shm_open(51) / shm_unlink(52): the name arrives as a USER address, so it
  * is copied out here exactly as open(2)/unlink(2) copy theirs -- copy_user_str
  * answers EFAULT for a pointer ring 3 could not have named, and truncates a
@@ -1277,6 +1291,15 @@ static const struct sysent sysents[LNXRM_SYSCALL_LAST + 1] = {
      * stays "/" -- neither call can detach it. */
     [SYS_mount]      = { h_mount,      GATE_ADMIN, "mount" },
     [SYS_umount]     = { h_umount,     GATE_ADMIN, "umount" },
+    /* 60..65: GATE_ADMIN.  Raw PS/2 controller access is the same
+     * administrative surface as kbd_get/input_pop: a process that can
+     * claim the keyboard can read every keystroke. */
+    [SYS_ps2_claim]   = { h_ps2_claim,   GATE_ADMIN, "ps2_claim" },
+    [SYS_ps2_release] = { h_ps2_release, GATE_ADMIN, "ps2_release" },
+    [SYS_ps2_cmd]     = { h_ps2_cmd,     GATE_ADMIN, "ps2_cmd" },
+    [SYS_ps2_write]   = { h_ps2_write,   GATE_ADMIN, "ps2_write" },
+    [SYS_ps2_read]    = { h_ps2_read,    GATE_ADMIN, "ps2_read" },
+    [SYS_ps2_irq]     = { h_ps2_irq,     GATE_ADMIN, "ps2_irq" },
 };
 
 /* Look the row up, refuse what the gates refuse, then run it.  Register

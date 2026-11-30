@@ -1,89 +1,111 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* ps2-keyboard.c: the keyboard's decode, and the ring0 half of the S1c
+/* ps2-keyboard.c: the keyboard decode, and the ring0 half of the "kbd"
  * channel.
  *
- * WHAT MOVED HERE (2026-11-17)
- *   The two lookup tables, the shift/capslock/E0 state machine and
- *   kbd_process_sc() used to sit inline in irq/isr.c between the exception
- *   vectors and the serial handler.  They are now reached through
- *   include/abi/ps2-keyboard.h -- the same header userland/mod/ps2-keyboard.c
- *   includes -- so the kernel's IRQ path and the ring3 module compile ONE
- *   table instead of two that can drift apart.
+ * IRQ1 hands each raw byte to exactly one decoder: the ring3 module while
+ * an owner exists (ps2_irq_pump -> dipc_push), the kernel otherwise
+ * (kbd_process_sc).  The module runs the SAME lnxrm_kbd_decode_ex() from
+ * include/abi/ps2-keyboard.h and sends one 4-byte lnxrm_kbd_report per
+ * produced key back through kbd_sink, which lands it where kbd_process_sc
+ * would: console inbuf, KEY event, KEYCODE event.  A boot with the module,
+ * a boot without it and sys_kbd_inject 35 therefore look identical.
  *
- * WHO DECODES (S1c, 2026-11-19)
- *   IRQ1 hands each raw byte to exactly ONE of the two decoders: the
- *   ring3 module while a descriptor holds the "kbd" channel open
- *   (dipc_push_if_listening), the kernel otherwise -- no .km on the
- *   image, or the module exited.  The module runs the SAME
- *   lnxrm_kbd_decode() and sends every character plus its modifiers back
- *   through the channel's sink (kbd_sink below), which lands it exactly
- *   where kbd_process_sc's tail would: the console inbuf, then the
- *   unified queue39-41.  A boot with the module, a boot without it and
- *   sys_kbd_inject 35 therefore cannot be told apart from outside.
- *
- * WHAT STILL DECODES HERE, AND WHY
- *   Two callers: the no-reader fallback in the IRQ1 stub, and ktest's
- *   kbd_inject_scancode(), which drives shift/caps through the real
- *   state machine without a keyboard or a module present.
- *   sys_kbd_inject 35 never decoded -- it pushes ASCII into the console
- *   inbuf directly -- so the 34/35 contract is untouched either way.
- *
- * TWO DECODERS, ONE STREAM
- *   This file owns the kernel's struct lnxrm_kbd_state; the module owns
- *   its own over the bytes it pops from the ring.  They are deliberately
- *   not shared: each byte reaches only ONE of them, so a break code seen
- *   by one must not clear the other's shift bit, and the kernel's copy is
- *   the one ktest's injector drives. */
+ * ktest's kbd_inject_scancode() drives the same state machine without a
+ * keyboard; sys_kbd_inject 35 pushes ASCII straight into the console ring
+ * and never decodes, so the 34/35 contract is untouched.  Each side keeps
+ * its own struct lnxrm_kbd_state: one byte reaches one decoder only. */
 #include <sys/cpu.h>
 #include <sys/input.h>
 #include <sys/dipc.h>
+#include <sys/ps2.h>
 #include <console.h> /* kprintf */
 #include <abi/ps2-keyboard.h>
 
 static struct lnxrm_kbd_state kbd_state;
 
-/* One make-code, decoded, pushed to both of the queues that want it. */
-void kbd_process_sc(u8 sc)
+/* Drop the fallback decoder's modifiers/prefix.  A ring3 claim starts from
+ * a clean state, and a release hands the kernel a decoder that has not
+ * seen the module's half of the stream. */
+void kbd_reset_state(void)
 {
-    char c = lnxrm_kbd_decode(&kbd_state, sc);
-    if (!c) return; /* break code, bare modifier, E0 key, unmapped index */
-
-    input_push(c);
-    /* 39: the unified queue gets the same decoded character plus the
-     * recipe (which modifiers were engaged) -- the character is already
-     * transformed, the flags say *why*.  Read the modifiers AFTER the
-     * decode, which is where they settled: the case flip above changes the
-     * character, never the state that produced it. */
-    input_push_key((int)c,
-                   (u32)(kbd_state.shift ? INPUT_MOD_SHIFT : 0) |
-                       (u32)(kbd_state.caps ? INPUT_MOD_CAPS : 0));
+    kbd_state.shift = 0;
+    kbd_state.caps = 0;
+    kbd_state.ext = 0;
+    kbd_state.num = 0;
+    kbd_state.scroll = 0;
+    kbd_state.ctrl = 0;
+    kbd_state.alt = 0;
+    kbd_state.gui = 0;
+    kbd_state.last_pressed = 0;
+    kbd_state.e1 = 0;
+    kbd_state.last_key = 0;
 }
 
-/* The ring3 module's return path (S1c): one decoded character plus the
- * modifiers that produced it, delivered with dipc_send(55).  The tail is
+/* The LED byte the kernel decoder currently implies (ktest's view of the
+ * three latches; the ring3 module owns the actual 0xED command). */
+u8 kbd_led_state(void)
+{
+    return lnxrm_kbd_led_byte(&kbd_state);
+}
+
+/* One make-code, decoded, pushed to every queue that wants it.  The ASCII
+ * product goes to the console and the unified queue's KEY event exactly as
+ * before; the keycode event (press/release/repeat + the full modifier
+ * state) follows it for compositors.  Order is KEY then KEYCODE: a reader
+ * that knows only the old event type sees the same sequence it always
+ * did, with new-type events in between that it can skip. */
+void kbd_process_sc(u8 sc)
+{
+    struct lnxrm_kbd_event ev;
+    lnxrm_kbd_decode_ex(&kbd_state, sc, &ev);
+
+    if (ev.ch) {
+        input_push(ev.ch);
+        /* 39: the unified queue gets the same decoded character plus the
+         * recipe (which modifiers were engaged) -- the character is
+         * already transformed, the flags say *why*.  Read the modifiers
+         * AFTER the decode, which is where they settled: the case flip
+         * above changes the character, never the state that produced it. */
+        input_push_key((int)ev.ch,
+                       (u32)ev.mods & (INPUT_MOD_SHIFT | INPUT_MOD_CAPS));
+    }
+    if (ev.keycode)
+        input_push_keycode((int)ev.keycode, ev.value, (u32)ev.mods);
+}
+
+/* The ring3 module's return path (S1c): one 4-byte lnxrm_kbd_report per
+ * byte that produced anything, delivered with dipc_send(55).  The tail is
  * kbd_process_sc's own -- input_push into the console inbuf, then
- * input_push_key with the modifiers read AFTER the decode -- so a takeover
- * by the module is invisible to sys_kbd_get 34, the shell and the unified
- * queue39-41.  Pairs, because the character alone cannot say why it is
- * upper-case; an odd length is a truncated pair, not a keystroke, and is
+ * input_push_key with the recipe, then input_push_keycode with the full
+ * modifier state -- so a takeover by the module is invisible to
+ * sys_kbd_get 34, the shell and the unified queue39-41.  Four-byte
+ * records because a character alone cannot say which physical key moved,
+ * whether it went down or up, or why it is upper-case; a length that is
+ * not a multiple of four is a truncated record, not a keystroke, and is
  * refused rather than half-applied.  Called outside dipc_lock (see
  * sys_dipc_send), so taking con_lock/evq_lock here is the same lock order
  * the IRQ producers already use. */
 static long kbd_sink(const u8 *buf, u32 len)
 {
-    if (len & 1) return LNXRM_EINVAL;
+    if (len & 3) return LNXRM_EINVAL;
     long fed = 0;
-    for (u32 i = 0; i + 1 < len; i += 2) {
-        char c = (char)buf[i];
-        if (!c) continue; /* the decoder's "nothing to show" answer */
-        input_push(c);
-        /* Mask to the two bits this channel defines: a module that sent
-         * anything else would be inventing modifiers the queue has no
-         * name for. */
-        input_push_key((int)c,
-                       (u32)buf[i + 1] & (INPUT_MOD_SHIFT | INPUT_MOD_CAPS));
-        fed++;
+    for (u32 i = 0; i + 3 < len; i += 4) {
+        int keycode = buf[i];
+        u32 value = buf[i + 1];
+        u32 mods = buf[i + 2];
+        char c = (char)buf[i + 3];
+        if (c) {
+            input_push(c);
+            /* Mask to the two bits a KEY event defines: a module that sent
+             * anything else would be inventing recipe bits the old event
+             * type has no name for. */
+            input_push_key((int)c,
+                           mods & (INPUT_MOD_SHIFT | INPUT_MOD_CAPS));
+        }
+        if (keycode)
+            input_push_keycode(keycode, value, mods & INPUT_MOD_MASK);
+        if (c || keycode) fed++;
     }
     return fed;
 }

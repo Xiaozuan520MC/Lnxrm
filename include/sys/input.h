@@ -19,6 +19,10 @@ extern "C" {
 
 /* producers */
 void input_push_key(int key, u32 flags); /* one decoded keystroke + mods */
+/* one keycode event: lnxrm_keys.h KEY_*, value 0 release / 1 press /
+ * 2 repeat, flags the full INPUT_MOD_* state (evq_put counts it in the
+ * `keys` bucket beside INPUT_EV_KEY). */
+void input_push_keycode(int keycode, u32 value, u32 mods);
 void input_push_mouse(int dx, int dy, u32 buttons, int wheel); /* one packet */
 /* ktest-driven: push fully-formed events verbatim, past every producer
  * and its per-packet policy.  Kernel-internal on purpose, not a syscall

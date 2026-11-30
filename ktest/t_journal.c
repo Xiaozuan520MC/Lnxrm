@@ -1,37 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* The FAT32 journal, proved rather than asserted (defect C13).
+/* The FAT32 journal, proved rather than asserted (C13).
  *
- * The driver's original "journal" was a lie: after-images that only ever
- * lived in RAM, an abort that rolled nothing back, a commit that re-wrote
- * sectors that had already been written, no log on disk and no replay.  It
- * was deleted, and GAP_ANALYSIS kept the slot open with one requirement --
- * "either really implement the log (on-disk + replay), or stop calling it
- * one".  This file is the "really implement" half made checkable.
+ * Three properties, driven through the real entry points:
+ *  1. Write-ahead: while a transaction is open none of its metadata has
+ *     reached its home location, so a crash before commit is a no-op.
+ *  2. Replay: kill the apply step after the commit is durable (the power-cut
+ *     window) and the next recovery finishes it byte for byte, then reports
+ *     clean.
+ *  3. No log, no trace: if the log refuses the records the commit never
+ *     exists, so recovery has nothing to replay and nothing is half-applied.
  *
- * Three properties, each driven through the real entry points:
- *
- *   1. Write-ahead.  While a transaction is open, none of its metadata has
- *      reached its home location.  This is what makes a crash before the
- *      commit harmless -- the operation simply never happened.
- *   2. Replay.  Kill the apply step after the commit is durable (the exact
- *      window a power cut finds) and the log still finishes the job on the
- *      next recovery pass, byte for byte, and then reports itself clean.
- *   3. No log, no trace.  If the *log* refuses the records, the commit never
- *      exists, so recovery has nothing to replay and the operation is
- *      nowhere -- not half-applied, not "mostly there".
- *
- * Faults come from blk_inject_io(), the same facility t_ioerr.c uses: arm one
- * (dev, lba) and every transfer covering it answers LNXRM_EIO exactly as a
- * dying disk would, through the cache too.  Recovery is exercised by calling
- * fat_journal_mount() again on the live mount -- it is idempotent for a clean
- * log and re-runs the replay for a committed one, which is precisely what the
- * next boot does.
- *
- * Like t_ioerr.c, these cases call the *_impl entry points directly (the
- * locked wrappers in fat32.c are for tasks), so they open and close the
- * transaction themselves.  Every case must leave the fault disarmed and the
- * transaction closed. */
+ * Faults come from blk_inject_io() (as t_ioerr.c); recovery re-calls
+ * fat_journal_mount(), which is idempotent for a clean log.  Cases call the
+ * *_impl entry points and must leave the fault disarmed and the transaction
+ * closed. */
 #include <sys/ktest.h>
 #include <console.h>
 #include <disk.h>

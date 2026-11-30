@@ -1,66 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* End-to-end coverage of every number in include/abi/lnxrm_syscalls.def.
+/* End-to-end coverage of every callable number in
+ * include/abi/lnxrm_syscalls.def, printing tag=value for an out-of-tree
+ * checker.
  *
- * Live calls (58, numbered 0..57 with no holes), all exercised below:
- *    0 read      1 write     2 open      3 close     4 lseek     5 brk
- *    6 getdent   7 dup2      8 nanosleep 9 getpid   10 fork    11 execve
- *   12 exit     13 wait4    14 kill     15 uname    16 sigaction 17 sigprocmask
- *   18 getppid  19 ps       20 sigreturn 21 diskinfo 22 mkdir
- *   23 fb_info  24 fb_clear 25 fb_fill  26 fb_char  27 fb_puts
- *   28 unlink   29 rmdir    30 rename   31 setuid
- *   32 fb_flip  33 sync     34 kbd_get  35 kbd_inject 36 kbd_info
- *   37 mouse_get 38 mouse_info 39 input_pop 40 input_info 41 input_wait
- *   42 mmap     43 munmap   44 mprotect 45 stat    46 gettimeofday 47 pipe
- *   56 arch_prctl (S3.4)   57 shutdown (S4.0 -- halt/poweroff/reboot)
+ * Not called here on purpose (their contract is asserted kernel-side):
+ *  - 48 reboot / 57 shutdown end the machine on success;
+ *  - 49 chdir / 50 getcwd would move this process's cwd under the steps
+ *    after them -- driven from lsh instead;
+ *  - 51 shm_open / 52 shm_unlink publish objects outliving the process
+ *    (ktest/t_shm.c);
+ *  - 53..55 dipc_* need channels only the kernel creates (ktest/t_dipc.c).
  *
- * 56 arch_prctl runs last among the CALLABLE tests -- see t_arch_prctl at
- * the end of this file -- because it sleeps and forks, both of which come
- * back through switch_to(), and it must hand the bases back to 0 so the
- * shell's own later calls see the same state they would have seen without
- * this test.
- *
- * 57 shutdown is deliberately NOT called here: halt/poweroff/reboot all end
- * the machine on success (a self-test that worked would end the test), so
- * they cannot be exercised from inside systest itself.  shutdown(57) is
- * hand-driven from lsh instead, and its surface (CAP_SYS_ADMIN gate,
- * EINVAL on a bad command, sync-before-power-off) is asserted in
- * ktest/t_syscall.c instead, where the task and gate tables are readable
- * directly rather than inferred from a printout.
- *
- * The three numbers appended 2026-11-15 are deliberately NOT called here:
- * 48 reboot resets the machine on success (a self-test that worked would
- * end the test), and 49 chdir / 50 getcwd belong to the shell's cd/pwd
- * builtins -- driving them from inside this file would move THIS
- * process's cwd out from under every step after it.  They are hand-
- * driven from lsh instead.
- *
- * The two appended 2026-11-16 (51 shm_open / 52 shm_unlink) are deliberately
- * NOT called here either, for a milder version of the same reason: they
- * publish state in a table of their own, so a tag this file printed about
- * them would be a claim about an object OUTLIVING the process that made it
- * -- and which of the two ends a later run's shell inherits is not this
- * file's to promise.  Their behaviour (one struct file per name, both ends
- * on one frame, unlink taking the name and not the object) is asserted
- * kernel-side in ktest/t_shm.c instead, where the frame identity can be
- * read directly rather than inferred from a printout.
- *
- * The three appended 2026-11-17 (53 dipc_open / 54 dipc_recv / 55
- * dipc_send) are not called here at all: they carry CAP_SYS_ADMIN and they
- * only ever answer about channels the KERNEL creates, so there is nothing
- * for this file to name -- a run with no driver loaded would print an
- * ENOENT tag that is a claim about a table, not about a call.  The whole
- * surface (gates, bounds, the park that 54 blocks on) is asserted in
- * ktest/t_dipc.c instead, where the ring and the wait list are readable
- * rather than inferred from a printout.  They are listed nowhere below;
- * the only thing this file owes them is that numbers above
- * LNXRM_SYSCALL_LAST stay ENOSYS.
- *
- * Numbers above LNXRM_SYSCALL_LAST are not in the table and must
- * answer LNXRM_ENOSYS (-38) -- checked at the end.
- *
- * Expected values are printed as tag=value for an out-of-tree checker.
- */
+ * 56 arch_prctl runs last because it sleeps and forks; it restores both
+ * bases to 0 so later calls see the state they would have without it.
+ * Numbers above LNXRM_SYSCALL_LAST must answer -ENOSYS, checked at the end. */
 #include "ulib.h"
 
 static volatile int got_sig;
@@ -1098,6 +1052,104 @@ static void t_input(void)
  * same address protected afterwards must answer ENOMEM rather than
  * quietly succeed over nothing.  The flip is the owner gate's happy
  * path: this pid already holds the surface, so it must land. */
+/* ---- ps2 60-65: broker contract (S4.3) ----
+ *
+ * Two environments, one test:
+ *   - normal image: the two .km modules own both roles, so every positive
+ *     call is refused.  Those refusals ARE the contract smoke checks.
+ *   - no-module image (make systest): both roles are free, so the full
+ *     positive path runs: claim/idempotence, 0xEE echo, controller config
+ *     read, irq off/on, bad arguments, release, exit auto-release, and a
+ *     forked conflict probe.
+ * Tags are distinct per mode; the no-mod checker expects the positive set.
+ */
+static void ps2_drain_kbd(void)
+{
+    for (int i = 0; i < 128; i++)
+        if (kps2_read(LNXRM_PS2_KBD) < 0) break;
+}
+
+static long ps2_read_kbd(unsigned char want)
+{
+    for (int i = 0; i < 500; i++) {
+        long v = kps2_read(LNXRM_PS2_KBD);
+        if (v == (long)want) return v;
+        if (v < 0 && v != LNXRM_EAGAIN) return v;
+        if (v < 0) ksleep_ms(1, 0);
+    }
+    return -1;
+}
+
+static void t_ps2(void)
+{
+    long rc = kps2_claim(LNXRM_PS2_KBD);
+    say("ps2.claim.kbd", rc);
+
+    if (rc == 0) {
+        /* no /mod: the full positive contract */
+        say("ps2.claim.idem", kps2_claim(LNXRM_PS2_KBD));      /* 0 */
+        say("ps2.claim.badrole", kps2_claim(9));               /* -22 */
+
+        ps2_drain_kbd();
+        say("ps2.read.empty", kps2_read(LNXRM_PS2_KBD));       /* -11 */
+
+        say("ps2.write.echo.ret", kps2_write(LNXRM_PS2_KBD, 0xEE)); /* 0 */
+        say("ps2.read.echo", ps2_read_kbd(0xEE));              /* 238 */
+
+        say("ps2.cmd.config.ret", kps2_cmd(LNXRM_PS2_KBD, 0x20)); /* 0 */
+        long cfg = kps2_read(LNXRM_PS2_KBD);
+        say("ps2.read.config.ok", cfg >= 0 && cfg <= 0xFF);    /* 1 */
+
+        say("ps2.irq.off", kps2_irq(LNXRM_PS2_KBD, 0));        /* 0 */
+        say("ps2.irq.on", kps2_irq(LNXRM_PS2_KBD, 1));         /* 0 */
+
+        say("ps2.write.badval", kps2_write(LNXRM_PS2_KBD, 0x100)); /* -22 */
+        say("ps2.cmd.badrole", kps2_cmd(9, 0));                /* -22 */
+        say("ps2.read.badrole", kps2_read(9));                 /* -22 */
+        say("ps2.irq.badval", kps2_irq(LNXRM_PS2_KBD, 2));     /* -22 */
+
+        say("ps2.release.owner", kps2_release(LNXRM_PS2_KBD)); /* 0 */
+        say("ps2.release.again", kps2_release(LNXRM_PS2_KBD)); /* -13 */
+        say("ps2.cmd.after.release", kps2_cmd(LNXRM_PS2_KBD, 0x20)); /* -13 */
+        say("ps2.write.after.release",
+            kps2_write(LNXRM_PS2_KBD, 0xEE));                  /* -13 */
+        say("ps2.read.after.release", kps2_read(LNXRM_PS2_KBD)); /* -13 */
+        say("ps2.irq.after.release", kps2_irq(LNXRM_PS2_KBD, 1)); /* -13 */
+
+        /* exit auto-release: child owns MOUSE, exits, parent claims it. */
+        int st = 0;
+        long pid = kfork();
+        if (pid == 0) {
+            say("ps2.child.claim", kps2_claim(LNXRM_PS2_MOUSE)); /* 0 */
+            kexit(0);
+        }
+        kwaitpid(pid, &st, 0);
+        say("ps2.exit.release", kps2_claim(LNXRM_PS2_MOUSE));  /* 0 */
+
+        /* claim conflict: parent owns MOUSE, child must get EBUSY. */
+        pid = kfork();
+        if (pid == 0) {
+            say("ps2.conflict.child", kps2_claim(LNXRM_PS2_MOUSE)); /* -16 */
+            kexit(0);
+        }
+        kwaitpid(pid, &st, 0);
+        say("ps2.release.mouse", kps2_release(LNXRM_PS2_MOUSE)); /* 0 */
+        return;
+    }
+
+    /* normal image: modules own both roles; the refusals are the contract */
+    say("ps2.claim.mouse", kps2_claim(LNXRM_PS2_MOUSE));       /* -16 */
+    say("ps2.claim.badrole", kps2_claim(9));                   /* -22 */
+    say("ps2.release.owner", kps2_release(LNXRM_PS2_KBD));     /* -13 */
+    say("ps2.cmd.owner", kps2_cmd(LNXRM_PS2_KBD, 0x20));       /* -13 */
+    say("ps2.write.owner", kps2_write(LNXRM_PS2_KBD, 0xEE));   /* -13 */
+    say("ps2.read.owner", kps2_read(LNXRM_PS2_KBD));           /* -13 */
+    say("ps2.irq.owner", kps2_irq(LNXRM_PS2_KBD, 1));          /* -13 */
+    say("ps2.cmd.badval", kps2_cmd(LNXRM_PS2_KBD, 0x100));     /* -22 */
+    say("ps2.write.badval", kps2_write(LNXRM_PS2_KBD, 0x100)); /* -22 */
+    say("ps2.irq.badval", kps2_irq(LNXRM_PS2_KBD, 2));         /* -22 */
+}
+
 static void t_mmap_surface(void)
 {
     long base = kmmap(0x3000, LNXRM_PROT_READ | LNXRM_PROT_WRITE);
@@ -1504,6 +1556,7 @@ int main(int argc, char **argv)
     t_kbd();
     t_mouse();
     t_input();
+    t_ps2();
     t_mmap_surface();
     t_mmap_file();
     t_stat_time();

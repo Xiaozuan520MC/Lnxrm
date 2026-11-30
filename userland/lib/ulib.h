@@ -199,12 +199,6 @@ static inline long kgettimeofday(struct lnxrm_timeval *tv, struct lnxrm_timezone
 static inline long ksync(void)
 { return syscall1(SYS_sync, 0); }
 
-/* reboot(48): flush the disk cache and reset the machine.  Gated
- * CAP_SYS_ADMIN in the dispatch table, so a plain process gets -EACCES;
- * the success path in the kernel does not return. */
-static inline long kreboot(void)
-{ return syscall1(SYS_reboot, 0); }
-
 /* shutdown(57): halt / power off / reset.  cmd is one of LNXRM_RB_* from
  * lnxrm_abi.h.  Gated CAP_SYS_ADMIN; the success path never returns. */
 static inline long kshutdown(int cmd)
@@ -241,36 +235,6 @@ static inline long kgetcwd(char *buf, size_t len)
 static inline long kpipe(int fds[2])
 { return syscall1(SYS_pipe, (long)fds); }
 
-/* shm_open(51): a NAMED shared-memory object, returned as an ordinary
- * descriptor.  Pass LNXRM_O_CREAT|LNXRM_O_EXCL to create-or-fail, `size`
- * (bytes, rounded up to a page) only when creating -- 0 on an existing
- * object is the normal way to attach to one -- and nothing to attach.
- *
- *   kmmap_file(size, PROT_READ|PROT_WRITE, LNXRM_MAP_SHARED, fd, 0)
- *
- * then gives the mapping, and EVERY descriptor of one object maps to the
- * SAME physical frames: a store through one mapping is visible through the
- * other and through every fork of either.  O_RDONLY/O_WRONLY/O_RDWR are
- * accepted and ignored (an object has one mode, O_RDWR, for everybody);
- * any other flag bit is EINVAL.  Returns the descriptor, or -EINVAL (empty
- * name, size 0, interior '/'), -ENAMETOOLONG (32 bytes or more), -ENOENT
- * (no such object, no O_CREAT), -EEXIST (O_CREAT|O_EXCL and it exists),
- * -ENOMEM (size above 1 GiB), -ENOSPC (64 objects already exist) or
- * -EMFILE (no free slot).
- *
- * The object lives until kshm_unlink(): closing every descriptor does not
- * destroy it, so the two ends of a rendezvous never have to overlap.  Note
- * that read()/write() on this descriptor are EBADF by design -- the bytes
- * live in the mapping, not behind a cursor. */
-static inline long kshm_open(const char *name, int flags, size_t size)
-{ return sys_call3(SYS_shm_open, (long)name, flags, (long)size); }
-
-/* shm_unlink(52): drop the NAME now; the object stays alive for whoever
- * still holds a descriptor or a mapping of it.  0, or -ENOENT when no such
- * name is in the table (already unlinked, or never created). */
-static inline long kshm_unlink(const char *name)
-{ return syscall1(SYS_shm_unlink, (long)name); }
-
 /* dipc_open(53): attach to a driver channel that the KERNEL created --
  * there is no dipc_create call, because which drivers exist is a kernel
  * decision, not a process's, and eight channels is the whole table.
@@ -301,6 +265,30 @@ static inline long kdipc_recv(int fd, void *buf, size_t len, long flags)
  * with no sink), -EFAULT, -EBADF.  Flags must be 0. */
 static inline long kdipc_send(int fd, const void *buf, size_t len, long flags)
 { return sys_call6(SYS_dipc_send, fd, (long)buf, (long)len, flags, 0, 0); }
+
+/* PS/2 bus broker (60..65, S4.3): the ring3 keyboard/mouse drivers own
+ * their device's reset/probe/protocol; these calls are the only way they
+ * touch the i8042.  `role` is LNXRM_PS2_KBD or LNXRM_PS2_MOUSE.
+ *
+ * claim masks that role's IRQ (so init replies are not eaten) and may
+ * answer -EAGAIN while the other role is still initializing -- retry a
+ * few times with ksleep_ms().  read answers one reply byte, -EAGAIN when
+ * the port is empty (poll), or -EACCES when this task does not own the
+ * role.  write sends one byte to 0x60 (mouse gets the 0xD4 prefix);
+ * cmd writes 0x64.  irq(role, 1) ends init and unmasks the IRQ; release
+ * restores the kernel fallback and is also implied by process exit. */
+static inline long kps2_claim(int role)
+{ return syscall1(SYS_ps2_claim, role); }
+static inline long kps2_release(int role)
+{ return syscall1(SYS_ps2_release, role); }
+static inline long kps2_cmd(int role, int val)
+{ return syscall2(SYS_ps2_cmd, role, val); }
+static inline long kps2_write(int role, int val)
+{ return syscall2(SYS_ps2_write, role, val); }
+static inline long kps2_read(int role)
+{ return syscall1(SYS_ps2_read, role); }
+static inline long kps2_irq(int role, int on)
+{ return syscall2(SYS_ps2_irq, role, on); }
 
 /* arch_prctl(56): the TLS door (S3.4).  `code` is one of the LNXRM_ARCH_*
  * values from lnxrm_abi.h -- Linux's own numbering -- and `addr` is the

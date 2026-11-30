@@ -116,12 +116,11 @@ u64 vmm_count_user_pages(u64 root);
 #define PG_U   0x004
 #define PG_PWT 0x008
 #define PG_PCD 0x010
-/* Hardware-set: the CPU raises Accessed on any translation through this entry
- * and Dirty on a WRITE through it; only a write to the PTE clears them.
- * Nothing reads PG_A; PG_D is the whole dirty story for MAP_SHARED file
- * mappings -- a shared page is written back only when bit 6 says somebody
- * stored to it, so a read-only page costs no I/O on unmap/exit. */
-#define PG_A   0x020
+/* Hardware-set: Dirty is raised on a WRITE through the entry and cleared
+ * only by a write to the PTE.  PG_D is the whole dirty story for MAP_SHARED
+ * file mappings -- a shared page is written back only when bit 6 says
+ * somebody stored to it, so a read-only page costs no I/O on unmap/exit.
+ * (Accessed, bit 5, is hardware-maintained and never read here.) */
 #define PG_D   0x040
 #define PG_PS  0x080
 /* Software bit 9 of a 4 KiB PTE: Copy-On-Write (bits 9..11 are ignored by the

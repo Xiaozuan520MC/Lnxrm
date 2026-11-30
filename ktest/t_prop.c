@@ -1,39 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* T-013: property tests -- randomised inputs, fixed seed, no panic, no overrun.
+/* Property tests: randomised inputs, fixed seed, no panic, no overrun (T-013).
  *
- * T-011/T-012 pin *hand-picked* inputs.  The defects this file exists for are
- * the ones a hand-written list does not reach: C16 (nclus truncation), C30
- * (overflow), C31 (buffer), C32 (fat_entries overflow), C33 (interval
- * semantics) are all "wrong at an offset nobody thought to type", and those
- * are exactly what random input walks into by accident.
+ * Hand-picked cases miss defects that live at an offset nobody thought to
+ * type, so the five parsed surfaces -- user/kernel copy boundary, page
+ * tables, path lengths, ELF fields and FAT 8.3 entries -- get a
+ * deterministic pseudo-random stream (PROP_SEED, mixed per case) and must
+ * satisfy three properties: nothing panics; every writable buffer is
+ * bracketed by canaries; every answer matches an independent oracle written
+ * from the header contract (never the function under test).
  *
- * So the five surfaces the kernel parses -- the user/kernel copy boundary,
- * page tables, path lengths, ELF fields and FAT 8.3 directory entries -- are
- * fed a deterministic pseudo-random stream, and every one of the 10 000 inputs
- * must satisfy:
- *
- *   1. NOTHING PANICS.  A panic shows up as the smoke test's "[PANIC]" line or
- *      a boot timeout, so this one needs no assertion of its own: it is the
- *      absence of one.
- *   2. NOTHING OVERRUNS.  Every buffer a callee may write into is bracketed by
- *      canary bytes scanned afterwards.  The GAP_ANALYSIS asks for a "canary
- *      page"; these buffers live on the stack or in a local struct, so the
- *      guard is the same idea expressed as surrounding fill bytes.
- *   3. THE ANSWER MATCHES AN ORACLE.  Each case carries a second
- *      implementation of the contract, written from the header comments
- *      (types.h, mm/mm.h, fs/vfs.c, fat32.h, elf.h) and answered by walking
- *      the page tables itself -- never by calling the function under test.
- *
- * REPRODUCIBILITY.  PROP_SEED is a constant and every case derives its own
- * stream from it (prop_mix(case_id)), so a case's inputs do not depend on the
- * order the linker happened to place the `.ktest` entries in.  A violation
- * prints case, seed and iteration number; replaying that case from that seed
- * regenerates the same inputs byte for byte.
- *
- * A violation is counted, not raised per iteration: 10 000 iterations must
- * never flood the serial log, so only the first offender of a case prints its
- * details and every case ends with K_EXPECT_EQ(prop_bad, 0). */
+ * A violation prints case, seed and iteration, so it replays byte for byte.
+ * Only the first offender of a case prints; each case ends with
+ * K_EXPECT_EQ(prop_bad, 0). */
 #include <sys/ktest.h>
 #include <console.h>
 #include <mm/mm.h>

@@ -2,35 +2,23 @@
 
 /* input_event.c: the unified input event queue, syscalls 39-40.
  *
- * One 63-slot stream wrapping every producer the machine has -- the IRQ1
- * keyboard decode path and the PS/2 aux packet tail -- so a compositor
- * pops input_pop (39) instead of touching hardware rings per device.  The
- * existing rings stay exactly what they are (console inbuf for the shell,
- * msring for mouse_get), fed by the same code as ever: this queue is an
- * overlay consumer of their producers, not a rerouting.
+ * One 63-slot stream over every producer -- the keyboard decode path and
+ * the PS/2 aux packet tail -- so a compositor pops input_pop (39) instead
+ * of touching per-device rings.  The existing rings (console inbuf for the
+ * shell, msring for mouse_get) stay and are fed by the same code: this
+ * queue is an overlay consumer, not a rerouting.
  *
- * What a producer means here:
- *  - kbd_process_sc (isr.c): one KEY per decoded make-code, carrying the
- *    shift/capslock state as flags.  Break codes and shift/capslock
- *    themselves produce nothing, and the kbd_inject 35 path types console
- *    bytes only -- synthetic terminal input is not a keystroke.
- *  - ms_feed_byte (ps2-mouse.c): one packet becomes at most three events,
- *    in the order BTN, REL, WHEEL: a BTN only when the button mask
- *    changed (a packet that repeats a held button is not a click), a REL
- *    only when the packet moved, a WHEEL only when it scrolled.  A packet
- *    with zero deltas, no wheel and no change is silence.
+ * Producers: kbd_process_sc emits one KEY (decoded character +
+ * shift/caps recipe) then one KEYCODE (lnxrm_keys.h number, 0/1/2 state,
+ * full modifier set) per byte that names a key; kbd_inject 35 types console
+ * bytes only.  ms_feed_byte turns one packet into at most BTN, REL, WHEEL,
+ * and only when something actually changed.
  *
- * Overruns drop the NEW event and count it in `dropped` -- the same
- * honest policy as both rings it rides beside (a queue full to a producer
- * means input nobody read).  Everything is non-blocking: pop answers
- * -1 (the syscall turns that into EAGAIN) and push never sleeps.  Callers
- * that want to block instead sit on the queue's private wait list
- * (waiters link themselves under evq_lock); `input_push_*` evicts one
- * waiter on each accepted event and wakes it AFTER dropping evq_lock,
- * so wakeups never nest runq_lock inside evq_lock.  The waiter rechecks
- * events / signals / timeout on wake and never dead-locks: events remain
- * in the queue until the woken caller pops them.  Serial RX bytes are
- * console-only for now -- folding them in is too. */
+ * Overruns drop the NEW event and count it in dropped.  Everything is
+ * non-blocking: pop answers -1 (EAGAIN) and push never sleeps.  Blocking
+ * consumers park on the queue's private wait list under evq_lock; a push
+ * evicts one waiter and wakes it AFTER dropping the lock, so runq_lock is
+ * never nested inside evq_lock.  Serial RX is console-only for now. */
 #include <types.h>
 #include <sys/spinlock.h>
 #include <sys/input.h>
@@ -89,6 +77,7 @@ static void evq_put(u32 type, int a, int b, u32 flags, struct task **wakee)
     __atomic_add_fetch(&ev_pushed, 1u, __ATOMIC_RELAXED);
     switch (type) {
     case INPUT_EV_KEY: __atomic_add_fetch(&ev_keys, 1u, __ATOMIC_RELAXED); break;
+    case INPUT_EV_KEYCODE: __atomic_add_fetch(&ev_keys, 1u, __ATOMIC_RELAXED); break;
     case INPUT_EV_REL: __atomic_add_fetch(&ev_rels, 1u, __ATOMIC_RELAXED); break;
     case INPUT_EV_BTN: __atomic_add_fetch(&ev_btns, 1u, __ATOMIC_RELAXED); break;
     case INPUT_EV_WHEEL: __atomic_add_fetch(&ev_wheels, 1u, __ATOMIC_RELAXED); break;
@@ -110,6 +99,20 @@ void input_push_key(int key, u32 flags)
     struct task *wakees = NULL;
     spin_lock_irqsave(&evq_lock, &f);
     evq_put(INPUT_EV_KEY, key, 0, flags, &wakees);
+    spin_unlock_irqrestore(&evq_lock, f);
+    evq_wake(wakees);
+}
+
+/* The keycode stream a compositor reads: a is the lnxrm_keys.h number,
+ * b the 0/1/2 press state, flags the full INPUT_MOD_* recipe.  Counted in
+ * the same `keys` bucket as INPUT_EV_KEY so pushed_total stays the exact
+ * sum of the by-type counters (see struct lnxrm_input_info). */
+void input_push_keycode(int keycode, u32 value, u32 mods)
+{
+    u64 f;
+    struct task *wakees = NULL;
+    spin_lock_irqsave(&evq_lock, &f);
+    evq_put(INPUT_EV_KEYCODE, keycode, (int)value, mods, &wakees);
     spin_unlock_irqrestore(&evq_lock, f);
     evq_wake(wakees);
 }

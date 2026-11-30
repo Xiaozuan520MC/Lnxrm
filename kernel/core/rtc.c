@@ -1,35 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* CMOS real-time clock: the one wall-clock source this machine has.
+/* CMOS real-time clock: the one wall-clock source.
  *
- * Three layers, deliberately in this order:
+ * Three layers: rtc_utc_now() does the raw register reads (UIP wait, BCD,
+ * century byte) and can fail; wall_clock() samples it ONCE together with
+ * the TSC and answers later calls by arithmetic, so it never touches a
+ * port, never waits and cannot step backwards; rtc_format() renders an
+ * epoch second for the log.
  *
- *   1. rtc_utc_now()     raw register reads -- port I/O, a wait for the
- *                        RTC's own update to finish, BCD decoding, the
- *                        century byte.  Slow, and it can fail.
- *   2. wall_clock()      samples (1) ONCE, on the first call, and keeps
- *                        the reading together with the TSC at that
- *                        moment.  Every later call is arithmetic on the
- *                        calibrated TSC, so it never touches a port,
- *                        never waits, and cannot step backwards -- two
- *                        properties a clock is useless without.
- *   3. rtc_format()      turns an epoch second back into a calendar line
- *                        for the log, which is how a human confirms at a
- *                        glance that the guest agrees with the host.
- *
- * UTC, with no time zone and no DST: the CMOS is set that way by default
- * on QEMU and on PC hardware, and this kernel has no rule to apply even
- * if it were not.  gettimeofday()'s timezone argument therefore reports
- * zeros, exactly as Linux's does.
- *
- * Why sample once instead of reading the RTC per call: a per-call read
- * would cost a UIP wait (up to ~1 s if a call lands inside the RTC's
- * update window) and a port access from whichever CPU asked, and the RTC
- * only ever moves forward anyway -- it has a one-second resolution, so
- * reading it again can only subtract precision the TSC already gives for
- * free.  The sample and the TSC that anchors it are taken under one
- * one-shot state machine (see wall_clock), because two CPUs racing their
- * first gettimeofday would otherwise publish two different bases. */
+ * UTC, no time zone or DST: gettimeofday()'s timezone reports zeros, like
+ * Linux.  The one-shot sample is guarded so two CPUs racing their first
+ * gettimeofday cannot publish different bases. */
 #include <types.h>
 #include <io.h>
 #include <string.h>

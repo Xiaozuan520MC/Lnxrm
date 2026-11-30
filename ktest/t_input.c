@@ -19,8 +19,11 @@
 #include <sys/sched.h>
 #include <sys/cpu.h>
 #include <sys/input.h>
+#include <sys/ps2.h>
 #include <sys/vfs.h>
 #include <abi/lnxrm_abi.h>
+#include <abi/lnxrm_keys.h>
+#include <abi/ps2-keyboard.h>
 
 #define EVT_VA   (USER_BASE + 0xF000) /* nobody else in ktest/ maps this */
 #define EV_VA    (EVT_VA + 0x40)      /* one-event receiver */
@@ -29,9 +32,11 @@
 #define BAD_VA   (USER_BASE + 0xC000) /* kept unmapped for EFAULT probes */
 
 /* scancode set 1 constants, the decode path's own (see isr.c) */
-#define SC_A_MAKE   0x1E
-#define SC_LSHIFT   0x2A
-#define SC_CAPSLOCK 0x3A
+#define SC_A_MAKE     0x1E
+#define SC_LSHIFT     0x2A
+#define SC_CAPSLOCK   0x3A
+#define SC_NUMLOCK    0x45
+#define SC_SCROLLLOCK 0x46
 #define SC_BREAK(sc) ((u8)((sc) | 0x80))
 
 static void uput(u64 va, const void *src, size_t n)
@@ -78,8 +83,10 @@ static u32 evq_drain(void)
     bool first = true;
     while (input_event_pop(&e) == 0) {
         if (!first) K_EXPECT(e.seq > last);
-        K_EXPECT(e.type != INPUT_EV_NONE && e.type <= INPUT_EV_WHEEL);
-        K_EXPECT(e.flags == 0 || e.type == INPUT_EV_KEY); /* mods: KEY only */
+        K_EXPECT(e.type != INPUT_EV_NONE && e.type <= INPUT_EV_KEYCODE);
+        /* mods: KEY (shift/caps recipe) and KEYCODE (full state) only */
+        K_EXPECT(e.flags == 0 || e.type == INPUT_EV_KEY ||
+                 e.type == INPUT_EV_KEYCODE);
         K_EXPECT_EQ(e.resv, 0u);
         last = e.seq;
         first = false;
@@ -163,18 +170,31 @@ static void test_input_keyboard_events(void)
     u32 last_seq = 0;
     bool seen = false;
 
+    u32 kc_events = 0;
+
+/* Pop events until the next KEY, accounting for the KEYCODE records that
+ * now interleave with it (the dedicated case below checks their payload).
+ * Every popped event still answers the seq/type invariants. */
 #define POP_KEY_EVT(ch, want_flags)                                            \
     do {                                                                       \
-        K_EXPECT_EQ(syscall_probe(SYS_input_pop, EV_VA, 0, 0), 1);             \
-        uget(&e, EV_VA, sizeof(e));                                            \
-        K_EXPECT_EQ(e.type, INPUT_EV_KEY);                                     \
+        for (;;) {                                                             \
+            K_ASSERT_EQ(syscall_probe(SYS_input_pop, EV_VA, 0, 0), 1);         \
+            uget(&e, EV_VA, sizeof(e));                                        \
+            K_EXPECT(e.type == INPUT_EV_KEY || e.type == INPUT_EV_KEYCODE);    \
+            if (seen) K_EXPECT(e.seq > last_seq);                              \
+            last_seq = e.seq;                                                  \
+            seen = true;                                                       \
+            if (e.type == INPUT_EV_KEYCODE) {                                  \
+                K_EXPECT(e.b >= 0 && e.b <= 2); /* release/press/repeat */     \
+                kc_events++;                                                   \
+                continue;                                                      \
+            }                                                                  \
+            break;                                                             \
+        }                                                                      \
         K_EXPECT_EQ(e.a, (long)(ch));                                          \
         K_EXPECT_EQ(e.flags, (u32)(want_flags));                               \
         K_EXPECT_EQ(e.b, 0);                                                   \
         K_EXPECT_EQ(e.resv, 0u);                                               \
-        if (seen) K_EXPECT(e.seq > last_seq);                                  \
-        last_seq = e.seq;                                                      \
-        seen = true;                                                           \
     } while (0)
 
     K_ASSERT_EQ((long)kbd_pending(), 0); /* the ring we borrow starts empty */
@@ -184,8 +204,8 @@ static void test_input_keyboard_events(void)
     kbd_stats(&c0);
     input_event_stats(&s0);
 
-    /* a modifier down is control state, not a keystroke: nothing for the
-     * console, nothing for the queue */
+    /* a modifier down is control state: nothing for the console and no KEY
+     * event (the KEYCODE that does follow is consumed by the next pop) */
     kbd_inject_scancode(SC_LSHIFT);
     K_EXPECT_EQ((long)kbd_pending(), 0);
 
@@ -195,7 +215,7 @@ static void test_input_keyboard_events(void)
     K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), 'A');
     POP_KEY_EVT('A', INPUT_MOD_SHIFT);
 
-    /* break codes are state, not input: never an event */
+    /* break codes produce no KEY (their KEYCODE release is consumed too) */
     kbd_inject_scancode(SC_BREAK(SC_A_MAKE));
     kbd_inject_scancode(SC_BREAK(SC_LSHIFT));
     K_EXPECT_EQ((long)kbd_pending(), 0);
@@ -215,6 +235,14 @@ static void test_input_keyboard_events(void)
     kbd_inject_scancode(SC_A_MAKE);
     K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), 'a');
     POP_KEY_EVT('a', 0);
+    /* that make's KEYCODE trails its KEY: take it too, so the queue is
+     * empty and the count below covers every event */
+    K_EXPECT_EQ(syscall_probe(SYS_input_pop, EV_VA, 0, 0), 1);
+    uget(&e, EV_VA, sizeof(e));
+    K_EXPECT_EQ(e.type, INPUT_EV_KEYCODE);
+    K_EXPECT_EQ(e.a, (long)LNXRM_KEY_A);
+    K_EXPECT_EQ(e.b, 1);
+    kc_events++;
 
     /* kbd_inject 35 types console bytes and stays out of the queue --
      * synthetic terminal input is not a keystroke: only the real decode
@@ -229,16 +257,19 @@ static void test_input_keyboard_events(void)
     K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), LNXRM_EAGAIN);
     K_EXPECT_EQ((long)kbd_pending(), 0); /* console ring still clean */
 
-    /* accounting: four KEY events, nothing else, no drops, and scancode
-     * injection faithfully left kbd_scans (the hardware detector) exactly
-     * where it was */
+    /* accounting: four KEY and nine KEYCODE events -- one per make/break
+     * byte that names a key, plus the two capslock makes and shift's own
+     * down/up (a modifier is a key now) -- nothing else, no drops, and
+     * scancode injection faithfully left kbd_scans (the hardware detector)
+     * exactly where it was */
     input_event_stats(&s1);
     kbd_stats(&c1);
-    K_EXPECT_EQ((long)s1.keys, (long)s0.keys + 4);
+    K_EXPECT_EQ(kc_events, 9u);
+    K_EXPECT_EQ((long)s1.keys, (long)s0.keys + 4 + 9);
     K_EXPECT_EQ((long)s1.rel, (long)s0.rel);
     K_EXPECT_EQ((long)s1.btn, (long)s0.btn);
     K_EXPECT_EQ((long)s1.wheel, (long)s0.wheel);
-    K_EXPECT_EQ((long)s1.pushed_total, (long)s0.pushed_total + 4);
+    K_EXPECT_EQ((long)s1.pushed_total, (long)s0.pushed_total + 4 + 9);
     K_EXPECT_EQ((long)s1.dropped, (long)s0.dropped);
     K_EXPECT_EQ((long)s1.pending, 0);
     K_EXPECT_EQ((long)c1.ps2_scans, (long)c0.ps2_scans);
@@ -247,6 +278,247 @@ static void test_input_keyboard_events(void)
 
 #undef POP_KEY_EVT
     page_unmap(pa);
+}
+
+/* The keycode event model: one INPUT_EV_KEYCODE per byte that names a key,
+ * carrying an lnxrm_keys.h number, 0 release / 1 press / 2 typematic
+ * repeat, and the full modifier state.  ASCII keys keep their KEY event
+ * first; arrows and modifiers produce only the keycode. */
+static void test_input_keycodes(void)
+{
+    struct lnxrm_input_info s0, s1;
+    struct lnxrm_input_event e;
+    u64 pa = page_map();
+
+    K_ASSERT_EQ((long)kbd_pending(), 0); /* the ring we borrow starts empty */
+    u32 q0 = input_event_pending();
+    K_EXPECT_EQ(evq_drain(), q0);
+    /* Start from a resting decoder: the previous case ends with its last
+     * 'a' still down (no break was ever sent for it), and the repeat
+     * detector below must not read that as a typematic repeat. */
+    kbd_reset_state();
+    input_event_stats(&s0);
+
+#define POP_EV(tp)                                                             \
+    do {                                                                       \
+        K_EXPECT_EQ(syscall_probe(SYS_input_pop, EV_VA, 0, 0), 1);             \
+        uget(&e, EV_VA, sizeof(e));                                            \
+        K_EXPECT_EQ(e.type, (tp));                                             \
+        K_EXPECT_EQ(e.resv, 0u);                                               \
+    } while (0)
+
+#define POP_ASCII(ch, want_flags)                                              \
+    do {                                                                       \
+        POP_EV(INPUT_EV_KEY);                                                  \
+        K_EXPECT_EQ(e.a, (long)(ch));                                          \
+        K_EXPECT_EQ(e.b, 0);                                                   \
+        K_EXPECT_EQ(e.flags, (u32)(want_flags));                               \
+    } while (0)
+
+#define POP_KC(kc, val, want_mods)                                             \
+    do {                                                                       \
+        POP_EV(INPUT_EV_KEYCODE);                                              \
+        K_EXPECT_EQ(e.a, (long)(kc));                                          \
+        K_EXPECT_EQ(e.b, (long)(val));                                         \
+        K_EXPECT_EQ(e.flags, (u32)(want_mods));                                \
+    } while (0)
+
+    /* 'a': KEY then KEYCODE, value 1 */
+    kbd_inject_scancode(SC_A_MAKE);
+    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), 'a');
+    POP_ASCII('a', 0);
+    POP_KC(LNXRM_KEY_A, 1, 0);
+
+    /* a second make with no break in between is the typematic repeat */
+    kbd_inject_scancode(SC_A_MAKE);
+    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), 'a');
+    POP_ASCII('a', 0);
+    POP_KC(LNXRM_KEY_A, 2, 0);
+
+    kbd_inject_scancode(SC_BREAK(SC_A_MAKE));
+    POP_KC(LNXRM_KEY_A, 0, 0);
+
+    /* E0 arrow: keycode only -- no KEY and no console byte */
+    kbd_inject_scancode(0xE0);
+    kbd_inject_scancode(0x48);
+    POP_KC(LNXRM_KEY_UP, 1, 0);
+    kbd_inject_scancode(0xE0);
+    kbd_inject_scancode(SC_BREAK(0x48));
+    POP_KC(LNXRM_KEY_UP, 0, 0);
+    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), LNXRM_EAGAIN);
+
+    /* left shift is a key of its own; it reports the state it just set */
+    kbd_inject_scancode(SC_LSHIFT);
+    POP_KC(LNXRM_KEY_LEFTSHIFT, 1, INPUT_MOD_SHIFT);
+
+    /* shift+1: ch '!', keycode KEY_1, the recipe on both events */
+    kbd_inject_scancode(0x02);
+    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), '!');
+    POP_ASCII('!', INPUT_MOD_SHIFT);
+    POP_KC(LNXRM_KEY_1, 1, INPUT_MOD_SHIFT);
+
+    kbd_inject_scancode(SC_BREAK(0x02)); /* shift is still down on the release */
+    POP_KC(LNXRM_KEY_1, 0, INPUT_MOD_SHIFT);
+    kbd_inject_scancode(SC_BREAK(SC_LSHIFT)); /* now it is up */
+    POP_KC(LNXRM_KEY_LEFTSHIFT, 0, 0);
+
+    /* right ctrl is E0 1D: its own keycode, not left ctrl's */
+    kbd_inject_scancode(0xE0);
+    kbd_inject_scancode(0x1D);
+    POP_KC(LNXRM_KEY_RIGHTCTRL, 1, INPUT_MOD_CTRL);
+    kbd_inject_scancode(0xE0);
+    kbd_inject_scancode(SC_BREAK(0x1D));
+    POP_KC(LNXRM_KEY_RIGHTCTRL, 0, 0);
+
+    /* Pause is E1 1D 45 E1 9D C5: the 1D/45 inside are not LEFTCTRL and
+     * NUMLOCK, so the prefix swallows them -- no event, no latch moved */
+    {
+        static const u8 pause_seq[6] = {0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5};
+        u8 led_before = kbd_led_state();
+        for (int i = 0; i < 6; i++) kbd_inject_scancode(pause_seq[i]);
+        K_EXPECT_EQ(syscall_probe(SYS_input_pop, EV_VA, 0, 0), LNXRM_EAGAIN);
+        K_EXPECT_EQ(kbd_led_state(), led_before);
+    }
+
+    /* a wire index neither table names is silence */
+    kbd_inject_scancode(0x70);
+    K_EXPECT_EQ(syscall_probe(SYS_input_pop, EV_VA, 0, 0), LNXRM_EAGAIN);
+
+    /* 3 KEY + 11 KEYCODE = 14, nothing else */
+    input_event_stats(&s1);
+    K_EXPECT_EQ((long)s1.keys, (long)s0.keys + 14);
+    K_EXPECT_EQ((long)s1.pushed_total, (long)s0.pushed_total + 14);
+    K_EXPECT_EQ((long)s1.dropped, (long)s0.dropped);
+    K_EXPECT_EQ((long)s1.pending, 0);
+    K_EXPECT_EQ((long)kbd_pending(), 0);
+
+#undef POP_KC
+#undef POP_ASCII
+#undef POP_EV
+    page_unmap(pa);
+}
+
+/* The 0xED LED byte -- scroll bit0, num bit1, caps bit2 -- both as the
+ * shared pure function and through the real kernel decoder: the three
+ * latches toggle on the make code only, and an E0-prefixed 0x45/0x46 is
+ * not the lock key.  The physical LED belongs to the ring3 module; this
+ * case pins the decision it sends. */
+static void test_input_kbd_led_bits(void)
+{
+    struct lnxrm_kbd_state st;
+    st.shift = 0;
+    st.caps = 0;
+    st.ext = 0;
+    st.num = 0;
+    st.scroll = 0;
+
+    K_EXPECT_EQ(lnxrm_kbd_led_byte(&st), 0x00);
+    st.num = 1;
+    K_EXPECT_EQ(lnxrm_kbd_led_byte(&st), 0x02);
+    st.caps = 1;
+    K_EXPECT_EQ(lnxrm_kbd_led_byte(&st), 0x06);
+    st.scroll = 1;
+    K_EXPECT_EQ(lnxrm_kbd_led_byte(&st), 0x07);
+    st.num = 0;
+    st.caps = 0;
+    st.scroll = 0;
+    K_EXPECT_EQ(lnxrm_kbd_led_byte(&st), 0x00);
+
+    u8 led0 = kbd_led_state(); /* whatever the earlier cases left behind */
+
+    kbd_inject_scancode(SC_NUMLOCK);
+    K_EXPECT_EQ(kbd_led_state(), (u8)(led0 ^ 0x02));
+    kbd_inject_scancode(SC_BREAK(SC_NUMLOCK)); /* break: no toggle */
+    K_EXPECT_EQ(kbd_led_state(), (u8)(led0 ^ 0x02));
+
+    kbd_inject_scancode(SC_SCROLLLOCK);
+    K_EXPECT_EQ(kbd_led_state(), (u8)(led0 ^ 0x03));
+    kbd_inject_scancode(SC_BREAK(SC_SCROLLLOCK));
+    K_EXPECT_EQ(kbd_led_state(), (u8)(led0 ^ 0x03));
+
+    /* E0 shares the base index; extended 45/46 must not move a latch */
+    kbd_inject_scancode(0xE0);
+    kbd_inject_scancode(SC_NUMLOCK);
+    K_EXPECT_EQ(kbd_led_state(), (u8)(led0 ^ 0x03));
+    kbd_inject_scancode(0xE0);
+    kbd_inject_scancode(SC_SCROLLLOCK);
+    K_EXPECT_EQ(kbd_led_state(), (u8)(led0 ^ 0x03));
+
+    /* an even number of toggles: the state ends exactly as it began */
+    kbd_inject_scancode(SC_NUMLOCK);
+    kbd_inject_scancode(SC_SCROLLLOCK);
+    K_EXPECT_EQ(kbd_led_state(), led0);
+    K_EXPECT_EQ((long)kbd_pending(), 0); /* locks are state, not keys */
+
+    struct lnxrm_input_event ev;
+    while (input_event_pop(&ev) == 0) {} /* leave the queue as found */
+    K_EXPECT_EQ(input_event_pending(), 0);
+}
+
+/* S4.3 deferred restore: a release while the OTHER role holds the init
+ * gate must not interleave a second command stream on the controller; it
+ * marks the role dirty, and the next claim performs the physical restore
+ * inside its own gate.  Three fake owners drive the exact syscall bodies.
+ * KTEST_LATE runs before /bin/init, so no module can be scheduled into
+ * the window this case is trying to observe. */
+static void test_input_ps2_deferred_restore(void)
+{
+    struct task ta, tb, tc;
+    memset(&ta, 0, sizeof(ta));
+    memset(&tb, 0, sizeof(tb));
+    memset(&tc, 0, sizeof(tc));
+    ta.pid = 9001;
+    tb.pid = 9002;
+    tc.pid = 9003;
+
+    K_ASSERT_EQ(ps2_ktest_init_role(), -1); /* no module at KTEST_LATE */
+
+    /* ta: own KBD and close its init gate with irq(on) */
+    K_EXPECT_EQ(ps2_ktest_claim(LNXRM_PS2_KBD, &ta), 0);
+    K_EXPECT_EQ(ps2_ktest_init_role(), LNXRM_PS2_KBD);
+    K_EXPECT_EQ(ps2_ktest_irq(LNXRM_PS2_KBD, 1, &ta), 0);
+    K_EXPECT_EQ(ps2_ktest_init_role(), -1);
+
+    /* tb: own MOUSE and leave the gate open (mid reset/probe) */
+    K_EXPECT_EQ(ps2_ktest_claim(LNXRM_PS2_MOUSE, &tb), 0);
+    K_EXPECT_EQ(ps2_ktest_init_role(), LNXRM_PS2_MOUSE);
+
+    /* ta releases KBD now: its restore cannot run over tb's sequence */
+    K_EXPECT_EQ(ps2_ktest_release(LNXRM_PS2_KBD, &ta), 0);
+    K_EXPECT_EQ(ps2_ktest_dirty(LNXRM_PS2_KBD), 1);
+    K_EXPECT_EQ(ps2_ktest_init_role(), LNXRM_PS2_MOUSE); /* still tb's */
+
+    /* tb ends its window; the debt survives the gate going back to -1 */
+    K_EXPECT_EQ(ps2_ktest_irq(LNXRM_PS2_MOUSE, 1, &tb), 0);
+    K_EXPECT_EQ(ps2_ktest_init_role(), -1);
+    K_EXPECT_EQ(ps2_ktest_dirty(LNXRM_PS2_KBD), 1);
+
+    /* tc's claim pays it, inside the new gate */
+    K_EXPECT_EQ(ps2_ktest_claim(LNXRM_PS2_KBD, &tc), 0);
+    K_EXPECT_EQ(ps2_ktest_dirty(LNXRM_PS2_KBD), 0);
+    K_EXPECT_EQ(ps2_ktest_init_role(), LNXRM_PS2_KBD);
+
+    /* teardown: both roles return to nobody, nothing stays owed */
+    K_EXPECT_EQ(ps2_ktest_release(LNXRM_PS2_KBD, &tc), 0);
+    K_EXPECT_EQ(ps2_ktest_release(LNXRM_PS2_MOUSE, &tb), 0);
+    K_EXPECT_EQ(ps2_ktest_init_role(), -1);
+    K_EXPECT_EQ(ps2_ktest_dirty(LNXRM_PS2_KBD), 0);
+    K_EXPECT_EQ(ps2_ktest_dirty(LNXRM_PS2_MOUSE), 0);
+
+    /* The releases above really talked to the controller: F6/F4 are
+     * acknowledged with 0xFA, and those bytes reach the kernel fallback
+     * through drain_pending.  The keyboard's 0xFA decodes to nothing, but
+     * a mouse 0xFA carries the packet sync bit, so the fallback decoder
+     * can hold a half-built packet this case never fed.  Clear the
+     * decoder and both rings: the neighbour cases' "starts empty"
+     * invariants are this case's to restore. */
+    mouse_reset_state();
+    struct lnxrm_mouse_state m;
+    while (mouse_pop(&m) == 0) {}
+    struct lnxrm_input_event ev;
+    while (input_event_pop(&ev) == 0) {}
+    K_EXPECT_EQ((long)ms_pending(), 0);
+    K_EXPECT_EQ(input_event_pending(), 0);
 }
 
 static void test_input_mouse_events(void)
@@ -486,6 +758,9 @@ static void test_input_waitlist_atomicity(void)
 
 KTEST("input", KTEST_LATE, test_input_syscall_surface);
 KTEST("input", KTEST_LATE, test_input_keyboard_events);
+KTEST("input", KTEST_LATE, test_input_keycodes);
+KTEST("input", KTEST_LATE, test_input_kbd_led_bits);
+KTEST("input", KTEST_LATE, test_input_ps2_deferred_restore);
 KTEST("input", KTEST_LATE, test_input_mouse_events);
 KTEST("input", KTEST_LATE, test_input_queue_fill_drop_order);
 KTEST("input", KTEST_LATE, test_input_waitlist_atomicity);

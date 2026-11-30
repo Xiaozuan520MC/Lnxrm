@@ -27,7 +27,7 @@ boot_flag:      dw 0xAA55           ; 0x1FE
 entry_jump:     jmp short real_start    ; 0x200: loader enters here
                                 ; 0x202 header signature
                 db 'H','d','r','S'
-version:        dw 0x0208           ; protocol 2.08
+version:        dw 0x020f           ; protocol 2.15 (acpi_rsdp_addr / EFI handover)
 realmode_swtch: dd 0                ; none
 start_sys_seg:  dw 0x1000
 kernel_version: dw kvstr - $$       ; offset of version string
@@ -46,16 +46,16 @@ initrd_addr_max: dd 0x7FFFFFFF
 kernel_alignment: dd 16
 relocatable_kernel: db 0
 min_alignment:  db 0
-xloadflags:     dw 1                ; XLF_KERNEL_64
+xloadflags:     dw 9                ; XLF_KERNEL_64 | XLF_EFI_HANDOVER_64 (bit 3)
 cmdline_size:   dd 2048
 hardware_subarch: dd 0
 hw_subarch_data: dq 0
 payload_offset: dd 0
 payload_length: dd 0
 setup_data:     dq 0
-pref_address:   dq 0
+pref_address:   dq 0x100000        ; the decompress stub uses absolute addresses
 init_size:      dd 0x400000
-handover_offset: dd 0
+handover_offset: dd 0              ; patched by scripts/patch_bzimage.py
 
 times 0x270-($-$$) db 0             ; canary: overrunning the header fails here
 

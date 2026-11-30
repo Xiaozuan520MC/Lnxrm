@@ -333,60 +333,24 @@ static void fb_copy_fwd(volatile void *dst, const volatile void *src, size_t n)
 }
 
 /* ---- double buffering ----
- * Everything below draws into fb_ptr, which is the back surface whenever one
- * could be mapped (fb_back_init()).  Presenting is deliberately not the
- * caller's job for ordinary output: the console has a stream of characters, not
- * frames, so a console write marks its region dirty and lets the batch boundary
- * (fb_console_flush) decide when the screen is worth updating, while a drawing
- * program does have frames and calls fb_flip() to land one as one.
  *
- * Dirty tracking is a *region*, not a flag: fb_mark_dirty(x,y,w,h) unions the
- * box each write covered into (fb_dx0..fb_dx1, fb_dy0..fb_dy1) and a present
- * copies exactly that box, so a char cell costs an 8x16 copy instead of the
- * whole surface.  The box is sound because fb_console_init() clears the whole
- * surface before the first flip and every write afterwards marks its box;
- * fbc_scroll()'s raw fb_copy_fwd() is the one write that bypasses fb_store_px(),
- * so it marks its rows itself.
+ * Everything below draws into fb_ptr, the back surface when one was mapped
+ * (fb_back_init()).  The console marks its dirty region and lets the batch
+ * boundary present it; a drawing program has frames and calls fb_flip().
  *
- * Two rules keep a mark from being lost to a present running on the other CPU
- * -- a lost *region* would sit in the back surface until something marked it
- * again, so both rules are structural:
+ * Dirty tracking is a region, not a flag: fb_mark_dirty(x,y,w,h) unions the
+ * box each write covered, and a present copies exactly that box.  Two rules
+ * keep a mark from being lost to a present on the other CPU:
+ *  - mark AFTER the store, under fb_box_lock, so a present may skip a write
+ *    not yet marked but can never consume a mark for a write that has not
+ *    happened;
+ *  - the present consumes the box under fb_box_lock and copies pixels under
+ *    console_out_lock, which every back-surface writer holds for its write.
  *
- *  - Mark after the store, never before (under fb_box_lock).  A present may
- *    then skip a write that is not marked yet (one more frame for it), but it
- *    can never consume the mark of a write that has not happened.
- *  - The present consumes the box (flag down, box emptied) under fb_box_lock
- *    and copies the pixels under console_out_lock.  Every back-surface writer
- *    holds console_out_lock for its whole write, so the copy reads one
- *    consistent frame; a mark needs that lock too, so it lands before the copy
- *    (its pixels are in it) or after (a fresh box, presented next).
- *
- * fb_box_lock is held for about a dozen stores on each side (irqsave: handlers
- * print); console_out_lock spans the copy itself, a WB->WC blast over the dirty
- * box of at most a couple of milliseconds with the aperture in WC
- * (fb_memtype_program).
- *
- * Presenting is split between three callers:
- *
- *  - Once the timer runs, the BSP's tick presents: at most one copy every
- *    FB_PRESENT_TICKS ticks, always in the timer handler -- never in whatever
- *    context printed the byte, so a burst of kprintfs becomes one present.
- *    The batch gate is shut for good after the first tick (fb_present_wanted):
- *    reopening it for the rest of a tick made a fast-scrolling console present
- *    once per 64-byte chunk and run at a crawl.
- *  - Before the first tick (fb_init() through kernel_spawn, which includes all
- *    of ktest stage 3), jiffies never advances, so the console presents itself
- *    at its batch boundary: kvprintf and console_write emit under
- *    console_out_lock and call fb_console_flush() at console_out_unlock, so
- *    each message lands as one frame.  Coalescing on the batch rather than a
- *    character count is what makes the boot log advance as printed -- the whole
- *    boot log is ~3 KB, so a once-per-1024-characters clock showed three
- *    frames for the entire boot.
- *  - fb_present_due() keeps that character count as a backstop for output that
- *    never crosses the console lock; it cannot fire inside one batch (kvprintf
- *    formats into 1024 bytes, console_write chunks 64).  The paths that halt
- *    before the timer ever starts (panic, the kernel_spawn failure loop) flip
- *    the surface themselves for the same reason. */
+ * Presenters: the BSP tick (at most one copy per FB_PRESENT_TICKS, never
+ * from the printing context); the console batch boundary before the first
+ * tick; fb_present_due() as a backstop for output that never crosses the
+ * console lock.  Paths that halt before the timer starts flip themselves. */
 #define FB_PRESENT_TICKS  2    /* HZ=100 -> a dirty box shows within 20 ms */
 #define FB_PRESENT_CHARS 1024  /* unlocked-output backstop, see above */
 

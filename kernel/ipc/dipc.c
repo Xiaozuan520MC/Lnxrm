@@ -1,37 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /* dipc_open(53) / dipc_recv(54) / dipc_send(55): driver inter-process
- * communication channels (S1a).  The contract is spelled out in
- * include/sys/dipc.h; this file is the mechanism.
+ * communication channels.  include/sys/dipc.h states the contract; this
+ * file is the mechanism:
  *
- * The three pieces, and why each one is where it is:
+ *  1. A NAME table owning one struct file per channel, built like shm.c's:
+ *     every opener shares one file (so mm/filepage.c's pointer-keyed cache
+ *     cannot split the ring), a synthesised V_REG vnode sits behind priv,
+ *     and close_node frees the channel once the last reference goes.
+ *     Nothing here is reachable through shm_open.
+ *  2. A BYTE RING in the channel's file page, indexed by a header at its
+ *     front; the kernel edits it under dipc_lock, a ring3 mapping reads the
+ *     same frame.
+ *  3. A DOORBELL: one wait list on task->wait_next, woken strictly outside
+ *     dipc_lock.
  *
- *  1. A NAME TABLE that owns one struct file per channel, built exactly
- *     like kernel/fs/shm.c's -- same "every opener shares one file" trick
- *     (so mm/filepage.c's pointer-keyed cache cannot split the ring across
- *     two frames), same synthesised V_REG vnode behind file->priv (so
- *     sys_mmap's gate opens and C42's "priv set, drv NULL" stays true),
- *     same two lifetimes and one door (name until destroy, bytes until the
- *     last reference, both ending in dipc_close_node behind vfs_close_file's
- *     refcount gate).  The one deliberate difference: NOTHING here is
- *     reachable through shm_open, so the raw stream is not a user-named
- *     object anybody can open.
- *
- *  2. A BYTE RING in the channel's own file page, indexed by a header at
- *     the front of that page.  The kernel reads and writes it under
- *     dipc_lock; a ring3 consumer that mmaps the same descriptor reads the
- *     very same bytes through its own mapping of the frame.
- *
- *  3. A DOORBELL: one wait list per channel on task->wait_next, pushed and
- *     popped under dipc_lock and woken strictly outside it.
- *
- * Locking, in full: there is ONE lock, dipc_lock, and it guards the table,
- * the ring indices and every wait list.  It is irqsave because dipc_push
- * runs from IRQ1/IRQ12.  Nothing allocates, reads a disk, kprintfs or
- * parks while it is held -- copy_to_user/copy_from_user are pure memcpy
- * behind a SMAP window and take no lock of their own, which is what lets
- * the byte move straight from frame to user buffer with no bounce buffer
- * on the 32 KiB kernel stack. */
+ * There is ONE lock.  It is irqsave because dipc_push runs from IRQ1/IRQ12;
+ * nothing allocates, reads a disk, kprintfs or parks under it. */
 #include <sys/dipc.h>
 #include <sys/vfs.h>
 #include <sys/sched.h>
@@ -381,16 +366,12 @@ int dipc_destroy(const char *name)
 
 /* ---- the producer's door ---- */
 
-/* Shared body of the two producer doors.  With need_reader set, the byte
- * is stored only while a descriptor other than the entry's own holds the
- * channel open, and *owned answers whether that was the
- * case -- the IRQ stubs use it to decide who decodes.  The wake chain is
- * detached under the lock and woken outside it either way: dipc_push runs
- * from IRQ1, so no lock may be held across sched_wake_task. */
-static u32 dipc_push_common(const char *name, const u8 *buf, u32 len,
-                            bool need_reader, bool *owned)
+/* Append up to `len` bytes to `name`'s ring and wake every waiter outside
+ * the lock: this runs from IRQ1, so no lock may be held across
+ * sched_wake_task.  A full ring stores what fits and counts the rest in
+ * dropped (an IRQ handler cannot block). */
+u32 dipc_push(const char *name, const u8 *buf, u32 len)
 {
-    if (owned) *owned = false;
     if (!name || !buf || !len) return 0;
 
     u64 iflags;
@@ -400,20 +381,13 @@ static u32 dipc_push_common(const char *name, const u8 *buf, u32 len,
     spin_lock_irqsave(&dipc_lock, &iflags);
     struct dipc *d = dipc_find(name);
     if (d) {
-        /* refcnt: the entry's reference (1) plus one per open descriptor,
-         * bumped atomically by sys_dipc_open -- so >1 is "somebody other
-         * than the entry is holding this channel". */
-        bool live = __atomic_load_n(&d->file->refcnt, __ATOMIC_RELAXED) > 1;
-        if (owned) *owned = live;
-        if (!need_reader || live) {
-            stored = ring_push(d, buf, len);
-            if (stored < len) d->dropped += len - stored;
-            /* Detach the WHOLE list here and wake it outside: sched_wake_task
-             * may take the runqueue lock, and an IRQ handler holding two locks
-             * nobody has ordered is exactly the accident pipe.h warns about. */
-            wakees = d->waiters;
-            d->waiters = NULL;
-        }
+        stored = ring_push(d, buf, len);
+        if (stored < len) d->dropped += len - stored;
+        /* Detach the WHOLE list here and wake it outside: sched_wake_task
+         * may take the runqueue lock, and an IRQ handler holding two locks
+         * nobody has ordered is exactly the accident pipe.h warns about. */
+        wakees = d->waiters;
+        d->waiters = NULL;
     }
     spin_unlock_irqrestore(&dipc_lock, iflags);
 
@@ -427,22 +401,6 @@ static u32 dipc_push_common(const char *name, const u8 *buf, u32 len,
         wakees = next;
     }
     return stored;
-}
-
-u32 dipc_push(const char *name, const u8 *buf, u32 len)
-{
-    return dipc_push_common(name, buf, len, false, NULL);
-}
-
-bool dipc_push_if_listening(const char *name, const u8 *buf, u32 len)
-{
-    bool live;
-    dipc_push_common(name, buf, len, true, &live);
-    /* "Listening" is the channel's OPEN-NESS, not whether this call stored
-     * something: a full ring still means the ring3 side owns the stream
-     * (the byte is dropped under dipc_push's flood policy), and splitting
-     * single bytes between the two decoders would only reorder them. */
-    return live;
 }
 
 /* ---- fd -> channel ---- */

@@ -16,12 +16,23 @@ The payload must start at a 512-byte boundary.  We require at least 4
 setup sectors (2 KiB) so that any loader (SeaBIOS, GRUB, syslinux, ...)
 computes the same payload offset we do.
 
+  offset 0x264 (dword): handover_offset
+        Address of the 64-bit EFI handover entry, relative to the 64-bit
+        boot-protocol entry at payload offset 0x200.  Linux defines it as
+        "relative to the protected-mode kernel", fills
+        (efi64_stub_entry - 0x200) and every loader adds 0x200 back
+        ("Yes, this is really how we defined it" -- Linux build.c).  So an
+        entry at absolute address A is stored as A - (0x100000 + 0x200).
+
 Usage:
-    patch_bzimage.py <bzImage> <payload_off>
+    patch_bzimage.py <bzImage> <payload_off> [efi_handover_addr]
 
     <payload_off> is the byte offset in <bzImage> where the payload
     begins.  It must equal the padded size of setup.bin and be a
     multiple of 512, >= 2048.
+
+    <efi_handover_addr> is the absolute address of the handover entry
+    (nm: efi_handover_entry).  Omitted for payloads without one.
 """
 
 import struct
@@ -29,12 +40,14 @@ import sys
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.stderr.write("usage: %s <bzImage> <payload_off>\n" % sys.argv[0])
+    if len(sys.argv) not in (3, 4):
+        sys.stderr.write("usage: %s <bzImage> <payload_off> [efi_handover_addr]\n"
+                         % sys.argv[0])
         return 1
 
     path = sys.argv[1]
     payload_off = int(sys.argv[2], 0)
+    handover_addr = int(sys.argv[3], 0) if len(sys.argv) == 4 else 0
 
     with open(path, "rb") as f:
         data = bytearray(f.read())
@@ -65,6 +78,16 @@ def main():
     syssize = (payload + 15) // 16
     struct.pack_into("<I", data, 0x1F4, syssize)
 
+    # ---- handover_offset (0x264): EFI handover entry ---------------------
+    # Only meaningful in the UEFI path: GRUB's EFI loader (<= 2.12) jumps to
+    # kernel_base + handover_offset + 0x200; 2.14+ ignores the field and
+    # enters the 64-bit boot-protocol entry at +0x200 directly.
+    if handover_addr:
+        assert handover_addr >= 0x100000 + 0x200, \
+            "efi_handover_addr 0x%x is below the 64-bit entry" % handover_addr
+        handover = handover_addr - (0x100000 + 0x200)
+        struct.pack_into("<I", data, 0x264, handover)
+
     # setup.bin (loaded at 0x90000) shares the same header bytes as the
     # bzImage prefix; keep its syssize in sync so the standalone copy stays
     # consistent with the final image.  The decompress stub does NOT read
@@ -75,6 +98,8 @@ def main():
         with open(setup_bin_path, "r+b") as sf:
             sdata = bytearray(sf.read())
             struct.pack_into("<I", sdata, 0x1F4, syssize)
+            if handover_addr:
+                struct.pack_into("<I", sdata, 0x264, handover)
             sf.seek(0)
             sf.write(bytes(sdata))
     except OSError:
