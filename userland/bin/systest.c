@@ -1057,11 +1057,10 @@ static void t_input(void)
  * Two environments, one test:
  *   - normal image: the two .km modules own both roles, so every positive
  *     call is refused.  Those refusals ARE the contract smoke checks.
- *   - no-module image (make systest): both roles are free, so the full
- *     positive path runs: claim/idempotence, 0xEE echo, controller config
- *     read, irq off/on, bad arguments, release, exit auto-release, and a
- *     forked conflict probe.
- * Tags are distinct per mode; the no-mod checker expects the positive set.
+ *   - no-module image: both roles are free, so the full positive path runs:
+ *     claim/idempotence, 0xEE echo, controller config read, irq off/on, bad
+ *     arguments, release, exit auto-release, and a forked conflict probe.
+ * Tags are distinct per mode, so the same binary can be booted in either.
  */
 static void ps2_drain_kbd(void)
 {

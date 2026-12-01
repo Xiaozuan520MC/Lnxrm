@@ -343,7 +343,7 @@ SYSTEST_TAGS = [
     # ps2 60-65 (S4.3): on the normal image both .km modules own the roles,
     # so claim is EBUSY and every device call is refused away from its owner.
     # The positive half (0xEE echo, 0x20 config, exit auto-release, forked
-    # conflict) runs on the no-module image behind `make systest`.
+    # conflict) runs only on a no-module image; smoke boots the normal image.
     ("ps2 claim kbd = EBUSY", br"ps2\.claim\.kbd=-16\b"),
     ("ps2 claim mouse = EBUSY", br"ps2\.claim\.mouse=-16\b"),
     ("ps2 claim bad role = -EINVAL", br"ps2\.claim\.badrole=-22\b"),

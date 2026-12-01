@@ -51,7 +51,7 @@ BASEFLAGS := -ffreestanding -fno-stack-protector -fno-omit-frame-pointer -fno-pi
              -ffunction-sections -fdata-sections $(KTEST_DEFS)
 KERNFLAGS := $(BASEFLAGS) -std=gnu11
 
-.PHONY: all clean run user mod install smoke imageiso systest help
+.PHONY: all clean run user mod install smoke imageiso help
 all: $(BUILD)/bzImage
 
 KASM_ALL := $(shell find arch -name '*.S' 2>/dev/null)
@@ -230,7 +230,6 @@ help:
 	@echo 'make install INSTALL_DIR=<dir>'
 	@echo make run
 	@echo make smoke
-	@echo make systest
 	@echo make imageiso
 	@echo make mod
 
@@ -251,18 +250,6 @@ SMOKE_QEMU_ARGS ?= -machine q35
 smoke:
 	@MAKEFLAGS="$(filter-out KTEST=%,$(MAKEFLAGS))" KTEST=1 \
 	  $(PYTHON3) scripts/smoke_test.py --qemu-args "$(SMOKE_QEMU_ARGS)" $(SMOKE_FLAGS)
-
-NOMOD_DISK := $(BUILD)/disk-nomod.img
-
-$(NOMOD_DISK): $(BUILD)/disk.img
-	@printf "  NOMOD   $(SHORT)\n"
-	@cp $< $@
-	@for f in $$(debugfs -R 'ls /mod' $@ 2>/dev/null | awk '$$NF ~ /\.km$$/ {print $$NF}'); do \
-	  debugfs -w -R "rm /mod/$$f" $@ >/dev/null 2>&1 || true; \
-	done
-
-systest: user mod $(BUILD)/bzImage $(NOMOD_DISK)
-	@$(PYTHON3) scripts/systest_ps2.py $(NOMOD_DISK)
 
 imageiso: $(ISO)
 

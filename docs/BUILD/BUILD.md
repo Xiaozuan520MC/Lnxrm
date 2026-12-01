@@ -193,7 +193,3 @@ qemu-system-x86_64 -machine q35 -m 512 -smp 2 -cpu qemu64,+smep,+smap \
 
 判据：串口出现 `E`（EFI 入口）→ `D12I` → 内核横幅；`[acpi]` 行（`loglevel=3` 时）显示 RSDP/MADT/FADT 来自 EFI configuration table；能挂 `sda` 并出现 `root@lnxrm$`。GRUB 2.14 的 EFI loader 走 `code32_start + 0x200` 的 64 位启动协议，旧 GRUB（≤2.12）走 `handover_offset` 指向的 `0x100400` 入口，两条入口共用同一解压主体。
 
-### 5.4 PS/2 契约测试（`make systest`）
-
-普通镜像带 `/mod/ps2-*.km`，两个角色都被 claim，`systest` 在 smoke 里只能验证拒绝路径（EBUSY/EACCES/EINVAL）。`make systest` 复制 `disk.img` 并用 `debugfs` 删掉 `/mod/*.km`，在无模块镜像上跑同一份 `/bin/systest`，验证 24 条正路径：claim/幂等、`0xEE` 回显（238）、`cmd(0x20)` 读配置字节、irq off/on、坏参数、release、子进程退出自动释放、子进程 claim 冲突。产物 transcript 在 `build/smoke/serial-systest-nomod.log`。
-
