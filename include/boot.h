@@ -94,6 +94,13 @@ struct screen_lfb {
  * not a promise about anything (GRUB only writes them on EFI + x86_64). */
 #define VIDEO_CAPABILITY_64BIT_BASE (1u << 1)
 
+/* screen_info.orig_video_isVGA values this kernel trusts: VESA VBE 2.0+
+ * linear framebuffer (BIOS) and EFI GOP (GRUB's EFI loader).  Anything
+ * else -- a text mode in particular -- leaves the LFB geometry meaningless.
+ * Values are Linux's (include/uapi/linux/screen_info.h). */
+#define VIDEO_TYPE_VLFB 0x23
+#define VIDEO_TYPE_EFI  0x70
+
 /* Kernel-side description of the linear framebuffer. */
 struct fb_info {
     u64 phys_addr;
@@ -111,11 +118,12 @@ struct fb_info {
 
 struct boot_info {
     char cmdline[512];
-    struct e820_entry map[64];
+    struct e820_entry map[128];
     int map_len;
     struct fb_info fb;
     u64 params_pa;  /* physical address of boot_params (0 when none) */
     u64 efi_systab; /* EFI_SYSTEM_TABLE *, 0 on BIOS (see acpi.c) */
+    u64 acpi_rsdp;  /* boot_params.acpi_rsdp_addr, copied before pmm_init() */
 };
 
 extern struct boot_info bootinfo;

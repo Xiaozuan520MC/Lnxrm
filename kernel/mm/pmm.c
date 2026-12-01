@@ -68,10 +68,10 @@ static bool frame_ref_drop(u64 pa)
 }
 
 /* MMIO ranges (the LFB) that must never be handed out as frames.
- * 8, not 4: beyond the LFB and its PD window, start_kernel() has to reserve
- * the two frame ranges whose high-half alias slots are consumed by a fixed
- * window (VGA slot 96, devices slot 128, kheap slots 256..271). */
-#define RESV_MAX 8
+ * 16: the LFB, its two PD windows and the fixed high-half alias slots take
+ * up to 7, and boot_reserve_firmware() adds up to 4 EFI/ACPI pages before
+ * pmm_init() builds the free lists. */
+#define RESV_MAX 16
 static struct {
     u64 lo, hi;
 } resv[RESV_MAX];

@@ -84,10 +84,15 @@ static void boot_read_efi_info(void)
 {
     bootinfo.params_pa = boot_params_pa();
     bootinfo.efi_systab = boot_efi_systab();
-    if (bootinfo.params_pa && !bootinfo.efi_systab) {
+    if (bootinfo.params_pa) {
         const struct boot_params *bp =
             (const struct boot_params *)(u64)bootinfo.params_pa;
-        if (bp->efi_info.signature == EFI_LOADER_SIG_EL64)
+        /* Copy the RSDP pointer now: the loader's boot_params page is
+         * ordinary RAM to GRUB's E820 conversion and pmm_init() may reuse
+         * it before acpi_init() runs. */
+        bootinfo.acpi_rsdp = bp->acpi_rsdp_addr;
+        if (!bootinfo.efi_systab &&
+            bp->efi_info.signature == EFI_LOADER_SIG_EL64)
             bootinfo.efi_systab =
                 ((u64)bp->efi_info.systab_hi << 32) | bp->efi_info.systab;
     }
@@ -99,6 +104,31 @@ static void boot_read_efi_info(void)
  * GRUB  linux:   setup.asm is NOT executed.  _start32 stores GRUB's
  *                boot_params pointer at 0x6F00.
  *                We check 0x6F00 to pick the right source. */
+/* Append one E820 entry, merging it into the previous one when the two are
+ * contiguous and of the same type.  A fragmented EFI memory map can
+ * otherwise fill the destination even though it describes one contiguous
+ * RAM block, and dropping the tail is exactly how a large usable region
+ * goes missing. */
+static void boot_add_e820(u64 addr, u64 size, u32 type)
+{
+    if (!size) return;
+    if (bootinfo.map_len > 0) {
+        struct e820_entry *prev = &bootinfo.map[bootinfo.map_len - 1];
+        u64 end = prev->addr + prev->size;
+        if (prev->type == type && end >= prev->addr && end == addr &&
+            size <= (u64)-1 - end) {
+            prev->size += size;
+            return;
+        }
+    }
+    int cap = (int)(sizeof(bootinfo.map) / sizeof(bootinfo.map[0]));
+    if (bootinfo.map_len >= cap) return;
+    struct e820_entry *e = &bootinfo.map[bootinfo.map_len++];
+    e->addr = addr;
+    e->size = size;
+    e->type = type;
+}
+
 static void boot_collect_e820(void)
 {
     bootinfo.map_len = 0;
@@ -109,28 +139,20 @@ static void boot_collect_e820(void)
     u64 grub_params_pa = boot_params_pa();
 
     if (grub_params_pa) {
-        /* GRUB path: read E820 from boot_params */
+        /* GRUB path: read E820 from boot_params (128 slots, the ABI max) */
         const struct boot_params *grub_bp = (const struct boot_params *)(u64)grub_params_pa;
         u32 n = grub_bp->e820_entries;
-        /* cap to bootinfo.map[] capacity (64), not the source array */
-        if (n > 64) n = 64;
-        for (u32 i = 0; i < n; i++) {
-            if (!grub_bp->e820_map[i].size) continue;
-            bootinfo.map[bootinfo.map_len] = grub_bp->e820_map[i];
-            bootinfo.map_len++;
-        }
+        if (n > 128) n = 128;
+        for (u32 i = 0; i < n; i++)
+            boot_add_e820(grub_bp->e820_map[i].addr, grub_bp->e820_map[i].size,
+                          grub_bp->e820_map[i].type);
     } else {
         /* QEMU path: read E820 from fixed addresses set by setup.asm */
         u32 n = *(volatile u32 *)E820_COUNT_ADDR;
-        if (n > 64) n = 64;
+        if (n > 128) n = 128;
         const volatile struct e820_entry *src = (const volatile struct e820_entry *)E820_TABLE_ADDR;
-        for (u32 i = 0; i < n; i++) {
-            if (!src[i].size) continue;
-            bootinfo.map[bootinfo.map_len].addr = src[i].addr;
-            bootinfo.map[bootinfo.map_len].size = src[i].size;
-            bootinfo.map[bootinfo.map_len].type = src[i].type;
-            bootinfo.map_len++;
-        }
+        for (u32 i = 0; i < n; i++)
+            boot_add_e820(src[i].addr, src[i].size, src[i].type);
     }
 }
 
@@ -150,31 +172,40 @@ static void boot_read_vbe(void)
     if (grub_params_pa) {
         const struct screen_lfb *si =
             (const struct screen_lfb *)(u64)grub_params_pa;
-        /* The high half of the address is meaningful ONLY when the loader
-         * advertised VIDEO_CAPABILITY_64BIT_BASE; otherwise those four bytes
-         * at 0x3a are whatever the firmware left there, and OR-ing them in
-         * would hand fb_init() a wild physical address to map (Linux gates
-         * this the same way: screen_info.__screen_info_lfb_base()). */
-        u64 phys = si->lfb_base;
-        if (si->capabilities & VIDEO_CAPABILITY_64BIT_BASE)
-            phys |= (u64)si->ext_lfb_base << 32;
-        bootinfo.fb.phys_addr = phys;
-        bootinfo.fb.width = si->lfb_width;
-        bootinfo.fb.height = si->lfb_height;
-        bootinfo.fb.pitch = si->lfb_linelength;
-        bootinfo.fb.bpp = (u8)si->lfb_depth;
-        bootinfo.fb.r_pos = si->red_pos;
-        bootinfo.fb.r_size = si->red_size;
-        bootinfo.fb.g_pos = si->green_pos;
-        bootinfo.fb.g_size = si->green_size;
-        bootinfo.fb.b_pos = si->blue_pos;
-        bootinfo.fb.b_size = si->blue_size;
-        bootinfo.fb.ok = (si->lfb_base && si->lfb_width && si->lfb_height && si->lfb_depth &&
-                          si->lfb_linelength)
-                             ? 1
-                             : 0;
+        /* Only a linear-framebuffer mode is usable: VBE 2.0+ on the BIOS
+         * path, GOP on EFI.  A text mode (or any other type) leaves the
+         * geometry fields meaningless, so never trust them. */
+        u8 type = si->orig_video_isVGA;
+        if (type == VIDEO_TYPE_VLFB || type == VIDEO_TYPE_EFI) {
+            /* The high half of the address is meaningful ONLY when the
+             * loader advertised VIDEO_CAPABILITY_64BIT_BASE; otherwise those
+             * four bytes at 0x3a are whatever the firmware left there, and
+             * OR-ing them in would hand fb_init() a wild physical address to
+             * map (Linux gates this the same way:
+             * screen_info.__screen_info_lfb_base()). */
+            u64 phys = si->lfb_base;
+            if (si->capabilities & VIDEO_CAPABILITY_64BIT_BASE)
+                phys |= (u64)si->ext_lfb_base << 32;
+            u32 min_pitch =
+                (u32)si->lfb_width * ((si->lfb_depth + 7u) / 8u);
+            if (phys && si->lfb_width && si->lfb_height && si->lfb_depth &&
+                si->lfb_linelength >= min_pitch) {
+                bootinfo.fb.phys_addr = phys;
+                bootinfo.fb.width = si->lfb_width;
+                bootinfo.fb.height = si->lfb_height;
+                bootinfo.fb.pitch = si->lfb_linelength;
+                bootinfo.fb.bpp = (u8)si->lfb_depth;
+                bootinfo.fb.r_pos = si->red_pos;
+                bootinfo.fb.r_size = si->red_size;
+                bootinfo.fb.g_pos = si->green_pos;
+                bootinfo.fb.g_size = si->green_size;
+                bootinfo.fb.b_pos = si->blue_pos;
+                bootinfo.fb.b_size = si->blue_size;
+                bootinfo.fb.ok = 1;
+            }
+        }
         if (!bootinfo.fb.ok)
-            kprintf("[fb] no linear framebuffer (loader left text mode)\n");
+            kprintf("[fb] no linear framebuffer (screen type %#x)\n", type);
     } else {
         const volatile struct vbe_lfb_info *v =
             (const volatile struct vbe_lfb_info *)VBE_FB_INFO_ADDR;
@@ -273,6 +304,46 @@ static void boot_read_cmdline(void)
     bootinfo.cmdline[i] = 0;
 }
 
+/* Firmware hands the loader memory that GRUB's E820 conversion reports as
+ * ordinary RAM (EFI boot-services code/data).  boot_params, the EFI system
+ * table and its configuration-table array are read AFTER pmm_init() -- by
+ * acpi_init() -- so reserve their pages before the allocator builds any
+ * free list.
+ *
+ * The array pointer lives inside the system table and is readable here only
+ * while the boot identity map covers it (0..2 GiB, entry64.S).  Above that,
+ * the system table page is reserved and the array is expected to sit in
+ * E820-reserved firmware memory. */
+static void boot_reserve_firmware(void)
+{
+    if (bootinfo.params_pa) {
+        u64 lo = bootinfo.params_pa & ~0xFFFUL;
+        u64 hi = (bootinfo.params_pa + sizeof(struct boot_params) + 0xFFFUL) &
+                 ~0xFFFUL;
+        pmm_reserve(lo, hi);
+    }
+    if (bootinfo.acpi_rsdp && bootinfo.acpi_rsdp < 0x100000000ULL) {
+        u64 lo = bootinfo.acpi_rsdp & ~0xFFFUL;
+        pmm_reserve(lo, lo + 0x1000);
+    }
+    if (bootinfo.efi_systab) {
+        u64 lo = bootinfo.efi_systab & ~0xFFFUL;
+        pmm_reserve(lo, lo + 0x1000);
+        if (bootinfo.efi_systab < 0x80000000ULL) {
+            /* UINTN offsets from the EFI spec: NumberOfTableEntries 0x68,
+             * ConfigurationTable 0x70.  Each entry is 24 bytes. */
+            const u64 *st = (const u64 *)(u64)bootinfo.efi_systab;
+            u64 nr = st[0x68 / 8];
+            u64 cfg = st[0x70 / 8];
+            if (nr && nr <= 4096 && cfg && cfg < 0x80000000ULL) {
+                u64 cfg_lo = cfg & ~0xFFFUL;
+                pmm_reserve(cfg_lo,
+                            (cfg + nr * 24 + 0xFFFUL) & ~0xFFFUL);
+            }
+        }
+    }
+}
+
 void start_kernel(void)
 {
     u64 tsc_boot = rdtsc();
@@ -363,6 +434,10 @@ void start_kernel(void)
     pmm_reserve(256UL << 21, 272UL << 21);
 
     pmm_reserve(108UL << 21, 109UL << 21);
+
+    /* The EFI firmware pages acpi_init() still has to read: pmm_init() below
+     * must never hand them out. */
+    boot_reserve_firmware();
 
     pmm_init();
     vmm_init();

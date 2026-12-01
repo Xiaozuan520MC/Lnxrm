@@ -73,7 +73,7 @@ static void test_syscall_table_contiguous(void)
 static void test_boot_e820_map(void)
 {
     K_EXPECT(bootinfo.map_len >= 1);
-    K_EXPECT(bootinfo.map_len <= 64);
+    K_EXPECT(bootinfo.map_len <= 128); /* boot_info.map[] capacity */
 
     u64 usable = 0;
     for (int i = 0; i < bootinfo.map_len; i++) {

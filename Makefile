@@ -262,8 +262,15 @@ $(ISO_CFG): | $(BUILD)
 	  "set timeout=$(GRUB_TIMEOUT)" \
 	  'set default=0' \
 	  'insmod all_video' \
-	  'set gfxmode=1920x1080x32,auto' \
-	  'set gfxpayload=1920x1080x32,keep' \
+	  'if [ "$${grub_platform}" = "efi" ]; then' \
+	  '  insmod efi_gop' \
+	  '  set gfxmode=1920x1080x32,auto' \
+	  '  set gfxpayload=1920x1080x32,keep' \
+	  'else' \
+	  '  insmod vbe' \
+	  '  set gfxmode=1920x1080x32,auto' \
+	  '  set gfxpayload=1920x1080x32,keep' \
+	  'fi' \
 	  'menuentry "lnxrm" {' \
 	  '  linux /boot/bzImage console=ttyS0' \
 	  '  boot' \

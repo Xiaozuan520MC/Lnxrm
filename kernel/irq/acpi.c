@@ -216,10 +216,10 @@ static const struct rsdp *find_rsdp(void)
      * RAM.  boot_params.acpi_rsdp_addr is protocol 2.15 (GRUB 2.14 does not
      * fill it, but handover-capable loaders may); the EFI system table comes
      * from the handover entry or from boot_params.efi_info. */
-    if (bootinfo.params_pa) {
-        const struct boot_params *bp =
-            (const struct boot_params *)(u64)bootinfo.params_pa;
-        const struct rsdp *r = rsdp_at(bp->acpi_rsdp_addr);
+    /* The pointer was copied into boot_info before pmm_init(): by now the
+     * loader's boot_params page is ordinary RAM and may have been reused. */
+    if (bootinfo.acpi_rsdp) {
+        const struct rsdp *r = rsdp_at(bootinfo.acpi_rsdp);
         if (r) return r;
     }
     {
