@@ -121,7 +121,8 @@ install: user mod $(BUILD)/README.md
 $(USER_ELFS): $(BUILD)/user/%: userland/bin/%.c userland/lib/ulib.c userland/lib/crt0.S | user
 	@test -f $@
 
-USER_LIBS := $(BUILD)/lib/ld.so $(BUILD)/lib/libulib.so $(BUILD)/lib/libs4.so
+USER_LIBS := $(BUILD)/lib/ld.so $(BUILD)/lib/libulib.so $(BUILD)/lib/libs4.so \
+             $(BUILD)/lib/libdl1.so
 
 $(USER_LIBS): | user
 	@test -f $@

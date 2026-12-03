@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #include <abi/lnxrm_abi.h>
+#include <abi/lnxrm_dl.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -290,8 +291,7 @@ static inline long kps2_read(int role)
 static inline long kps2_irq(int role, int on)
 { return syscall2(SYS_ps2_irq, role, on); }
 
-/* arch_prctl(56): the TLS door (S3.4).  `code` is one of the LNXRM_ARCH_*
- * values from lnxrm_abi.h -- Linux's own numbering -- and `addr` is the
+/* arch_prctl(56): the TLS door (S3.4).  `code` is one of the LNXRM_ARCH_* * values from lnxrm_abi.h -- Linux's own numbering -- and `addr` is the
  * segment base to install (SET_*) or a user buffer that receives the
  * current one (GET_*), which is exactly Linux arch_prctl's shape.
  *
@@ -364,6 +364,14 @@ size_t xstrlen(const char *);
 void xputs(const char *);
 void xprinti(long v);
 void xphex(u64 v);
+
+/* ---- dlopen (P3) ------------------------------------------------------- *
+ * Implemented by ld.so; these wrappers dispatch through the vtable the
+ * loader fills at startup.  RTLD_* values live in abi/lnxrm_dl.h. */
+void *dlopen(const char *path, int flags);
+void *dlsym(void *handle, const char *name);
+int dlclose(void *handle);
+const char *dlerror(void);
 
 /* formatted-ish print: supports %s %d %u %x %% via varargs */
 void xprintf(const char *fmt, ...);

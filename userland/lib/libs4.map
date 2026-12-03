@@ -1,0 +1,7 @@
+VERS_1 {
+    global: s4_ver;
+};
+
+VERS_2 {
+    global: s4_ver;
+} VERS_1;

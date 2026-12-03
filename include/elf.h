@@ -35,6 +35,8 @@ typedef struct {
 #define PT_DYNAMIC 2 /* where the dynamic linking metadata lives */
 #define PT_INTERP  3 /* path of the program's interpreter (the ldso) */
 #define PT_PHDR    6 /* the program header table itself, if mapped */
+#define PT_TLS     7 /* thread-local storage template (variant II) */
+#define PT_GNU_RELRO 0x6474e552 /* pages dead after relocation: seal them */
 #define PF_X       1 /* segment may be executed: mapped without PG_NX */
 #define PF_W       2
 #define PF_R       4
@@ -93,7 +95,20 @@ typedef struct {
 #define DT_SYMENT   11 /* must be sizeof(Elf64_Sym) */
 #define DT_PLTREL   20 /* DT_RELA or DT_REL, as a DT_* tag */
 #define DT_JMPREL   23 /* .rela.plt */
+#define DT_BIND_NOW 24 /* presence alone asks for eager binding */
+#define DT_INIT     12 /* one function to run after relocation */
+#define DT_FINI     13 /* one function to run before unloading */
+#define DT_SONAME   14 /* dynstr offset of the shared object's name */
+#define DT_INIT_ARRAY   25
+#define DT_FINI_ARRAY   26
+#define DT_INIT_ARRAYSZ 27
+#define DT_FINI_ARRAYSZ 28
+#define DT_FLAGS    30 /* DF_* below */
 #define DT_GNU_HASH 0x6ffffef5 /* lld's default; not usable for a count */
+#define DT_FLAGS_1  0x6ffffffb /* DF_1_* below */
+
+#define DF_BIND_NOW 0x8 /* DT_FLAGS: resolve every PLT slot at load */
+#define DF_1_NOW    0x1 /* DT_FLAGS_1: the same request, newer tag */
 
 /* x86-64 relocation types this loader applies.  RELATIVE carries no
  * symbol: it is `*where += load_bias`, which is how an ET_DYN object fixes
@@ -104,6 +119,17 @@ typedef struct {
 #define R_X86_64_GLOB_DAT 6
 #define R_X86_64_JUMP_SLOT 7
 #define R_X86_64_RELATIVE 8
+#define R_X86_64_DTPMOD64 16 /* module id of a general-dynamic TLS symbol */
+#define R_X86_64_DTPOFF64 17 /* symbol offset inside its TLS block */
+#define R_X86_64_TPOFF64  18 /* symbol offset relative to the thread pointer */
+#define R_X86_64_TLSGD    19 /* resolved by the static linker, never here */
+#define R_X86_64_TLSLD    20
+#define R_X86_64_DTPOFF32 21
+#define R_X86_64_GOTTPOFF 22 /* initial-exec GOT slot: TP-relative offset */
+#define R_X86_64_TPOFF32  23
+#define R_X86_64_GOTPC32_TLSDESC 34
+#define R_X86_64_TLSDESC_CALL    35
+#define R_X86_64_TLSDESC         36
 
 #define ELF64_R_SYM(i)  ((u32)((i) >> 32))
 #define ELF64_R_TYPE(i) ((u32)(i))
@@ -117,6 +143,7 @@ typedef struct {
 #define STT_NOTYPE 0
 #define STT_OBJECT 1
 #define STT_FUNC   2
+#define STT_TLS    6 /* st_value is an offset inside the module's TLS block */
 #define STV_DEFAULT  0
 #define STV_INTERNAL 1
 #define STV_HIDDEN   2
@@ -131,6 +158,62 @@ typedef struct {
     u32 nchain;
     /* u32 bucket[nbucket]; u32 chain[nchain]; -- flexible tail */
 } Elf64_Hash;
+
+/* GNU hash (DT_GNU_HASH): the header is followed by bloom[bloom_size]
+ * 64-bit words, bucket[nbuckets] and a chain[] whose length must be walked
+ * (there is no stored symbol count). */
+typedef struct {
+    u32 nbuckets;
+    u32 symoffset;  /* first symbol index covered by bucket/chain */
+    u32 bloom_size; /* number of 64-bit bloom words */
+    u32 bloom_shift;
+    /* u64 bloom[bloom_size]; u32 bucket[nbuckets]; u32 chain[]; */
+} Elf64_GnuHash;
+
+/* Symbol versioning (DT_VERSYM + DT_VERDEF/DT_VERNEED).  Offsets inside a
+ * Verdef/Verneed are relative to THAT structure, not to the table start --
+ * the walkers add them to the current entry, not to the base. */
+typedef struct {
+    u16 vd_version;
+    u16 vd_flags;
+    u16 vd_ndx;  /* index this definition answers to in .gnu.version */
+    u16 vd_cnt;
+    u32 vd_hash;
+    u32 vd_aux;  /* offset (from this Verdef) to the first Verdaux */
+    u32 vd_next; /* offset (from this Verdef) to the next one, 0 = last */
+} Elf64_Verdef;
+
+typedef struct {
+    u32 vda_name; /* dynstr offset of the version name */
+    u32 vda_next;
+} Elf64_Verdaux;
+
+typedef struct {
+    u16 vn_version;
+    u16 vn_cnt;
+    u32 vn_file; /* dynstr offset of the provider's soname (unused here) */
+    u32 vn_aux;  /* offset (from this Verneed) to the first Vernaux */
+    u32 vn_next;
+} Elf64_Verneed;
+
+typedef struct {
+    u32 vna_hash;
+    u16 vna_flags;
+    u16 vna_other; /* index this need answers to in .gnu.version */
+    u32 vna_name;  /* dynstr offset of the version name */
+    u32 vna_next;
+} Elf64_Vernaux;
+
+#define DT_VERSYM    0x6ffffff0
+#define DT_VERDEF    0x6ffffffc
+#define DT_VERDEFNUM 0x6ffffffd
+#define DT_VERNEED   0x6ffffffe
+#define DT_VERNEEDNUM 0x6fffffff
+
+#define VERSYM_HIDDEN  0x8000 /* definition is not the default version */
+#define VERSYM_VERSION 0x7fff
+#define VER_FLG_BASE   0x1 /* the Verdef naming the object itself */
+#define VER_FLG_WEAK   0x2
 
 /* kernel/sched/elf.c -- load an ET_EXEC image into address space `pml4`
  * at the addresses it is linked at (load bias 0).  Returns the entry point

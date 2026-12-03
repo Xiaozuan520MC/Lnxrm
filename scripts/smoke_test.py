@@ -910,6 +910,52 @@ def run_shell_steps(report, guest, args):
     # step could only ask for 8.3's lower-cased "readme.md".
     step("ls", br"README\.md", "ls shows /README.md")
     step("ls /bin", br"(?i)systest", "ls /bin shows /bin/systest")
+    step("relro", br"relro\.PASS", "RELRO/BIND_NOW enforced")
+    region = step("s4test", br"s4\.pass", "s4test versioned symbols")
+    if region is not None:
+        report.add("s4test default version", b"s4.ver.default=2" in region,
+                   "unversioned reference did not bind VERS_2")
+        report.add("s4test old version", b"s4.ver.old=1" in region,
+                   "explicit reference did not bind VERS_1")
+        report.add("s4test TLS templates",
+                   b"s4.tls.main=9" in region and
+                   b"s4.tls.lib=5" in region and
+                   b"s4.tls.zero=0" in region,
+                   "PT_TLS template values missing")
+        report.add("s4test TLS fork isolation",
+                   b"s4.tls.child.ok=1" in region and
+                   b"s4.tls.parent.main=11" in region and
+                   b"s4.tls.parent.lib=6" in region,
+                   "child or parent TLS view wrong")
+    # P3: dlopen/dlclose against /lib/libdl1.so, which is never a link-time
+    # dependency of any program -- the module, its libs4 dependency and its
+    # constructors/destructors can only come from the loader.
+    region = step("dltest", br"dltest\.pass", "dltest dlopen/dlclose")
+    if region is not None:
+        report.add("dltest constructor/destructor",
+                   region.count(b"dl1.ctor") >= 4 and
+                   region.count(b"dl1.dtor") >= 3,
+                   "init/fini did not run for every load/unload")
+        report.add("dltest dependency + TLS + fork",
+                   b"dltest.s4=1" in region and
+                   b"dltest.tls.set=1" in region and
+                   b"dltest.fork=1" in region and
+                   b"dltest.fork.parent=1" in region,
+                   "dependency/TLS/fork evidence missing")
+        report.add("dltest reference counting",
+                   b"dltest.same=1" in region and
+                   b"dltest.close=1" in region and
+                   b"dltest.unloaded=1" in region and
+                   b"dltest.alive=1" in region,
+                   "dlclose did not follow references")
+        report.add("dltest visibility + errors",
+                   b"dltest.local.hidden=1" in region and
+                   b"dltest.global.visible=1" in region and
+                   b"dltest.global.gone=1" in region and
+                   b"dltest.error=1" in region and
+                   b"dltest.errmsg=1" in region and
+                   b"dltest.recover=1" in region,
+                   "scope or error handling wrong")
     step("cat /README.md", re.escape(README_LINE), "cat /README.md")
     # T-031 interactive face: a refused kill must SAY so, and an absent
     # pid must say that too (the old build printed nothing on success

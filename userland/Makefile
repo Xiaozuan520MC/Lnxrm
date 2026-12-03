@@ -23,12 +23,13 @@ DYNFLAGS := -ffreestanding -fno-stack-protector -fPIC -O2 \
             -mno-mmx -mno-sse -Ilib -I../include
 DYNLDFLAGS := -nostdlib -nostartfiles -fuse-ld=lld -pie \
               -Wl,--dynamic-linker=/lib/ld.so \
-              -Wl,--hash-style=sysv
+              -Wl,--hash-style=gnu -Wl,-z,relro,-z,now
 
 LIBDIR   := $(BUILD)/lib
 LIBULIB  := $(LIBDIR)/libulib.so
 LDSO     := $(LIBDIR)/ld.so
 S4LIB    := $(LIBDIR)/libs4.so
+DL1LIB   := $(LIBDIR)/libdl1.so
 
 USER_ALL_C := $(shell find bin -maxdepth 1 -name '*.c' 2>/dev/null)
 UIMG      := $(patsubst bin/%.c,%,$(USER_ALL_C))
@@ -50,7 +51,7 @@ MOD_ELFS    := $(addprefix $(BUILD)/mod/,$(addsuffix .km,$(MODIMG)))
 SHORT = $(patsubst $(BUILD)/%,%,$@)
 
 .PHONY: all mod clean
-all: $(USER_ELFS) $(LDSO) $(LIBULIB) $(S4LIB)
+all: $(USER_ELFS) $(LDSO) $(LIBULIB) $(S4LIB) $(DL1LIB)
 mod: $(MOD_ELFS)
 
 $(BUILD):
@@ -91,12 +92,22 @@ $(USER_OBJDIR)/pic/s4lib.o: lib/s4lib.c | $(BUILD)
 	@printf "  CC      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -MMD -MP -c -o $@ $<
 
+$(USER_OBJDIR)/pic/dl1lib.o: lib/dl1lib.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  CC      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) -MMD -MP -c -o $@ $<
+
 $(USER_OBJDIR)/pic/ldso/ldso.o: ldso/ldso.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  CC      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -MMD -MP -c -o $@ $<
 
 $(USER_OBJDIR)/ldso/entry.o: ldso/entry.S | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  NASM    $(SHORT)\n"
+	@$(NASM) -f elf64 -o $@ $<
+
+$(USER_OBJDIR)/ldso/dljmp.o: ldso/dljmp.S | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  NASM    $(SHORT)\n"
 	@$(NASM) -f elf64 -o $@ $<
@@ -117,14 +128,24 @@ $(LIBULIB): $(USER_OBJDIR)/pic/ulib.o | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  LD      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -nostdlib -fuse-ld=lld -shared \
-	   -Wl,--hash-style=sysv -Wl,-soname,libulib.so -o $@ $^
+	   -Wl,--hash-style=gnu -Wl,-z,relro,-z,now \
+	   -Wl,-soname,libulib.so -o $@ $^
 
 $(S4LIB): $(USER_OBJDIR)/pic/s4lib.o $(LIBULIB) | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  LD      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -nostdlib -fuse-ld=lld -shared \
-	   -Wl,--hash-style=sysv -Wl,-soname,libs4.so \
+	   -Wl,--hash-style=sysv -Wl,-z,relro,-z,now -Wl,-soname,libs4.so \
+	   -Wl,--version-script=lib/libs4.map \
 	   -L$(LIBDIR) -lulib -o $@ $(USER_OBJDIR)/pic/s4lib.o
+
+$(DL1LIB): $(USER_OBJDIR)/pic/dl1lib.o $(S4LIB) $(LIBULIB) | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  LD      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) -nostdlib -fuse-ld=lld -shared \
+	   -Wl,--hash-style=gnu -Wl,-z,relro,-z,now -Wl,-soname,libdl1.so \
+	   -Wl,-rpath-link,$(LIBDIR) -L$(LIBDIR) -ls4 -lulib \
+	   -o $@ $(USER_OBJDIR)/pic/dl1lib.o
 
 $(BUILD)/user/s4test: $(USER_OBJDIR)/pic/s4test.o $(USER_OBJDIR)/crt0.o $(S4LIB) | $(BUILD)
 	@mkdir -p $(dir $@)
@@ -133,7 +154,7 @@ $(BUILD)/user/s4test: $(USER_OBJDIR)/pic/s4test.o $(USER_OBJDIR)/crt0.o $(S4LIB)
 	   -Wl,-rpath-link,$(LIBDIR) -L$(LIBDIR) -ls4 \
 	   -o $@ $(filter-out %.so,$^)
 
-$(LDSO): $(USER_OBJDIR)/ldso/entry.o $(USER_OBJDIR)/pic/ldso/ldso.o $(USER_OBJDIR)/pic/ulib.o | $(BUILD)
+$(LDSO): $(USER_OBJDIR)/ldso/entry.o $(USER_OBJDIR)/ldso/dljmp.o $(USER_OBJDIR)/pic/ldso/ldso.o $(USER_OBJDIR)/pic/ulib.o | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  LD      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -nostdlib -nostartfiles -fuse-ld=lld -pie \
@@ -153,5 +174,6 @@ clean:
          $(USER_ALL_C:bin/%.c=$(USER_OBJDIR)/pic/%.d) \
          $(USER_OBJDIR)/ulib.d $(USER_OBJDIR)/pic/ulib.d \
          $(USER_OBJDIR)/pic/s4lib.d \
+         $(USER_OBJDIR)/pic/dl1lib.d \
          $(USER_OBJDIR)/pic/ldso/ldso.d \
          $(MOD_ALL_C:mod/%.c=$(USER_OBJDIR)/mod/%.d)
