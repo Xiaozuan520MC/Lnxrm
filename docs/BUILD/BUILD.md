@@ -55,8 +55,8 @@ kernel/lib/inflate.c ──cc──► inflate.o ─ld.lld -T arch/inflate.ld─
 decompress_head.S（incbin inflate.bin）+ 生成的 compressed_size.S / inflate_main.S / kernel_entry.S
     ─ld.lld -T arch/decompress.ld─► decompress.elf ─objcopy─► decompress.bin（补零 512 B）
 
-setup.asm ─nasm─► 补零 2 KiB 整数倍 ─patch_setup_jmp.py─► setup.bin
-setup.bin + decompress.bin + vmlinux.bin.gz ─check_decompress.py─cat─► patch_bzimage.py ─► bzImage
+setup.asm ─nasm─► 补零 2 KiB 整数倍 ─bzimage.py patch-setup─► setup.bin
+setup.bin + decompress.bin + vmlinux.bin.gz ─bzimage.py check─cat─► bzimage.py patch ─► bzImage
 
 userland/bin/*.c + crt0.S + ulib.c ─► build/user/<名>（init 静态 ELF 链在 `0x7f8000400000`；其余程序 `-pie` 链的 ET_DYN，link-at-0，基址由内核 `elf_place()` 选并在 `AT_BASE`/`AT_ENTRY` 里公布）
 userland/mod/*.c + crt0.S + ulib.c ─► build/mod/<名>.km（同上 ET_DYN，装进 `/mod` 由 `init` 扫目录拉起；`.km` 是链接目标名的一部分）
@@ -67,12 +67,12 @@ build/user/* + build/mod/* + README.md ──mke2fs + debugfs──► build/dis
 - 对象按 `KTEST` 分目录（`build/obj0` / `build/obj1`），两种模式并存，`make` ↔ `make KTEST=1` 切换只重链一次（0.2 s、零 `CC`），不再全量重编 70 个 TU——旧的 `build/.ktest-mode-<n>` stamp 因此删除。**模式标记 `build/.mode-<n>` 必须挂在 `vmlinux.elf` 上、不能挂在对象上**：翻转后每个 `.o` 都比 elf 旧，标记不挂链上，`make` 就会认定上一模式的 `bzImage` 仍最新，把 `KTEST=1` 的内核当 `KTEST=0` 发给你；挂回对象上则又变回全量重编。**该规则还必须排在 `all:` 之后**——它是 Makefile 里第一个不以 `.` 开头的目标，写在 `all:` 前面会夺走默认目标，`make` 从此只检查这个标记、再也不建 `bzImage`。产物一律仍在 `build/` 根（`smoke_test.py` 硬编码 `bzImage`/`vmlinux.elf`/`setup.bin`/`disk.img`/`user/`），`make clean` 照旧整个删。
 - 关键标志：`-ffreestanding -fno-stack-protector -fno-omit-frame-pointer -mno-red-zone -mno-sse* -mcmodel=kernel -Os -g -ffunction-sections -fno-pic`（优化档是 **`-Os`** 而非 -O2；`-fno-omit-frame-pointer` 是 PP2 backtrace 的前提——`-Os` 下 clang 默认丢 rbp，帧指针走链会当场断掉）；用户态编译 `-ffreestanding -fno-pic -mcmodel=large`（静态 init）、`-ffreestanding -fPIC ... -Ilib -I../include`（动态程序与 ld.so，`-fno-pie` 改为 `-pie`，不再烙 `--image-base`）；链接 `-nostdlib -nostartfiles -static`（静态 init，`USERLDFLAGS`，链接专用开关单独放，混进编译命令会被 clang 报 `-Wunused-command-line-argument`）、`-nostdlib -nostartfiles -fuse-ld=lld -pie -Wl,--hash-style=sysv -Wl,--dynamic-linker=/lib/ld.so -L$(LIBDIR) -lulib`（动态程序），ld.so 自身用 `--dynamic-linker=`（空，避免给解释器本身挂 PT_INTERP）。链接在 `0x7f8000400000`（静态 init）；动态程序 link-at-0。
 - `vmlinux.elf` 查符号：`grep <sym> build/vmlinux.map` 或 `nm build/vmlinux.elf`。
-- `trampoline.S` 走两段式（裸二进制 → ELF 对象，符号改名防被通配进 `.image`）；它在 `arch/kernel.ld` 里**显式摆成 `.trampoline` 段**（VMA = `.image` 末尾、LMA 紧随其后），不能留作孤儿段——GNU ld 与 ld.lld 对孤儿段的摆放不同，lld 会因 `.trampoline` 压在 `.bss` 负载地址上直接报 `load address range overlaps with .bss` 而拒链。`setup.bin` 依赖 `setup.asm` 与 `decompress.elf`：`patch_setup_jmp.py` 把哨兵 `0xF00DFACE` 回填成 stub 的 64 位入口 `decompress_entry64`（GRUB 则从 `code32_start = 0x100000` 的 32 位入口进）；`patch_bzimage.py` 填 boot protocol 头（`setup_sects`/`syssize`/`init_size`/`handover_offset`）并断言 `HdrS`/`0x55AA`/对齐。`handover_offset`（0x264）取 `nm build/decompress.elf` 的 `efi_handover_entry`，按 Linux 的约定存 `入口 - (0x100000 + 0x200)`（loader 会再加回 0x200）。
+- `trampoline.S` 走两段式（裸二进制 → ELF 对象，符号改名防被通配进 `.image`）；它在 `arch/kernel.ld` 里**显式摆成 `.trampoline` 段**（VMA = `.image` 末尾、LMA 紧随其后），不能留作孤儿段——GNU ld 与 ld.lld 对孤儿段的摆放不同，lld 会因 `.trampoline` 压在 `.bss` 负载地址上直接报 `load address range overlaps with .bss` 而拒链。`setup.bin` 依赖 `setup.asm` 与 `decompress.elf`：`bzimage.py patch-setup` 把哨兵 `0xF00DFACE` 回填成 stub 的 64 位入口 `decompress_entry64`（GRUB 则从 `code32_start = 0x100000` 的 32 位入口进）；`bzimage.py patch` 填 boot protocol 头（`setup_sects`/`syssize`/`init_size`/`handover_offset`）并断言 `HdrS`/`0x55AA`/对齐。`handover_offset`（0x264）取 `nm build/decompress.elf` 的 `efi_handover_entry`，按 Linux 的约定存 `入口 - (0x100000 + 0x200)`（loader 会再加回 0x200）。三个构建期助手（`check`/`patch-setup`/`patch`）现在同一个脚本 `scripts/bzimage.py`。
 - 链接器与对象工具是 LLVM 一套（2026-11-14 换链：`ld` → `ld.lld`、`objcopy` → `llvm-objcopy`）。几个坑：lld 不认 GNU 的 `--no-warn-rwx-segments`（它本身也没有 RWX 段警告，直接删）；link map 要写成 `-Map <file>`（空格形式），`-Map=<file>` 不产文件。
 - 换链后 `nm`/`strings` 逐字节比对 GNU 产物会看到差异，属预期而非回归：lld 对 `.rodata.str1.1` 这类 `SHF_MERGE|SHF_STRINGS` 段会做尾串合并并**裁掉无人引用的死串**（如无调用者的 `kmalloc_or_panic` 的 panic 格式串），GNU ld 留着；段内布局随之位移，`.text` 里 `mov rdi, imm32` 的 rodata 地址、以及 data 段的对齐填充（GNU `nop` / lld `int3`）都会不同。判定口径是**符号表 + 运行时**，不是 payload 字节。
 - 可复现：设 `SOURCE_DATE_EPOCH` 后 `bzImage` SHA256 稳定。
 - 解压链的常量全部构建期烘焙：`compressed_size`（`vmlinux.bin.gz` 大小）、`kernel_entry_phys`（`arch/kernel.ld` 的 `ABSOLUTE(_start64 - (KERNEL_VMA - KERNEL_LMA))`）、`inflate_main`（`nm build/inflate.elf`）分别生成 `build/compressed_size.S`、`build/kernel_entry.S`、`build/inflate_main.S`，链进 `decompress.elf`。
-- 解压的内存预算也在构建期断言（`scripts/check_decompress.py`，在 `bzImage` 里 cat 之前跑）：解压输出区是 `0x100000..0x200000`（再大就压到正执行的 inflate 代码），gzip 输入区是 `0x300000..0x3F0000`（栈从 `0x400000` 向下长）。当前 `vmlinux.bin` 约 149 KiB、`vmlinux.bin.gz` 约 82 KiB，离上限很远；越界时构建直接报错而不是在目标机上三重故障。
+- 解压的内存预算也在构建期断言（`scripts/bzimage.py check`，在 `bzImage` 里 cat 之前跑）：解压输出区是 `0x100000..0x200000`（再大就压到正执行的 inflate 代码），gzip 输入区是 `0x300000..0x3F0000`（栈从 `0x400000` 向下长）。当前 `vmlinux.bin` 约 149 KiB、`vmlinux.bin.gz` 约 82 KiB，离上限很远；越界时构建直接报错而不是在目标机上三重故障。
 - `make -j$(nproc)` 安全；`_start64` 相对位置变了不用手工清产物：`kernel_entry.S` 依赖 `vmlinux.elf`，会自动重算并重链解压 stub。
 
 ### 3.2 产物
@@ -111,20 +111,22 @@ qemu-system-x86_64 [--enable-kvm] -machine q35 -m 256 -smp 2 \
 
 ### 4.2 `make smoke`
 
-六阶段全过才退出码 0：
+`make smoke` 是**唯一**测试入口：先跑宿主构建脚本单测，再跑下面六阶段，最后跑 C68 矩阵；全过才退出码 0。
 
 | 阶段 | 做什么 |
 |---|---|
+| host | `scripts/bzimage.py` 的宿主单测（`check` 预算、`patch` 头字段），1 条汇总判据 |
 | 1 toolchain | 必需工具在 PATH（`mke2fs`/`debugfs` 必需，缺 `e2fsck` 记 SKIP） |
 | 2 build | `make -j all build/disk.img`（`--clean` 先删 `build/`） |
 | 3 artifacts | bzImage 头静态检查、`vmlinux.elf` 符号与入口、`disk.img` 与 `e2fsck -n`、`debugfs` 列 `/bin` 与逐个 `stat`（`/mod` 只要求存在，**模块名从不进判据**）、用户 ELF 形态 |
 | 4 boot | 无头启动按序等串口标记：e820 → 内存 → CR0/CR4 → **ext2 挂根** → **ktest 的 FAT 种子卷挂载** → `[ktest]` 各阶段 0 failed → `selftest PASS` → pid 1 → AP → `[boot] ready` → shell；反向查无 `[PANIC]`/FAIL |
 | 5 shell | 串口驱动 `ls`/`cat`/`kill` + `systest`，匹配 `tag=value` 直到 `systest.done=1` |
 | 6 forged ext2 | 副本镜像伪造 `/CYC` 的目录记录（`rec_len=4`）或把文件数据块指到卷外，必须报 `rec_len … lookup stopped`/`beyond the volume … read refused` 且 shell 仍返回 |
+| matrix | q35+KVM、128/2048 MiB、双盘、GRUB/ISO，每个 flavour 完整 boot markers + shell/systest；伪造 ext2 只跑默认档 |
 
 ```sh
-make smoke                          # 270/270 checks（S2 起判据构成变了、总数不变：
-                                    # 有序 marker 21→22 条 +1，可选工具 2→1 个 -1）
+make smoke                          # 全部：host 单测 + 默认档 + 伪造 ext2 + 矩阵
+                                    # （本机实测约 16 分钟；总计 1249/1249 checks）
 make smoke SMOKE_FLAGS="--smp 1"    # 单 CPU 必须用这个，不用 --qemu-args
 make smoke SMOKE_FLAGS="--no-build" # 复用现有 build/
 make smoke SMOKE_FLAGS="--repeat 2" # 连跑抖动门（OBS-1）：boot+shell 与伪造盘
@@ -135,11 +137,13 @@ make smoke SMOKE_FLAGS="--timeout 900"  # 主机高负载时加宽每次等待�
 make smoke SMOKE_QEMU_ARGS="-machine q35 -smp 1"   # 换机型（默认已是 -machine q35）
 ```
 
+- 矩阵（C68，2026-12-04）：`make smoke` 在默认档之后固定追加 q35+KVM（脚本用一次 `qemu -enable-kvm -S` 探测 KVM 是否真的可用，失败/无 smep/smap 记 SKIP）、128 MiB 与 2048 MiB（PMM 窗口顶端）、双盘（第二份 `disk.img` 必须挂到 `/mnt`）、GRUB/ISO（先 `make imageiso`，KTEST 从环境继承，避免 KTEST=0 镜像丢掉 `[ktest]` 标记）。每个 flavour 跑完整 boot markers + shell/systest；伪造 ext2 只跑默认档。转写按 flavour 分文件：`serial-kvm.log`、`serial-mem128.log`、`serial-mem2048.log`、`serial-dual-disk.log`、`serial-iso.log`。
+
 - 机型：`SMOKE_QEMU_ARGS`（默认 `-machine q35`）在 `SMOKE_FLAGS` **之前**注入 `--qemu-args`；argparse 取最后一个，所以自带 `--qemu-args` 的 `SMOKE_FLAGS` 优先。**别用 `SMOKE_FLAGS="--qemu-args '-machine pc'"`**——i440fx 既无 AHCI 也无 IDE 驱动（`ide.c` 已删），根挂不上。
 
 - 单/双 CPU 标记集不同（双 CPU 要求 AP 行、2 CPUs online；单 CPU 反之），所以单 CPU 必须走 `--smp 1` 换标记集。
-- 日志：`build/smoke/serial.log`（`--smp 1` → `serial-smp1.log`，伪造盘 → `serial-forged-*.log`，`--repeat` 失败轮 → `serial-fail-<i>.log`）；阶段 6 用副本 `forged.img`，不碰 `disk.img`。
-- 手动判据：`[boot] ready in N ms` + `[ktest] selftest PASS (167 cases, 5290 checks) [2 skipped]`——**S2 预期值已由第二轮实测确认**（`ktest/t_ext2.c` 新增 5 case / 317 check，`t_ioerr` 环境适配净 −2、运行期条件 ±1；2026-11-19 基线 162/4974 [2 skipped]、2026-11-17 S1a 为 162/4951、3 skipped），无 `[PANIC]`、无三重故障。
+- 日志：`build/smoke/serial.log`（`--smp 1` → `serial-smp1.log`，伪造盘 → `serial-forged-*.log`，`--repeat` 失败轮 → `serial-fail-<i>.log`，矩阵 flavour → `serial-<flavour>.log`）；阶段 6 用副本 `forged.img`，不碰 `disk.img`。
+- 手动判据：`[boot] ready in N ms` + `[ktest] selftest PASS (174 cases, 5591 checks) [2 skipped]`——**HEAD 实测基线（2026-12-04）**；更早的 171/5339（2026-11-27）、167/5290（2026-11-24）、162/4974（2026-11-19）仅作历史对照，无 `[PANIC]`、无三重故障。
 
 ## 5. 磁盘镜像与 GRUB ISO
 

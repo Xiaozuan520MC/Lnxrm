@@ -28,6 +28,7 @@
 #include <sys/spinlock.h>
 #include <sys/apic.h>
 #include <sys/smp.h>
+#include <disk.h>
 
 /* ---- spinlock: busy-wait mutual exclusion for SMP ------------------------
  * Lives here rather than in a file of its own because this kernel's spinlocks
@@ -490,10 +491,16 @@ out:
 }
 
 /* Entered from start_kernel on the BSP (and, after the first switch
- * away, whenever the BSP idle is scheduled back in). Never returns. */
+ * away, whenever the BSP idle is scheduled back in). Never returns.
+ *
+ * C7: the idle loop is also where the timer's armed block-cache writeback
+ * runs.  It has to happen in a context with interrupts enabled, and this is
+ * the one the kernel always returns to; the tick itself only sets a flag, so
+ * no device transfer is ever started from an IRQ handler. */
 void idle_loop(void)
 {
     for (;;) {
+        blk_cache_kick();
         schedule();
         __asm__ volatile("sti; hlt");
     }

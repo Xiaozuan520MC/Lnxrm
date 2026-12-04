@@ -189,7 +189,13 @@ struct ext2_mount {
 
 /* The single filesystem lock, in fat32.h's shape: serialises allocation,
  * directory editing and the inode table against each other.  Never taken
- * from IRQ context and never held across a schedule. */
+ * from IRQ context and never held across a schedule.
+ *
+ * C7 (2026-12-04): only the mutating fs_ops callbacks take it.  The
+ * pure-read ones (lookup/getdent/read/size/freespace/close_node) run without
+ * it -- they touch no shared RAM state it protects -- so their device I/O
+ * happens with the lock free.  Also used by ktest helpers around the raw
+ * block/inode entry points, which have no locking of their own. */
 extern spinlock_t ext2_fs_lock;
 #define EXT2_ENTER() spin_lock_irqon(&ext2_fs_lock)
 #define EXT2_LEAVE() spin_unlock_irqon(&ext2_fs_lock)

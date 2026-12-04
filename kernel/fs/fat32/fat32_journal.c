@@ -2,6 +2,32 @@
 
 #include "fat32.h"
 
+/* ---- C7: tx_seq, the seqlock around open-transaction state -------------
+ * Readers outside fat_fs_lock ask the journal whether it holds the sector
+ * they want (fat_journal_read).  The transaction buffer is mutated by the
+ * one CPU holding the FS lock, so a reader has to be able to tell "the three
+ * tx fields are stable" from "a writer is inside them":
+ *
+ *   even  no mutation is mid-update; tx_rec[0..tx_nrec) may be read
+ *   odd   a writer is changing tx_open/tx_nrec/tx_rec; readers back off and
+ *         use the stable cache/disk copy (which is the pre-operation state,
+ *         exactly what a reader serialised before this mutation would see)
+ *
+ * The writer holds fat_fs_lock, so sections never nest; every begin has
+ * exactly one end on every path.  __sync_synchronize is the compiler/CPU
+ * barrier that orders the field writes against the sequence transition. */
+static inline void tx_write_begin(struct fat_mount *m)
+{
+    __sync_fetch_and_add(&m->tx_seq, 1); /* even -> odd */
+    __sync_synchronize();
+}
+
+static inline void tx_write_end(struct fat_mount *m)
+{
+    __sync_synchronize();
+    __sync_fetch_and_add(&m->tx_seq, 1); /* odd -> even */
+}
+
 /* On-disk record header.  One record = this sector, immediately followed by
  * the 512-byte after-image it describes.  seq + crc let recovery reject a
  * torn or truncated tail instead of replaying garbage. */
@@ -229,9 +255,13 @@ void fat_journal_mount(struct fat_mount *m)
 
 int fat_journal_begin(struct fat_mount *m)
 {
+    tx_write_begin(m);
     m->tx_open = false;
     m->tx_nrec = 0;
-    if (!m->j_active) return 0; /* no log: the op runs exactly as it used to */
+    if (!m->j_active) { /* no log: the op runs exactly as it used to */
+        tx_write_end(m);
+        return 0;
+    }
 
     if (!m->tx_rec) {
         /* Lazy: a read-only session never pays for the buffer. */
@@ -247,11 +277,13 @@ int fat_journal_begin(struct fat_mount *m)
                     "unjournaled\n",
                     cap);
             m->j_active = false;
+            tx_write_end(m);
             return 0;
         }
         m->tx_cap = cap;
     }
     m->tx_open = true;
+    tx_write_end(m);
     return 0;
 }
 
@@ -319,8 +351,10 @@ int fat_journal_commit(struct fat_mount *m)
         return 0;
     }
     int rc = jrn_checkpoint(m);
+    tx_write_begin(m);
     m->tx_open = false;
     m->tx_nrec = 0;
+    tx_write_end(m);
     return rc;
 }
 
@@ -332,38 +366,61 @@ int fat_journal_add(struct fat_mount *m, u64 lba, const void *buf)
 {
     if (!m->tx_open) return jrn_write_home(m, lba, buf);
 
+    /* The whole body may touch tx_nrec/tx_rec, and the overflow path calls
+     * jrn_checkpoint(), which reads the same buffer.  Keep the seqlock odd
+     * for all of it: a concurrent reader then ignores the journal and uses
+     * the stable copy, which is a valid pre-operation view. */
+    int ret = 0;
+    tx_write_begin(m);
+
+    bool hit = false;
     for (u32 i = 0; i < m->tx_nrec; i++) {
         if (m->tx_rec[i].lba == lba) {
             memcpy(m->tx_rec[i].data, buf, CACHE_SECTOR_SIZE);
-            return 0;
+            hit = true;
+            break;
         }
     }
+    if (hit) goto out;
+
     if (m->tx_nrec >= m->tx_cap) {
         /* Never silently drop: a lost record is a half-applied operation
          * with no way to finish it -- the exact defect C14. */
-        int rc = jrn_checkpoint(m);
-        if (rc) return rc;
+        ret = jrn_checkpoint(m);
         m->tx_nrec = 0;
-        if (m->tx_cap == 0) return LNXRM_ENOSPC;
+        if (ret) goto out;
+        if (m->tx_cap == 0) {
+            ret = LNXRM_ENOSPC;
+            goto out;
+        }
     }
     m->tx_rec[m->tx_nrec].lba = lba;
     memcpy(m->tx_rec[m->tx_nrec].data, buf, CACHE_SECTOR_SIZE);
     m->tx_nrec++;
-    return 0;
+out:
+    tx_write_end(m);
+    return ret;
 }
 
 bool fat_journal_read(const struct fat_mount *m, u64 lba, void *buf)
 {
+    /* C7: this runs from pure-read callbacks without fat_fs_lock.  Take a
+     * snapshot only if no writer is inside the tx fields; a writer that
+     * starts or finishes during the copy invalidates it (seq differs), and
+     * the answer is "the journal does not hold it" -- the caller then reads
+     * the stable cache/disk copy.  A mutation calling this holds the lock,
+     * so only its own writes exist and the seq is even while it reads. */
+    u32 s1 = m->tx_seq;
+    if (s1 & 1) return false;
+    __sync_synchronize();
     if (!m->tx_open) return false;
-    /* Read-your-own-writes: rename's LFN records and dirent_free() do
-     * read-modify-write on one sector several times inside a single
-     * operation, and none of those bytes have reached the cache or the
-     * disk yet. */
     for (u32 i = 0; i < m->tx_nrec; i++) {
         if (m->tx_rec[i].lba == lba) {
             memcpy(buf, m->tx_rec[i].data, CACHE_SECTOR_SIZE);
-            return true;
+            __sync_synchronize();
+            return m->tx_seq == s1; /* false when a writer moved meanwhile */
         }
     }
+    __sync_synchronize();
     return false;
 }

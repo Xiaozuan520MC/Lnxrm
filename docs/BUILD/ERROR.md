@@ -29,9 +29,9 @@
 | 链接报 `undefined symbol: trampoline_start` | **`BUILD=` 被覆盖到别处**：`Makefile` 的 `--redefine-sym _binary_build_trampoline_bin_*` 写死了默认路径，而 `llvm-objcopy -I binary` 的符号名由输入路径导出 | 用默认 `BUILD=build`（唯一受支持的用法）；或手工按实际路径重新 `--redefine-sym` 生成 `$(OBJDIR)/trampoline.o` |
 | 光盘启动停在 `Stop!`，`cannot open /bin/init` | `disk.img` 损坏/过期（`imageiso` 不重建） | `rm build/disk.img && make build/disk.img`，`e2fsck -n` 复核 |
 | `e2fsck -n` 报错（计数对不上、目录记录越界等） | 上一轮 QEMU 被杀在写盘中途——**QEMU 直接写 `build/disk.img`，没有快照**；或驱动留了不一致的元数据 | `rm build/disk.img && make build/disk.img` 重建；若是稳定复现，那是驱动的 bug 不是镜像的 |
-| `patch_setup_jmp.py` 找不到 `jmp 0x18:0xF00DFACE` | `setup.asm` 里的哨兵被改或删了（脚本已不查内核符号） | `grep -n F00DFACE arch/setup.asm` |
-| `patch_bzimage.py` 断言失败 | `HdrS`/`0x55AA` 被破坏或 setup 补零逻辑被改 | `xxd -s 0x1f0 -l 32 build/bzImage` |
-| `check_decompress: vmlinux.bin is …` / `vmlinux.bin.gz is …` | 内核或 gzip 超出解压预算：输出区 `0x100000..0x200000`（压到正执行的 inflate 代码）或输入区 `0x300000..0x3F0000`（撞 `0x400000` 的栈）装不下 | 这是**预期内的护栏**，不是环境问题：把 stub 三个固定区（inflate `0x200000`、gzip `0x300000`、栈 `0x400000`）与页表 `0x60000`/GDT `0x63000` 一起重新布局后再放行 |
+| `bzimage.py patch-setup` 找不到 `jmp 0x18:0xF00DFACE` | `setup.asm` 里的哨兵被改或删了（脚本已不查内核符号） | `grep -n F00DFACE arch/setup.asm` |
+| `bzimage.py patch` 断言失败 | `HdrS`/`0x55AA` 被破坏或 setup 补零逻辑被改 | `xxd -s 0x1f0 -l 32 build/bzImage` |
+| `bzimage check: vmlinux.bin is …` / `vmlinux.bin.gz is …` | 内核或 gzip 超出解压预算：输出区 `0x100000..0x200000`（压到正执行的 inflate 代码）或输入区 `0x300000..0x3F0000`（撞 `0x400000` 的栈）装不下 | 这是**预期内的护栏**，不是环境问题：把 stub 三个固定区（inflate `0x200000`、gzip `0x300000`、栈 `0x400000`）与页表 `0x60000`/GDT `0x63000` 一起重新布局后再放行 |
 | `undefined reference to '__stack_chk_fail'` | 某文件没继承 `-fno-stack-protector` | 检查是否走 `KERNFLAGS`/`USERFLAGS` |
 | 用户态 `undefined reference to '_start'` | 链接没带 `crt0.o` | 走根 Makefile 的 `$(USER_ELFS)` 规则 |
 | 改 `_start32/64` 后跳错地址 | `kernel_entry.S` 没重生成（`_start64` 物理入口烘焙在解压 stub 里） | `rm -f build/kernel_entry.S build/decompress.elf build/bzImage && make`；正常会随 `vmlinux.elf` 依赖自动重算 |

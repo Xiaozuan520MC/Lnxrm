@@ -1,17 +1,29 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 
-"""lnxrm end-to-end smoke test: build -> artifacts -> QEMU boot -> shell.
+"""lnxrm end-to-end gate: host build-script tests + build + QEMU boot + matrix.
 
-Six phases, each one must pass:
+`make smoke` is the ONE test entry point.  It runs, in order:
 
-    1. toolchain   required host tools are on PATH
-    2. build       make all + disk image (skipped with --no-build)
-    3. artifacts   bzImage boot header, vmlinux symbols, ext2 image, user ELFs
-    4. boot        headless QEMU, ordered markers on the serial console
-    5. shell       drive /bin/sh over serial: ls, cat, systest
-    6. forged ext2 boot a copy of the image whose /CYC directory record is
+    host scripts  unit tests for scripts/bzimage.py (check / patch)
+    1/6 toolchain required host tools are on PATH
+    2/6 build     make all + disk image (skipped with --no-build)
+    3/6 artifacts bzImage boot header, vmlinux symbols, ext2 image, user ELFs
+    4/6 boot      headless QEMU, ordered markers on the serial console
+    5/6 shell     drive /bin/sh over serial: ls, cat, systest
+    6/6 forged ext2 boot a copy of the image whose /CYC directory record is
                    forged and require the driver to report it and keep running
+    matrix        q35+KVM (when /dev/kvm is usable), the 128/2048 MiB memory
+                  tiers, a second disk mounted at /mnt, and a GRUB/ISO boot.
+                  Each flavour runs the full boot markers and the same
+                  shell/systest steps; the forged-ext2 phase stays on the
+                  default flavour because it is about corrupted images, not
+                  about the boot shape.
+
+A host facility the machine cannot offer (no usable KVM, no grub-mkrescue)
+is SKIPped and listed in the verdict -- never silently dropped.  A plain
+`make smoke` therefore covers the build scripts, the default boot and every
+boot shape; there is no second target.
 
 Usage:
     scripts/smoke_test.py [--no-build] [--clean] [--timeout SECS] [--jobs N]
@@ -26,10 +38,12 @@ systest tag set.
 
 Exit status is 0 only when every check passed.  The full serial transcript
 is kept in build/smoke/serial.log, or build/smoke/serial-smpN.log when the
-run is not the -smp 2 default (so the two do not overwrite each other).
+run is not the -smp 2 default (so the two do not overwrite each other); a
+matrix flavour writes build/smoke/serial-<flavour>.log.
 """
 
 import argparse
+import io
 import os
 import re
 import shlex
@@ -37,8 +51,10 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
@@ -46,18 +62,112 @@ SMOKE_DIR = os.path.join(BUILD, "smoke")
 SERIAL_LOG = os.path.join(SMOKE_DIR, "serial.log")
 
 
-def serial_log_path(smp):
-    """Transcript path for a run with -smp N.
+def serial_log_path(smp, flavour="default"):
+    """Transcript path for one boot flavour.
 
     The -smp 2 default keeps the historical serial.log that other tooling
     greps; every other CPU count gets its own file so running one flavour
-    does not silently overwrite the transcript of the other."""
-    return SERIAL_LOG if smp == 2 else os.path.join(
-        SMOKE_DIR, "serial-smp%d.log" % smp)
+    does not silently overwrite the transcript of the other.  C68: a matrix
+    flavour gets a name of its own, so "the 128 MiB boot" and "the ISO boot"
+    leave separate evidence behind."""
+    if flavour == "default":
+        return SERIAL_LOG if smp == 2 else os.path.join(
+            SMOKE_DIR, "serial-smp%d.log" % smp)
+    stem = "serial-%s" % flavour
+    if smp != 2:
+        stem += "-smp%d" % smp
+    return os.path.join(SMOKE_DIR, stem + ".log")
+
 
 BZIMAGE = os.path.join(BUILD, "bzImage")
 VMLINUX = os.path.join(BUILD, "vmlinux.elf")
 DISK = os.path.join(BUILD, "disk.img")
+ISO = os.path.join(BUILD, "lnxrm.iso")  # the Makefile's imageiso target
+
+
+class Flavour:
+    """One boot configuration in the C68 matrix.
+
+    `default` is exactly what a plain `make smoke` has always run: q35 + TCG
+    + -kernel + one disk + the caller's -m/-smp.  The matrix adds the shapes
+    the gate used to miss: q35+KVM (make run's default when /dev/kvm is
+    usable), the memory tiers, a second disk, and a GRUB/ISO boot.  `name`
+    names the transcript so no flavour overwrites another's evidence;
+    `extra_markers` are serial lines a flavour must also show (the dual-disk
+    mount line), and `cpu` exists because a KVM guest has to name the host
+    model -- qemu64 is a TCG model."""
+
+    def __init__(self, name, mem, smp, qemu_args, boot="kernel", iso=None,
+                 extra_disks=(), extra_markers=(), cpu="qemu64,+smep,+smap"):
+        self.name = name
+        self.mem = mem
+        self.smp = smp
+        self.qemu_args = qemu_args
+        self.boot = boot
+        self.iso = iso
+        self.extra_disks = list(extra_disks)
+        self.extra_markers = list(extra_markers)
+        self.cpu = cpu
+
+
+def host_has_kvm():
+    try:
+        return (os.path.exists("/dev/kvm")
+                and os.access("/dev/kvm", os.R_OK | os.W_OK))
+    except OSError:
+        return False
+
+
+def host_cpu_has(flag):
+    """True when /proc/cpuinfo lists `flag` (smep/smap) for this CPU.
+
+    A KVM guest cannot offer a feature the host lacks; -cpu host would then
+    leave CR4.SMEP/CR4.SMAP at 0 and the boot markers that pin the hardware
+    mitigations would fail for a reason that is the host's, not the kernel's.
+    Skipping the flavour is honest; pretending either way is not."""
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("flags") and flag in line.split():
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def kvm_usable():
+    """Can QEMU actually initialise KVM right now?
+
+    The /dev/kvm mode bits are not the answer: an environment can let a
+    Python ioctl through and still deny QEMU's own (a sandbox that filters
+    the child process), and the host can lack smep/smap.  So ask QEMU
+    itself, with a q35 machine and -S so it either exits with the KVM error
+    or parks and is killed.  Returns (usable, reason)."""
+    if not host_has_kvm():
+        return False, "/dev/kvm is not readable/writable"
+    if not (host_cpu_has("smep") and host_cpu_has("smap")):
+        return False, "host CPU lacks smep/smap"
+    cmd = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host",
+           "-machine", "q35", "-nodefaults", "-display", "none",
+           "-S", "-monitor", "none"]
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+    except OSError as e:
+        return False, str(e)
+    try:
+        out, _ = p.communicate(timeout=3)
+        lines = out.decode("utf-8", "replace").strip().splitlines()
+        return False, (lines[-1] if lines else "qemu exited before KVM came up")
+    except subprocess.TimeoutExpired:
+        # Still running after the grace window: the accelerator came up.
+        p.terminate()
+        try:
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate(timeout=5)
+        return True, ""
 
 USER_LINK_BASE = 0x7F8000400000
 README_LINE = b"A tiny unix-like kernel in ASM + C!"  # "+ Rust" dropped 2026-10-18 (Rust gone); "+ C++" dropped same day, evening (C++ count zero)
@@ -439,7 +549,11 @@ SYSTEST_TAGS = [
     # T-032: the account ps prints, the quota a plain user hits, and the
     # fact that neither is shared with anybody else
     ("ps reports image+stack, not nothing", br"mem\.kib\.base=[1-9]\d*"),
-    ("peak remembers the T-004 drain", br"mem\.peak\.kib=[1-9]\d{5}"),
+    # C68: the peak scales with guest RAM (T-004 drains the buddy), and the
+    # matrix boots a 128 MiB tier -- at that size the peak is ~96 MiB, below
+    # the old five-digit floor.  "A real drain happened" is what the tag
+    # means, so ten MiB is the floor across every flavour.
+    ("peak remembers the T-004 drain", br"mem\.peak\.kib=[1-9]\d{4,}"),
     ("8 MiB in = 8192 KiB of account", br"mem\.delta\.kib=8192"),
     ("shrink puts the account back", br"mem\.back=1"),
     ("peak outlives the shrink", br"mem\.peak\.holds=1"),
@@ -629,7 +743,7 @@ def phase_artifacts(report):
         report.add("HdrS magic at 0x202", data[0x202:0x206] == b"HdrS")
 
         # setup_sects is stored as sectors-minus-one; 0 is the protocol's
-        # shorthand for 4 sectors (see scripts/patch_bzimage.py).
+        # shorthand for 4 sectors (see scripts/bzimage.py patch).
         sects_field = data[0x1F1]
         setup_sects = 4 if sects_field == 0 else sects_field + 1
         syssize = struct.unpack_from("<I", data, 0x1F4)[0]
@@ -740,21 +854,36 @@ def phase_artifacts(report):
 # phase 4/5: boot the guest and drive the shell
 # --------------------------------------------------------------------------
 class Guest:
-    """QEMU with -serial stdio: stdout is the guest console, stdin its input."""
+    """QEMU with -serial stdio: stdout is the guest console, stdin its input.
 
-    def __init__(self, args, timeout, disk=DISK):
+    `flavour` selects what QEMU boots (kernel image or CD-ROM) and how much
+    RAM / how many CPUs / which extra disks it gets; the default keeps the
+    historical command line byte for byte."""
+
+    def __init__(self, args, timeout, disk=DISK, flavour=None):
         self.timeout = timeout
+        f = flavour or Flavour("default", args.mem, args.smp, args.qemu_args)
+        self.flavour = f
         cmd = ["qemu-system-x86_64",
-               "-m", str(args.mem), "-smp", str(args.smp),
+               "-m", str(f.mem), "-smp", str(f.smp),
                # the stock qemu64 model has neither SMEP (CR4 bit 20) nor
                # SMAP (bit 21) -- both would be reserved bits => #GP; the
                # kernel CPUID-gates on them, so offer both here or the
-               # mitigations never actually turn on.
-               "-cpu", "qemu64,+smep,+smap",
-               "-display", "none", "-no-reboot",
-               "-kernel", BZIMAGE,
-               "-drive", "file=%s,format=raw,if=ide,index=0,media=disk" % disk,
-               "-serial", "stdio"] + shlex.split(args.qemu_args)
+               # mitigations never actually turn on.  A KVM flavour uses
+               # -cpu host instead (qemu64 is a TCG model).
+               "-cpu", f.cpu,
+               "-display", "none", "-no-reboot"]
+        if f.boot == "iso":
+            # C68: GRUB owns the boot; QEMU boots the CD and the kernel
+            # arrives through /boot/bzImage on it, not through -kernel.
+            cmd += ["-cdrom", f.iso, "-boot", "order=d"]
+        else:
+            cmd += ["-kernel", BZIMAGE]
+        cmd += ["-drive", "file=%s,format=raw,if=ide,index=0,media=disk" % disk]
+        for i, extra in enumerate(f.extra_disks, start=1):
+            cmd += ["-drive", "file=%s,format=raw,if=ide,index=%d,media=disk"
+                    % (extra, i)]
+        cmd += ["-serial", "stdio"] + shlex.split(f.qemu_args)
         self.cmd = cmd
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE,
@@ -778,7 +907,12 @@ class Guest:
         self.eof = True
 
     def send(self, line):
-        """Write one command line, char by char: the 16550 FIFO is only 16 deep."""
+        """Write one command line, char by char.
+
+        The guest drains the 16550 from an IRQ, and the kernel runs each
+        syscall with IF=0, so bytes sent while it is busy can be dropped.
+        run_shell_steps() therefore waits for the shell prompt before calling
+        this; the delay here gives the per-byte kread loop room as well."""
         payload = line.encode() + b"\n"
         for b in payload:
             try:
@@ -786,8 +920,8 @@ class Guest:
                 self.proc.stdin.flush()
             except OSError:
                 return False
-            time.sleep(0.003)
-        time.sleep(0.05)
+            time.sleep(0.005)
+        time.sleep(0.1)
         return True
 
     def wait(self, pattern, timeout=None):
@@ -823,26 +957,33 @@ class Guest:
         self.thread.join(timeout=5)
 
 
-def phase_boot_and_shell(report, args):
+def phase_boot_and_shell(report, args, flavour=None):
+    f = flavour or Flavour("default", args.mem, args.smp, args.qemu_args)
+    label = "" if f.name == "default" else " [%s]" % f.name
     if not (os.path.exists(BZIMAGE) and os.path.exists(DISK)):
-        with Phase(report, "4/6 boot"):
+        with Phase(report, "4/6 boot%s" % label):
             report.add("bootable artifacts present", False,
                        "build/bzImage or build/disk.img is missing")
+        report.skip("shell steps", "nothing to boot")
+        return False
+    if f.boot == "iso" and not os.path.exists(f.iso):
+        with Phase(report, "4/6 boot%s" % label):
+            report.add("ISO image present", False, f.iso + " was not built")
         report.skip("shell steps", "nothing to boot")
         return False
 
     os.makedirs(SMOKE_DIR, exist_ok=True)
     try:
-        guest = Guest(args, args.timeout)
+        guest = Guest(args, args.timeout, flavour=f)
     except OSError as e:
-        with Phase(report, "4/6 boot"):
+        with Phase(report, "4/6 boot%s" % label):
             report.add("start qemu-system-x86_64", False, str(e))
         return False
 
     try:
         booted = True
-        with Phase(report, "4/6 boot") as boot_phase:
-            for name, pat in boot_markers(args.smp):
+        with Phase(report, "4/6 boot%s" % label) as boot_phase:
+            for name, pat in boot_markers(f.smp):
                 m = guest.wait(pat, args.timeout)
                 if not report.add("serial: %s" % name, m is not None):
                     booted = False
@@ -851,6 +992,12 @@ def phase_boot_and_shell(report, args):
 
             whole = bytes(guest.buf)
             for name, pat in LATE_REPORTS:
+                report.add("serial: %s" % name,
+                           re.search(pat, whole) is not None,
+                           "line never printed")
+            # C68: a flavour's own contract, e.g. the second disk must have
+            # been placed at /mnt rather than merely enumerated.
+            for name, pat in f.extra_markers:
                 report.add("serial: %s" % name,
                            re.search(pat, whole) is not None,
                            "line never printed")
@@ -873,21 +1020,21 @@ def phase_boot_and_shell(report, args):
             # it), so the absence is the assertion: a kernel that "brought
             # up" an AP QEMU never gave us would otherwise slip through
             # with the rest of the list happily green.
-            if args.smp == 1:
+            if f.smp == 1:
                 report.add("no AP on a -smp 1 guest",
                            PHANTOM_AP.search(whole) is None,
                            "kernel printed an AP line on a 1-CPU guest")
 
-        with Phase(report, "5/6 shell") as shell_phase:
+        with Phase(report, "5/6 shell%s" % label) as shell_phase:
             if not booted:
                 report.skip("shell steps", "guest did not boot")
             else:
                 run_shell_steps(report, guest, args)
         return boot_phase.ok and shell_phase.ok
     finally:
-        log = serial_log_path(args.smp)
-        with open(log, "wb") as f:
-            f.write(bytes(guest.buf))
+        log = serial_log_path(f.smp, f.name)
+        with open(log, "wb") as fh:
+            fh.write(bytes(guest.buf))
         guest.stop()
         print("\n  serial transcript: %s (%d bytes)"
               % (os.path.relpath(log, ROOT), os.path.getsize(log)),
@@ -903,6 +1050,13 @@ def run_shell_steps(report, guest, args):
         m = guest.wait(expect, timeout or args.timeout)
         report.add("shell: %s" % label, m is not None,
                    "no %r within %ss" % (expect, timeout or args.timeout))
+        if m is not None:
+            # The prompt is the only proof the shell is back in its read
+            # loop: the kernel runs every syscall with IF=0, and the serial
+            # IRQ that carries the next command is deferred for the whole
+            # duration.  Sending earlier is how "kill 1" used to arrive as
+            # "ill 1" on a loaded guest, leaving a step to time out.
+            guest.wait(SHELL_PROMPT, timeout or args.timeout)
         return guest.region(start)
 
     # S2: ext2 stores names byte for byte, so the root file must come back
@@ -1114,8 +1268,10 @@ FORGED_CASES = [
 ]
 
 
-def phase_forged_ext2(report, args):
-    with Phase(report, "6/6 forged ext2") as ph:
+def phase_forged_ext2(report, args, flavour=None):
+    f = flavour or Flavour("default", args.mem, args.smp, args.qemu_args)
+    label = "" if f.name == "default" else " [%s]" % f.name
+    with Phase(report, "6/6 forged ext2%s" % label) as ph:
         if not (os.path.exists(BZIMAGE) and os.path.exists(DISK)):
             report.skip("forged ext2 cases", "nothing to boot")
             return ph.ok
@@ -1123,33 +1279,35 @@ def phase_forged_ext2(report, args):
         # directory has to exist even when the boot phase never ran.
         os.makedirs(SMOKE_DIR, exist_ok=True)
 
-        for label, forge, warn in FORGED_CASES:
+        for label_, forge, warn in FORGED_CASES:
             img, info = build_forged_image(forge)
             if img is None:
-                report.add("forged image (%s)" % label, False, info)
+                report.add("forged image (%s)" % label_, False, info)
                 continue
-            guest = Guest(args, args.timeout, disk=img)
+            guest = Guest(args, args.timeout, disk=img, flavour=f)
             try:
                 if guest.wait(SHELL_PROMPT, args.timeout) is None:
-                    report.add("forged ext2 boot (%s)" % label, False,
+                    report.add("forged ext2 boot (%s)" % label_, False,
                                "no shell prompt")
                     dump_tail(guest)
                     continue
                 guest.send("cat /CYC/zzz.tst")
-                report.add("forged ext2 reported (%s)" % label,
+                report.add("forged ext2 reported (%s)" % label_,
                            guest.wait(warn, args.timeout) is not None,
                            "driver stayed silent about the forged record")
-                report.add("shell returns (%s)" % label,
+                report.add("shell returns (%s)" % label_,
                            guest.wait(SHELL_PROMPT, args.timeout) is not None,
                            "guest hung walking the forged directory")
             finally:
                 # same non-default suffix as the main transcript: an smp1
                 # run must not overwrite the smp2 evidence
-                stem = "serial-forged-%s" % label.split()[0]
-                if args.smp != 2:
-                    stem += "-smp%d" % args.smp
-                with open(os.path.join(SMOKE_DIR, stem + ".log"), "wb") as f:
-                    f.write(bytes(guest.buf))
+                stem = "serial-forged-%s" % label_.split()[0]
+                if f.name != "default":
+                    stem += "-%s" % f.name
+                if f.smp != 2:
+                    stem += "-smp%d" % f.smp
+                with open(os.path.join(SMOKE_DIR, stem + ".log"), "wb") as fh:
+                    fh.write(bytes(guest.buf))
                 guest.stop()
         return ph.ok
 
@@ -1197,12 +1355,20 @@ def main():
           % (ROOT, args.smp, args.mem, args.repeat))
     report = Report()
 
+    # The build scripts are host logic; broken, they produce an image that
+    # builds but triple-faults, so their unit tests gate everything below.
+    if not phase_host_tests(report):
+        return finish(report)
+
     if not phase_toolchain(report):
         return finish(report)
     if not phase_build(report, args):
         return finish(report)
     if not phase_artifacts(report):
         return finish(report)
+
+    default = Flavour("default", args.mem, args.smp, args.qemu_args)
+    iso_ok = phase_iso(report)
 
     # OBS-1: the three phases above are build work -- once.  The two that
     # actually boot the guest are what jitter shows up in (the one observed
@@ -1217,25 +1383,115 @@ def main():
                   "\nround %d/%d (OBS-1 repeat gate)" % (rnd, args.repeat) +
                   "\n" + "=" * 60, flush=True)
         before = len(report.failed)
-        booted = phase_boot_and_shell(report, args)
+        booted = phase_boot_and_shell(report, args, default)
         if not booted:
             if len(report.failed) > before:
                 save_failed_serial(args, rnd)
             continue  # no point forging ext2 records on a guest that won't boot
-        if not phase_forged_ext2(report, args):
+        if not phase_forged_ext2(report, args, default):
             if len(report.failed) > before:
                 save_failed_serial(args, rnd)
+
+    # C68: the matrix runs once, after the repeat gate.  A failing flavour
+    # keeps its own transcript (serial-<flavour>.log); it does not stop the
+    # rest, so one red boot shape names itself instead of hiding the others.
+    extras = matrix_flavours(report, args, iso_ok)
+    for f in extras:
+        print("\n" + "=" * 60 +
+              "\nmatrix flavour %s (-m %d, -smp %d, boot=%s)"
+              % (f.name, f.mem, f.smp, f.boot) +
+              "\n" + "=" * 60, flush=True)
+        before = len(report.failed)
+        if not phase_boot_and_shell(report, args, f):
+            if len(report.failed) > before:
+                save_failed_serial(args, 1, f.name)
     return finish(report)
 
 
-def save_failed_serial(args, rnd):
+# --------------------------------------------------------------------------
+# C68: the boot-shape matrix
+# --------------------------------------------------------------------------
+def phase_iso(report):
+    """Build build/lnxrm.iso for the ISO flavour.  This is the one artifact
+    the default gate never needed, so it is built here rather than guessed
+    at: a stale ISO would boot an old kernel and pass for the wrong reason.
+
+    KTEST is passed explicitly from this process's environment: the smoke
+    gate booted the KTEST=1 kernel, and a bare `make imageiso` would default
+    to KTEST=0, rebuild bzImage and ship an ISO whose guest never prints the
+    [ktest] markers phase 4 requires.  Returns True when the image is
+    current."""
+    with Phase(report, "3b/6 ISO image") as ph:
+        if shutil.which("grub-mkrescue") is None:
+            report.skip("build/lnxrm.iso",
+                        "grub-mkrescue not installed (grub-pc-bin/xorriso)")
+            return False
+        ktest = os.environ.get("KTEST", "0")
+        rc, out = sh(["make", "KTEST=%s" % ktest, "imageiso"],
+                     timeout=BUILD_TIMEOUT)
+        report.add("make imageiso (KTEST=%s)" % ktest, rc == 0, tail(out, 10))
+        if rc != 0:
+            return False
+        return ph.ok
+
+
+def matrix_flavours(report, args, iso_ok):
+    """The extra boot shapes C68 puts under the gate, in a deterministic
+    order.  Each one inherits the caller's qemu args (so -machine q35 stays
+    in force) and gets its own transcript name."""
+    out = []
+
+    kvm_ok, kvm_why = kvm_usable()
+    if kvm_ok:
+        # make run's default when KVM is usable.  -cpu host is what a KVM
+        # guest must name; qemu64 is a TCG model and KVM rejects it.
+        out.append(Flavour("kvm", args.mem, args.smp,
+                           args.qemu_args + " -enable-kvm", cpu="host"))
+    else:
+        report.skip("matrix flavour kvm", kvm_why)
+
+    for mib in (128, 2048):
+        if mib == args.mem:
+            continue
+        # The low tier proves the kernel is not quietly assuming the default
+        # 256 MiB; 2048 reaches the top of the PMM's managed window
+        # (PMM_WINDOW_TOP, 2 GiB), which is where the E820/window arithmetic
+        # has to clamp instead of walking off the map.
+        out.append(Flavour("mem%d" % mib, mib, args.smp, args.qemu_args))
+
+    disk2 = os.path.join(SMOKE_DIR, "disk2.img")
+    try:
+        os.makedirs(SMOKE_DIR, exist_ok=True)
+        shutil.copyfile(DISK, disk2)
+    except OSError as e:
+        report.skip("matrix flavour dual-disk", "cannot copy disk.img: %s" % e)
+    else:
+        # A second volume with /bin/init must take /mnt, not displace "/":
+        # that is C51's placement rule and the one thing a second disk adds
+        # to the boot contract.
+        out.append(Flavour("dual-disk", args.mem, args.smp, args.qemu_args,
+                           extra_disks=[disk2],
+                           extra_markers=[
+                               ("second disk mounted at /mnt",
+                                br"\[vfs\] ext2 mounted at /mnt \(whole disk"),
+                           ]))
+
+    if iso_ok and os.path.exists(ISO):
+        out.append(Flavour("iso", args.mem, args.smp, args.qemu_args,
+                           boot="iso", iso=ISO))
+    return out
+
+
+def save_failed_serial(args, rnd, flavour="default"):
     """OBS-1: copy this round's serial transcript aside before the next
     round overwrites it.  Returns the kept path (or None if the round died
     before a transcript existed)."""
-    src = serial_log_path(args.smp)
+    src = serial_log_path(args.smp, flavour)
     if not os.path.exists(src):
         return None
     stem = "serial-fail-%d" % rnd
+    if flavour != "default":
+        stem += "-%s" % flavour
     if args.smp != 2:
         stem += "-smp%d" % args.smp
     dst = os.path.join(SMOKE_DIR, stem + ".log")
@@ -1259,6 +1515,130 @@ def finish(report):
         print("skipped: " + ", ".join(n for n, _ in report.skipped))
     print("=" * 60)
     return 1 if failed else 0
+
+
+# --------------------------------------------------------------------------
+# host unit tests (the first phase of `make smoke`): the build scripts that
+# decide whether a bzImage is bootable are pure host logic, so they are
+# tested here too.  Getting them wrong produces an image that builds, ships
+# and triple-faults on the first real boot:
+#   bzimage.py check  asserts the S3.5 memory budget
+#   bzimage.py patch  fills setup_sects / syssize / init_size / handover
+# --------------------------------------------------------------------------
+SCRIPTS = os.path.join(ROOT, "scripts")
+
+
+def run_script(name, *args):
+    return subprocess.run(
+        [sys.executable, os.path.join(SCRIPTS, name)] + [str(a) for a in args],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+class CheckDecompress(unittest.TestCase):
+    def test_budget_accepts_an_image_that_fits(self):
+        with tempfile.TemporaryDirectory() as td:
+            kernel = os.path.join(td, "vmlinux.bin")
+            gz = os.path.join(td, "vmlinux.bin.gz")
+            # Exactly at both limits: 0x100000 bytes of output, 0xF0000 of
+            # gzip input (STACK_TOP - STACK_MARGIN - GZIP_BASE).
+            with open(kernel, "wb") as f:
+                f.write(b"\0" * 0x100000)
+            with open(gz, "wb") as f:
+                f.write(b"\0" * 0xF0000)
+            p = run_script("bzimage.py", "check", kernel, gz)
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_budget_rejects_output_that_reaches_the_inflate_code(self):
+        with tempfile.TemporaryDirectory() as td:
+            kernel = os.path.join(td, "vmlinux.bin")
+            gz = os.path.join(td, "vmlinux.bin.gz")
+            with open(kernel, "wb") as f:
+                f.write(b"\0" * (0x100000 + 1))
+            with open(gz, "wb") as f:
+                f.write(b"\0" * 16)
+            p = run_script("bzimage.py", "check", kernel, gz)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("over the", p.stderr)
+
+    def test_budget_rejects_gzip_input_that_reaches_the_stack(self):
+        with tempfile.TemporaryDirectory() as td:
+            kernel = os.path.join(td, "vmlinux.bin")
+            gz = os.path.join(td, "vmlinux.bin.gz")
+            with open(kernel, "wb") as f:
+                f.write(b"\0" * 16)
+            with open(gz, "wb") as f:
+                f.write(b"\0" * (0xF0000 + 1))
+            p = run_script("bzimage.py", "check", kernel, gz)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("over the", p.stderr)
+
+
+class PatchBzImage(unittest.TestCase):
+    SETUP = 2048      # 4 sectors: the minimum this script accepts
+    PAYLOAD = 10000
+
+    def make_image(self, td):
+        path = os.path.join(td, "bzImage")
+        data = bytearray(self.SETUP + self.PAYLOAD)
+        data[0x1FE:0x200] = b"\x55\xaa"
+        data[0x202:0x206] = b"HdrS"
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def test_header_fields_are_filled(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = self.make_image(td)
+            handover = 0x100000 + 0x200 + 0x1234
+            p = run_script("bzimage.py", "patch", path, self.SETUP, hex(handover))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(path, "rb") as f:
+                data = bytearray(f.read())
+            self.assertEqual(data[0x1F1], self.SETUP // 512 - 1)
+            self.assertEqual(struct.unpack_from("<I", data, 0x1F4)[0],
+                             (self.PAYLOAD + 15) // 16)
+            self.assertEqual(struct.unpack_from("<I", data, 0x264)[0], 0x1234)
+            # max(4 MiB, round_up(payload, 2 MiB) + 2 MiB): a 10 000-byte
+            # payload rounds to 2 MiB (+2 MiB headroom), below the 4 MiB floor.
+            self.assertEqual(struct.unpack_from("<I", data, 0x260)[0], 0x400000)
+
+    def test_a_payload_below_two_kib_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = self.make_image(td)
+            p = run_script("bzimage.py", "patch", path, 512)
+            self.assertNotEqual(p.returncode, 0)
+
+    def test_a_missing_header_magic_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = self.make_image(td)
+            with open(path, "rb") as f:
+                data = bytearray(f.read())
+            data[0x202:0x206] = b"XXXX"
+            with open(path, "wb") as f:
+                f.write(data)
+            p = run_script("bzimage.py", "patch", path, self.SETUP)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("HdrS", p.stderr)
+
+
+def phase_host_tests(report):
+    """The bzimage.py unit tests, as the first phase of the one gate.
+
+    unittest owns the detail lines; the smoke report gets one check so the
+    final tally stays comparable, and a failure prints the captured runner
+    output instead of swallowing it."""
+    with Phase(report, "host build scripts") as ph:
+        loader = unittest.TestLoader()
+        suite = unittest.TestSuite()
+        suite.addTests(loader.loadTestsFromTestCase(CheckDecompress))
+        suite.addTests(loader.loadTestsFromTestCase(PatchBzImage))
+        stream = io.StringIO()
+        result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
+        ok = result.wasSuccessful()
+        report.add("host build-script unit tests (%d)" % result.testsRun, ok)
+        if not ok:
+            sys.stdout.write(stream.getvalue())
+    return ph.ok
 
 
 if __name__ == "__main__":

@@ -23,14 +23,21 @@ extern struct fs_ops fat32_ops; /* defined in fat32.c */
  *
  * C7 (2026-11-13): taken with spin_lock_irqon, i.e. WITHOUT touching
  * interrupt state -- the one lock here that may be.  Safe because only the
- * fs_ops wrappers in fat32.c take it (no IRQ handler, tick or panic() does),
- * nothing between FAT_ENTER and FAT_LEAVE can raise a #PF while it is held,
- * and ring-0 holders are never preempted; every taker already arrives at
- * IF=0, so this costs the lock only its cli/popfq pair (a contract change,
- * not a behavioural one).  It becomes load-bearing the moment a caller runs
- * with interrupts on (GAP §3), where irqsave would stop this CPU's tick for
- * the length of every FS operation.  It does NOT buy much yet: the FS is
- * still one critical section wide across device I/O -- the remaining half of C7. */
+ * mutating fs_ops wrappers in fat32.c take it (no IRQ handler, tick or
+ * panic() does), nothing between FAT_ENTER and FAT_LEAVE can raise a #PF
+ * while it is held, and ring-0 holders are never preempted; every taker
+ * already arrives at IF=0, so this costs the lock only its cli/popfq pair (a
+ * contract change, not a behavioural one).  It becomes load-bearing the
+ * moment a caller runs with interrupts on (GAP §3), where irqsave would stop
+ * this CPU's tick for the length of every FS operation.
+ *
+ * C7 余项 (2026-12-04): the pure-read wrappers (lookup/getdent/read/size/
+ * freespace/close_node) no longer take this lock at all -- they touch no
+ * shared RAM state it protects, and the journal consult is seqlocked -- so a
+ * device transfer on a read path runs with the FS lock free.  The lock now
+ * spans exactly the MUTATING read-modify-write sequences (create/write/
+ * unlink/...), which is what keeps two of them from cross-linking clusters;
+ * a slow disk can still hold it for one such sequence, never for a read. */
 extern spinlock_t fat_fs_lock;
 
 #define FAT_ENTER() spin_lock_irqon(&fat_fs_lock)
@@ -95,7 +102,12 @@ int fat_journal_commit(struct fat_mount *m);
  * Returns 0 or LNXRM_EIO.  Called by fat_write_sector()/fat_set_entry(). */
 int fat_journal_add(struct fat_mount *m, u64 lba, const void *buf);
 /* Serve a read from the open transaction's buffer, if it holds `lba`.
- * Returns true when it filled `buf`.  Called by fat_read_sector(). */
+ * Returns true when it filled `buf`.  Called by fat_read_sector().
+ * C7: pure-read callbacks run without fat_fs_lock, so this consultation is a
+ * seqlock read against tx_seq -- a writer mid-update makes it answer false,
+ * and the caller reads the stable cache/disk copy instead of a torn
+ * after-image.  A mutating caller (which owns the lock) always sees its own
+ * writes because no other writer can be inside tx_seq at the same time. */
 bool fat_journal_read(const struct fat_mount *m, u64 lba, void *buf);
 
 struct fat_mount {
@@ -138,11 +150,18 @@ struct fat_mount {
     u32 j_sectors; /* total journal sectors including the superblock */
     bool j_active; /* journal present and usable on this volume */
 
-    /* open transaction state.  Guarded by fat_fs_lock like everything else. */
+    /* open transaction state.  Guarded by fat_fs_lock like everything else,
+     * EXCEPT the seqlock below: read-only callbacks consult it without the
+     * FS lock (C7). */
     bool tx_open;
     u32 tx_nrec;                 /* records buffered so far */
     struct jrn_rec *tx_rec;      /* heap array of after-images, tx_cap slots */
     u32 tx_cap;                  /* allocated slots in tx_rec */
+    /* C7 seqlock around every change to tx_open/tx_nrec/tx_rec: even = the
+     * three fields are stable, odd = a mutation is mid-update.  Only the
+     * holder of fat_fs_lock ever writes it, so there is at most one writer;
+     * readers (fat_journal_read) retry with the stable copy when they lose. */
+    volatile u32 tx_seq;
 };
 
 #define DIRENT_SIZE 32

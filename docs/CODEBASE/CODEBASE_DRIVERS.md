@@ -1,13 +1,95 @@
-# lnxrm 代码库组织与子系统说明（7：驱动）
+# §7 驱动：控制台、PS/2、AHCI 与帧缓冲
 
-> 配套文件：`CODEBASE_OVERVIEW.md`（§1 总览）、`CODEBASE_BOOT.md`（§2 启动）、`CODEBASE_MEMORY.md`（§3 内存）、`CODEBASE_PROC.md`（§4 进程·调度·信号）、`CODEBASE_SYSCALL.md`（§5 系统调用与 ABI）、`CODEBASE_FS.md`（§6 文件系统）、`CODEBASE_SMP.md`（§8 SMP 与 ACPI）、`CODEBASE_SELFTEST.md`（§9 自测）、`CODEBASE_INVARIANTS.md`（§10 关键不变式）。构建与运行见 `../BUILD/BUILD.md`，差距与计划见 `../GAP_ANALYSIS.md`，项目概览见 `../README.md`。本文为 §7 驱动。
+> 本文回答：字符输出怎么走、键鼠为什么一半在 ring0 一半在 `.km`、磁盘请求怎么发、帧缓冲怎么呈现。端口号/超时/环大小见 `kernel/drivers/` 与 `include/abi/`，这里不抄。
 
-- **串口/控制台**：16550 115200 8N1，COM1→IRQ4→向量 36；`console_putc` 扇出 fb→VGA→串口→4096 B 环形缓冲；`kvprintf` 持 `console_out_lock`(irqsave)；`panic()` 打印后 **`fb_flip_unlocked()` 再 `cli;hlt`**（双缓冲下无 tick 呈现，无锁版防自死锁 T-002）。**loglevel + 崩溃环 + backtrace（PP2）**：四级 `LOG_ERR/WARN/INFO/DEBUG`（低=严重），`klog_setlevel` 只过滤控制台、**环恒录**（`kprintf`≡INFO，cmdline `loglevel=<0..3>`）；`klog.c` 96 槽 ×160 B 记录环，panic 路径一律 `spin_trylock_irqsave`（拿不到就丢，绝不自旋到不了 `hlt`），`klog_dump` 走原始 `console_putc` 不回灌；`panic()` 顺序 = 消息(LOG_ERR) → 环 tail → `backtrace()`（帧指针走链，逐帧校验 canonical/对齐/已映射/ret∈text/rbp 递增，地址对 `nm`）→ flip → hlt。9 处诊断行降 DEBUG（清单见 `klog.c`），smoke 标记全留 INFO。
-- **PS/2 总线代理（S4.3，`kernel/drivers/ps2-bus.c`）**：i8042 只有 1 字节 OBF，IRQ 里必须立刻读走，所以 IRQ1/IRQ12 与 0x60/0x64 留在 ring0；**设备协议全部下沉到 `.km`**。broker 提供 syscall 60–65：`claim(role)` 独占一个角色并 mask 其 IRQ（初始化 ACK 用 `read` 同步取，不被 IRQ 吃掉）、`cmd/write` 写 0x64/0x60（鼠标自动 `0xD4`）、`read` 取一个回复字节（空 `EAGAIN`，异角色字节转投对应消费者）、`irq(role,1)` 初始化完成后 unmask、`release` 恢复内核对设备的 fallback（键盘 `0xF6/0xF4`；鼠标 `0xFF` reset 回 3 字节再 `0xF6/0xF4`）并 unmask。`ps2_init_role` 保证同一时刻只有一个角色跑初始化命令序列（另一个 `EAGAIN` 重试）；`ps2_releasing` 让同角色在 restore 期间不可重 claim，若对方正在初始化则把 restore 延迟到下次 claim（`ps2_dirty`）；所有 0x60 读取统一走锁内的 `ps2_take_byte_locked`（`ps2_irq_pump`/release drain/同步 read），路由也同临界区完成，避免 OBF 双读与跨 CPU 乱序；owner 的 dipc 环满时按通道策略丢弃并计入 `ps2_drop`，绝不退回 fallback 拆流。`sys_exit` 自动 release，模块被 kill 也不会把控制器留在半初始化状态。六行全部 `GATE_ADMIN`。
-- **键盘（IRQ1，S1b 解码器单源）**：IOAPIC IRQ1→33，set 1 扫描码→ASCII 进 256 B `inbuf`，等待者 `con_next` 链表；每次按下/释放同时产出 `INPUT_EV_KEYCODE`（Linux 键号、0/1/2 释放/按下/连发、完整 `INPUT_MOD_*`），纯修饰键与 E0 方向键只有 keycode。E1（Pause 序列 `E1 1D 45 E1 9D C5`）作为前缀吞掉后两字节，避免把序列里的 0x1D/0x45 误报成左 Ctrl 与 NumLock。**解码器单源**：`kbd_process_sc()` 在 `drivers/ps2-keyboard.c`，状态机与两张表住共享头 `include/abi/ps2-keyboard.h`（`static inline` + 函数内 block-scope 表，规避 `-Wunused-const-variable`），内核与 ring3 模块**各持自己的 `struct lnxrm_kbd_state`**（模块的 shift/caps 不能反手清掉内核注入器正持有的位）。IRQ1 桩 = `ps2_irq_pump(LNXRM_PS2_KBD)` → `kbd_scans++`；broker 在锁内决定去向：有 ring3 owner 走 `dipc_push("kbd")`（模块解码后经 sink 回传），无 owner 走 `kbd_process_sc` ——**没放 .km 照样能打字，模块死掉下一个字节自动交还**，ADDITIVE 的保证原样保留。`sys_kbd_get 34`/`sys_kbd_inject 35` 契约原样（35 本就直推 ASCII、不经解码）。`kbd_decode_init()` = `dipc_create("kbd", kbd_sink)` + 一行 kprintf——**sink 收模块发回的 4 字节 `lnxrm_kbd_report`（keycode/value/mods/ch），落 `input_push` + `input_push_key`（ch 非零）与 `input_push_keycode`（keycode 非零），与 `kbd_process_sc` 尾部逐位一致**，**刻意排在 ktest 之后**（`t_dipc` 断言第 9 个通道 `-ENOSPC`，预建会把 `live0+8` 顶出界，ktest 数字一位不动）。**S4.3 起设备侧初始化归 `ps2-keyboard.km`**：claim 后同步发 `0xF6` 默认、`0xF3 0x00` typematic、`0xF4` 开流，caps/num/scroll 任一变化时用 `0xED` 同步 LED（字节由共享 `lnxrm_kbd_led_byte()` 生成）；内核开机只保留 controller 配置 + IRQ 路由与无模块/模块退出时的兜底解码。
-- **鼠标（IRQ12，S1b 解码器单源；`ps2-mouse.c`，2026-11-19 由 `ps2mouse.c` 加前缀改名）**：i8042 aux→IRQ12→44，3/4 字节包（`0xF2` identify 探测滚轮，QEMU 的 200/200/80 与 200/100/80 都认），64 槽事件环，内核不带屏上指针。**重组与字段解码抽到共享头 `include/abi/ps2-mouse.h`**（`struct lnxrm_mouse_dec{pkt[4],n,bytes}` + `lnxrm_mouse_decode()`，`static inline`；`dy = -dy` 是这份解码最容易漂的一行）；`ps2-mouse.c` **只保留内核私有的部分**——`ms_lock`、计数器、帧长（原 `ms_bytes` 现为 `ms_dec.bytes`，**0xF2 探测谈下的那份是权威**）与两个消费队列。**`ms_feed_byte` 逐字节等价**（resync 计数、溢出置 0、`buttons = f & 7`、先解锁再 `ms_push` + `input_push_mouse`），故 `t_mouse`/`t_input` 断言一字未改。IRQ12 桩 = `ps2_irq_pump(LNXRM_PS2_MOUSE)`：有 owner 走 `dipc_push("mouse")`（模块用同一个 `lnxrm_mouse_decode` 重组整包经 sink 回传），无 owner 本地 `ms_feed_byte(b)`；`mouse_decode_init()` = `dipc_create("mouse", mouse_sink)` + 一行 kprintf——sink 收整 `struct lnxrm_mouse_packet`，走新抽的 `ms_feed_packet`（= `ms_push` + `input_push_mouse`，37/38/39–41 与计数器两侧不可分），与 `kbd_decode_init()` 并排**排在 ktest 之后**（同一 `LNXRM_DIPC_MAX=8` 容量阀）。**环在没有鼠标时照样建**：空环就是「没有指针」的诚实答案，明说的那句由 `mouse_info(38).inited` 负责。**统一队列**（`input_event.c`）：63 槽 24 B 事件，**叠加不改道**（kbd/mouse 两旧环保留）；`input_wait(41)` 空队睡 wait list、生产者解锁后唤醒；ktest 钩子 `input_inject()`。**S4.3 起 IntelliMouse 三重探测/`0xF2` 识别/4 字节帧长全部归 `ps2-mouse.km`**：内核开机只留 3 字节 fallback，模块 claim 后 reset + 探测并自己持有 `dec.bytes`（不再从字节流猜帧长）；模块退出时 broker reset 回 3 字节并复位内核解码器。
-- **ring3 驱动模块（S1b，现为两个）**：`userland/mod/ps2-keyboard.c` 与 `ps2-mouse.c`（2026-11-19 加 `ps2-` 前缀）都是 **`-pie` 链接的 ET_DYN**（link-at-0，内核由 `elf_place()` 选基址），只因住在 `/mod` 而非 `/bin` 才是模块——init 扫目录发现、`kfork+kexecve` 各拉起一个，内核不链接、不感知、不等待。keyboard：`dipc_open("kbd") → dipc_recv` 阻塞取字节、跑**同一个** `lnxrm_kbd_decode_ex()`，解出的 ASCII 与 keycode 打包成 4 字节 `lnxrm_kbd_report` 经 `dipc_send(55)` 发回内核 sink；mouse：跑**同一个** `lnxrm_mouse_decode()`，整包同样经 `dipc_send` 发回。**成功路径一行不打印**（2026-11-18 删掉 banner 与 `ring live` 首报：`lsh` 已回显按键，模块再报一次每键两行，QEMU 的指针事件还会把行打进 shell 输出中间）；**唯一输出是拿不到通道**（`*.km: no dipc channel "…"`，即 `*_decode_init()` 没跑过）。**mouse 的帧长 ring3 拿不到**（`mouse_info(38)` 无此字段、`mouse_get(37)` 是 `GATE_ADMIN`）⇒ 模块**从字节流自己推**：按 3 字节读时，4 字节流正好在「本该是 flags 字节」的位置撞上滚轮字节，滚轮值 0..7 过不了 `0x08` 同步位而真 flags 永远带这位；正确的 3 字节流在包边界**一个证据都产不出来**，故要**两份证据**才切到 4 字节（一次损坏的 flags 不得把读者永久锁到错帧长——其引发的后续 resync 都在边界旗标被消费之后，不计入）。**两个模块都不 mmap 环**：`LNXRM_DIPC_HDR_SIZE` 带 spinlock 依赖只在 `sys/dipc.h`，ring3 拿不到；mmap 路径已由 `t_dipc` 覆盖。**S1c（2026-11-19）已把解码整体下沉**：IRQ 只在无 reader 时本地兜底，ring3 是存活时的唯一解码者，结果经通道 sink 回传内核输入队列——模块退出即交还（见 §6 末条）。**S4.3（2026-11-30）再下沉设备控制**：两个模块通过 60–65 自己 claim/命令/同步读/开 IRQ，拥有 `0xF6/0xF3/0xF4`、键盘 `0xED` LED、鼠标 `0xFF` reset 与 IntelliMouse 探测；内核只留 IRQ 字节泵、端口代理和 fallback。`make smoke` 287/287 通过；QEMU 实测：模块存活时 PS/2 `ls` 正常、鼠标 6 包入队、Caps LED 命令不干扰输入；`kill` 两个模块后 `[ps2] kbd/mouse released`，键盘与鼠标回退可用。
-- **AHCI**：pci_scan → 映射 ABAR → 复位 → 逐端口 → `blk_register`（多盘 `sd_names[8]`）；**中断驱动**（`GHC_IE`+`PxIM`+`ahciIsr`，轮询只作超时兜底）；完成判定**先查 `IS_TFES` 再查 `PxTFD.ERR`**；probe 单出口 `ahciPortRelease()` 兜全部失败路径。**无驱动全局锁**（C10：`ahci_lock` 已删，跨盘串行解开；`AhciPort`/`blkdev` 构造点 memset 清零——kmalloc 不保证零）。
-- ⚠️ `make run` 默认 `MACHINE=q35`（AHCI 主路径），`-drive if=ide` 在 q35 上由 QEMU 挂到 ICH9 AHCI 的 `ide.0`。`smoke` 同样 q35：`SMOKE_QEMU_ARGS ?= -machine q35`，在 `SMOKE_FLAGS` **之前**传给 `--qemu-args`（argparse 取最后一个，用户 `--qemu-args` 仍可覆盖）+ TCG + `-m 256`。**`kernel/drivers/ide.c` 已删**（备份 `/tmp/opencode/s1_backup/ide.c.bak`）：机型注入之后再留一个端口级 PIO 驱动，只会让「同一张镜像在两台机器上走两套磁盘栈」掩盖真故障。**后果**：`MACHINE=pc`（i440fx）既无 AHCI 也无 IDE ⇒ **不再能挂根**，只适合跑不碰盘的启动自测（`t_ahci` 自动 skip）；要跑磁盘就用默认的 q35。
-- **帧缓冲**：`FB_VMA 0xffffffff8d000000`（`PD_HI[104]`），双缓冲后缓冲窗 `[97,104)`（14 MiB，逐 4 KiB 帧拼虚拟连续）；**`pmm_reserve` 与别名过滤必须成对按整窗算**；**画的与看的不是同一块**——`fb_ptr` 指后缓冲，只有 `fb_flip` 拷脏区域。呈现：首 tick 前按写批次边界 present，tick 后 BSP 每 2 tick 节流、批次门永久关死；**逐行拷贝全程持 `console_out_lock`**（消撕裂），拷贝尾 `mfence`；绕过 `fb_store_px` 的写必须自己补标。LFB 写合并 `fb_memtype_program()` 每 CPU 一次（PAT WC 槽 + MTRR 采纳，固件 UC 覆盖则落 UC）。失败即退回单缓冲，无开关。
-- **归属**：`fb_owner` 用 CAS 而非 check-then-set；释放只在 `sys_exit`。
+## 7.1 代码地图
+
+| 文件 | 职责 | 关键入口 |
+|---|---|---|
+| `kernel/drivers/uart.c` | 16550 串口、控制台输入 | `lnxrm_uart_init`、`lnxrm_uart_putc`、`lnxrm_uart_irq_enable` |
+| `kernel/core/print.c` | `kprintf/kvprintf`、`console_putc`、控制台锁、panic 呈现 | `kprintf`、`kvprintf`、`console_putc`、`panic` |
+| `kernel/core/klog.c` | 日志等级、崩溃环、dump | `klog_setlevel`、`klog_dump` |
+| `kernel/core/backtrace.c` | 帧指针回溯 | `backtrace` |
+| `kernel/drivers/ps2-bus.c` | i8042 总线代理、claim/释放、IRQ 路由 | `ps2_irq_pump`、`ps2_take_byte_locked`、`ps2_init_role` |
+| `kernel/drivers/ps2-keyboard.c` | 键盘解码与内核 fallback | `kbd_process_sc`、`kbd_decode_init`、`kbd_sink` |
+| `kernel/drivers/ps2-mouse.c` | 鼠标重组与 fallback | `ms_feed_byte`、`mouse_decode_init`、`mouse_sink` |
+| `kernel/drivers/ahci.c` | AHCI 控制器、端口、块设备 | `ahci_init`、`ahciBlkRead/Write`、`ahciIsr` |
+| `kernel/drivers/framebuffer.c` | 帧缓冲、双缓冲、归属 | `fb_init`、`fb_flip`、`fb_store_px`、`fb_disown` |
+| `kernel/drivers/input_event.c` | 统一输入队列 | `input_push*`、`input_pop`、`input_event_wait` |
+| `kernel/drivers/pci.c` | PCI 配置空间扫描 | `pci_scan` |
+
+## 7.2 控制台与日志
+
+- `console_putc` 是唯一输出扇出点：帧缓冲 → VGA → 串口 → 环形缓冲。任何新输出通道接在这里，不要各自直接写端口。
+- `kprintf` 持 `console_out_lock`（irqsave）；日志等级只过滤控制台，**崩溃环始终记录**。
+- `panic` 的顺序：`LOG_ERR` 消息 → 崩溃环 tail → `backtrace` → `fb_flip_unlocked` → `cli;hlt`。panic 路径的锁一律 trylock，拿不到就丢，绝不为了锁到不了 `hlt`。
+- 串口是 smoke 的主观察面：早期启动标记、ktest、shell 都走它。
+
+## 7.3 PS/2：为什么一半在 ring0、一半在 `.km`
+
+硬约束：i8042 只有 1 字节输出缓冲（OBF），IRQ 到来后必须立刻读走，否则控制器会丢/覆盖。因此：
+
+- **ring0 保留**：IRQ1/IRQ12 的字节泵、0x60/0x64 端口读写、claim/释放的仲裁。
+- **`.km` 拥有**：设备初始化命令序列（`0xF6/0xF3/0xF4`、鼠标 `0xFF`、IntelliMouse 探测、键盘 LED `0xED`）与解码。
+- **syscall 60–65** 是 `.km` 与 ring0 之间的代理：`claim/release/cmd/write/read/irq`。全部 `GATE_ADMIN`；非 owner `EACCES`；进程退出自动 release。
+- **没有模块也能用**：无 owner 时 IRQ 走内核 fallback 解码；owner 出现后字节转投 `dipc` 通道；owner 退出后下一个字节自动交还 fallback。
+- 两个角色同一时刻只有一个能跑初始化序列；另一个 `EAGAIN` 重试。所有 0x60 读取统一走锁内 `ps2_take_byte_locked`，避免 OBF 双读。
+
+**阅读顺序**：`ps2_irq_pump` → `ps2_take_byte_locked` → `ps2_init_role` → `kbd_process_sc`/`ms_feed_byte`。
+
+## 7.4 键盘与鼠标
+
+- 解码器是**单源**：状态机与表在 `include/abi/ps2-keyboard.h`/`ps2-mouse.h`，内核与 `.km` 各持自己的状态结构（模块的 shift/caps 不能反手清内核的位）。
+- 键盘：扫描码 → ASCII + `KEYCODE` 事件（Linux 键号、0/1/2 释放/按下/连发、完整修饰位）；E1 Pause 前缀吞掉后两字节。
+- 鼠标：3/4 字节包由 `lnxrm_mouse_decode` 重组；`dy = -dy` 是坐标系转换；`ms_feed_byte` 与模块解码逐字节等价。
+- 统一队列：`KEY/REL/BTN/WHEEL/KEYCODE` 合成一条流，`input_info` 的计数按类型分列；`input_wait` 支持超时/EINTR。
+- `kbd_inject` 直接推 ASCII，不进解码器；`kbd_sink`/`mouse_sink` 接收模块回传的已解码结果。
+
+## 7.5 ring3 驱动模块
+
+- `userland/mod/ps2-keyboard.c`、`ps2-mouse.c` 是 `-pie` 的 ET_DYN，只因住在 `/mod` 才是模块；init 扫目录、`fork+execve` 各自拉起。
+- 模块通过 `dipc_open("kbd"/"mouse")` 取原始字节，跑与内核相同的解码器，再用 `dipc_send` 把结果发回 sink。
+- 成功路径不打印；失败只在拿不到通道时打印。模块被 kill 不会留下半初始化的控制器（`sys_exit` 自动 release）。
+- 模块的发现规则：`/mod` 目录 + `.km` 后缀（大小写不敏感）；名字由链接期决定，安装原样搬运。
+
+## 7.6 AHCI
+
+```
+pci_scan → 映射 ABAR → 复位控制器 → 逐端口探测 → blk_register
+请求：blk_io_read/write → 设备 io_lock → FIFO → ahciBlkRead/Write
+完成：中断（首选）或轮询超时兜底；先查 IS_TFES，再查 PxTFD.ERR
+```
+
+- 多盘：每个端口注册一个 `blkdev`；分区再注册子设备。**驱动没有全局锁**，跨盘并行由每设备 `io_lock` 保证。
+- 写请求收尾发 `0xE7 FLUSH CACHE`；flush 失败只打印，不把已完成的写改成失败。
+- 端口探测失败走统一释放路径 `ahciPortRelease`，不留半初始化端口。
+- `make run`/`smoke` 默认 q35（ICH9 AHCI）；i440fx 没有 AHCI，不再支持挂根。
+
+## 7.7 帧缓冲
+
+- `fb_init` 映射 LFB，建立后缓冲；`fb_ptr` 指后缓冲，`fb_flip` 只把脏区域拷到前台。
+- 逐行拷贝全程持 `console_out_lock` 防撕裂，拷贝尾 `mfence`；绕过 `fb_store_px` 的写必须自己补脏标记。
+- 呈现节流：首 tick 前按写批次边界 present，之后 BSP 每若干 tick 一次；批次门随后永久关闭。
+- 写合并：`fb_memtype_program` 每 CPU 配一次 PAT WC/MTRR；固件覆盖则退回 UC。
+- 归属：`fb_owner` 用 CAS 抢占；拒绝时打印持有者；释放只在 `sys_exit`。
+
+## 7.8 改代码前必须记住
+
+1. 新输出通道接 `console_putc`，不要直接写 UART/VGA。
+2. PS/2 的 0x60 读取必须在锁内；IRQ 里不能做会睡眠的事。
+3. 模块只通过 60–65 碰硬件；ring0 不替它做设备协议。
+4. AHCI 完成判定先 `IS_TFES` 后 `PxTFD.ERR`；释放路径唯一。
+5. 帧缓冲的"画"和"看"是两块内存；呈现只在 `fb_flip`。
+
+## 7.9 阅读顺序
+
+**控制台**：`console_putc` → `kvprintf` → `panic` → `klog_dump` → `backtrace`。
+**PS/2**：`ps2_irq_pump` → `kbd_process_sc`/`ms_feed_byte` → 模块侧 `dipc_recv` → `dipc_send`。
+**磁盘**：`ahci_init` → `ahciBlkWrite` → `blk_io_write`。
+**显示**：`fb_init` → `fb_store_px` → `fb_flip`。
+
+## 7.10 维护提示
+
+- 端口/寄存器细节写在驱动头注释里，本文只写流向与约束。
+- 设备协议下沉/上移时改 7.3/7.5，并同步 §10。
+- 真机差异（q35 vs i440fx、GRUB 版本）进 `../BUILD/ERROR.md` 或 `GAP_ANALYSIS_DONE.md`。

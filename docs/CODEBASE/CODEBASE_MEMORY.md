@@ -1,17 +1,104 @@
-# lnxrm 代码库组织与子系统说明（3：内存）
+# §3 内存：物理页、地址空间与缺页
 
-> 配套文件：`CODEBASE_OVERVIEW.md`（§1 总览）、`CODEBASE_BOOT.md`（§2 启动）、`CODEBASE_PROC.md`（§4 进程·调度·信号）、`CODEBASE_SYSCALL.md`（§5 系统调用与 ABI）、`CODEBASE_FS.md`（§6 文件系统）、`CODEBASE_DRIVERS.md`（§7 驱动）、`CODEBASE_SMP.md`（§8 SMP 与 ACPI）、`CODEBASE_SELFTEST.md`（§9 自测）、`CODEBASE_INVARIANTS.md`（§10 关键不变式）。构建与运行见 `../BUILD/BUILD.md`，差距与计划见 `../GAP_ANALYSIS.md`，项目概览见 `../README.md`。本文为 §3 内存。
+> 本文回答：物理页从哪里来、内核堆怎么分配、用户地址空间怎么建、一次缺页如何被补齐。常量值住 `include/mm/mm.h` 与 `include/mm/vma.h`，这里不抄。
 
-流水线：**E820 → buddy 物理页 → 分离空闲链内核堆 → 页表**（`kernel/mm/`）。
+## 3.1 职责边界
 
-- **buddy（`pmm.c`）**：播种取最大 E820 可用区（钳到 `PMM_WINDOW_TOP`）；侵入式空闲链 + 逐 order 位图（物理 `BITS_BASE=0x10000`，`buddy_of = pa ^ size`）；`pmm_reserve` 只登记、播种时生效；每次真交出帧都调 `oom_frame_granted()`。
-- **PMM 保留表（`main.c`，`RESV_MAX 8`，有帧缓冲 7 笔/无则 4 笔）**：LFB 物理、双缓冲窗 `[97,104)`、VGA/DEV/KHEAP/ACPI 固定窗——**凡固定窗占的别名槽，背后帧必须同时 reserve**。
-- **内核堆（`kheap.c`）**：分离空闲链 9 箱（16…4096 字节），每分配 8 字节头校验 magic；**OOM 返回 `NULL` 必须检查**；16 MiB 映射在 `KHEAP_VMA 0xffffffffa0000000`。
-- **三槽地址空间（`vmm.c`）**：PML4 槽 0 恒等（全 AS）、槽 255 用户空间 `[0x7f8000000000, 0x7ffffffff000]`（每进程独立）、槽 511 高半别名（全 AS）。`vmm_new_user_aspace` 复制除 255 外所有条目 ⇒ 内核映射零成本传播；`vmm_init` 别名环**跳过** VGA/DEV/ACPI/LFB/双缓冲固定窗。
-- **内核 W^X（`vmm_kernel_wx()`，`vmm_init` 末步）**：`PD_M`+`PD_HI` 覆盖 `[__kernel_start, ALIGN_UP(__bss_end))` 的 2 MiB 槽拆 4 KiB 按段赋权——text `PG_P`(R-X)、`.rodata` `PG_P|PG_NX`(R--)、其余（data/ktest/trampoline/bss）`PG_P|PG_W|PG_NX`(RW-)；**两个别名一起改**，镜像外低内存与共享槽 buddy 帧保持 `P|W`——**AP trampoline 在 `0x8000` 从恒等映射执行，带 NX 会打死 SMP**；逐页 `invlpg`。
-- **COW fork**：`dup_user_aspace` 共享帧，可写页清 `PG_W` 置 `PG_COW`（bit 9）；`page_cow_break` **先复制 → 再换 PTE → 最后放旧引用**；`user_ptr_writable` 是唯一 COW 解析门。用户页默认 `PG_NX`，**唯一 `exec=true` 是信号 restorer 与 `PROT_EXEC` mmap**。
-- **#PF 三段分发 `page_fault_try_fix()`**：demand（先按 VMA prot 拒越权，再补帧）→ stack_grow（拒取指位）→ COW（只认写位）。**`err` 位必须逐位认**——否则 NX 取指被当成"COW 已破环" → 无限故障循环。
-- **栈**：exec 只映 16 KiB，懒惰下扩（下限 512 KiB）；**64 KiB 守护区 `[MMAP_TOP, USER_STACK_TOP-USTACK_MAX_GROW)` 永不映射**，`STACK_GROW_WINDOW == STACK_GUARD` 静态断言；`stack_grow` 有 RSP 邻近检查（`cr2 + window < rsp` 拒）。
-- **mmap/munmap/mprotect/brk**：六参 `mmap`(42) top-down 选址 `[MMAP_LO, MMAP_TOP)`、**只登记 VMA 靠需求分页补帧**；`brk` 上限 = `MMAP_LO`；配额 `cred_mem_quota()`、页数真相 `vmm_count_user_pages()`。**文件映射**：`MAP_SHARED` 同一 `(file,offset)` 全系统一个帧（`filepage.c` 64 桶哈希 + 锁外读盘），`MAP_PRIVATE` 自有帧；写回只在 `sys_munmap`/`exec_commit`/`sys_exit` 三处，脏页由硬件 `PG_D` 认定。`mprotect`(44) 作用任意用户范围，**授予 W 永不分配**（共享帧标 COW），撤销 W 连 `PG_COW` 一起清；拷贝门遇 not-present 先补页再判。
-- **OOM killer（`oom.c`）**：触发面**只有用户缺页取不到帧**（`pagefault.c` 四个取帧失败点 + 空 buddy 的共享文件页）；**能回答的失败照旧只回答**（`brk` 回 `ENOMEM`、`kmalloc` 回 `NULL`）；受害者 = `mem_pages` 最大者（排除 pid≤1/kxld/embryo/zombie/已带 SIGKILL）；**一次短缺只杀一个**，闩由 `oom_frame_granted()` 开；杀掉要等 exit+reap 才回池。
-- ⚠️ `vmm_destroy_user_aspace()` 释放所有 present 数据页：**必须先 `vmm_unmap_user` 再 `pmm_free`**，否则还两次、空闲链毒化。
+- **物理页**：把 E820 可用区变成可分配的 4 KiB 帧，支持 order 0..MAX_ORDER 的 buddy 分配与帧引用计数。
+- **内核堆**：在内核虚拟窗口里提供 `kmalloc/kfree`，服务内核内部的小对象。
+- **用户地址空间**：每进程一套 PML4、VMA 表和页表；处理缺页、COW、栈增长、文件映射。
+- **不负责**：页回收、swap、文件系统缓存（那是块缓存/文件页缓存的事）。
+
+## 3.2 代码地图
+
+| 文件 | 职责 | 关键入口 |
+|---|---|---|
+| `kernel/mm/pmm.c` | buddy、保留区、帧引用计数 | `pmm_init`、`pmm_reserve`、`pmm_alloc`、`pmm_free`、`pmm_ref` |
+| `kernel/mm/kheap.c` | 分离空闲链内核堆 | `kheap_init`、`kmalloc`、`kfree`、`kheap_used_bytes` |
+| `kernel/mm/vmm.c` | 页表、三槽地址空间、W^X、映射/解映射 | `vmm_init`、`vmm_new_user_aspace`、`vmm_map_user`、`vmm_unmap_user`、`vmm_kernel_wx` |
+| `kernel/mm/vma.c` | VMA 表、mmap/munmap/mprotect、fork 继承、写回 | `vma_insert`、`vma_erase`、`vma_protect`、`vma_dup`、`vma_writeback` |
+| `kernel/mm/pagefault.c` | #PF 三段分发 | `page_fault_try_fix`、`demand_page`、`stack_grow`、`cow_fault`、`page_cow_break` |
+| `kernel/mm/filepage.c` | `MAP_SHARED` 的文件页缓存 | `filepage_get`、`filepage_drop_file`、`filepage_resident` |
+| `kernel/mm/oom.c` | 缺页取不到帧时的 OOM killer | `oom_kill_largest`、`oom_frame_granted` |
+
+## 3.3 物理页：pmm
+
+**初始化顺序**：`main.c` 先 `boot_collect_e820`，再把内核镜像、页表、LFB、双缓冲、ACPI 等固定窗用 `pmm_reserve(lo, hi)` 登记，最后 `pmm_init` 播种。
+
+- 播种只取**最大的一块可用 E820 区**并钳到 `PMM_WINDOW_TOP`；其余区域当前不参与分配（已知缺口，见 `GAP_ANALYSIS.md` C69）。
+- buddy 的空闲链是侵入式的，每个 order 有一张位图；`buddy_of(pa, order)` 用异或找伙伴。
+- 每个帧有引用计数：`pmm_ref` 加，`pmm_free` 减，减到 0 才回空闲链。**共享帧（COW、文件页、fork）靠它活到最后一个用户退出。**
+- `pmm_reserve` 只登记范围，真正生效在播种时；凡固定虚拟窗背后的物理帧都必须同时登记，否则会被 buddy 二次分配。
+- 每次真正把帧交给调用者都会通知 `oom_frame_granted()`，这是 OOM 闩的开启点。
+
+**阅读顺序**：`pmm_reserve` → `pmm_init` → `buddy_take_locked`/`buddy_put_locked` → `pmm_ref`/`pmm_free`。
+
+## 3.4 内核堆：kheap
+
+- 分离空闲链按 2 倍大小分箱（最小 16 B、最大一页，具体箱数见 `kheap.c`），每块 8 字节头带 magic；`kfree` 校验 magic，双重释放会当场炸而不是慢性毒化。
+- 堆的虚拟窗口是固定的（`KHEAP_VMA`），物理帧按需从 pmm 取；`kheap_init` 只建链，不预占全部内存。
+- **`kmalloc` 失败返回 `NULL`，调用者必须检查**；只有启动期不可恢复的路径才用 `kmalloc_or_panic`。
+
+**阅读顺序**：`kheap_init` → `bin_of` → `kmalloc` → `kfree`。
+
+## 3.5 用户地址空间：vmm + vma
+
+PML4 三槽布局：
+
+| 槽 | 内容 | 说明 |
+|---|---|---|
+| 0 | 低半恒等映射 | 内核在低物理地址的代码/数据/MMIO 用；所有地址空间共享 |
+| 255 | 用户空间窗口 | 每进程独立；`mmap`/栈/ELF 都在这里 |
+| 511 | 高半内核别名 | 内核虚拟地址；所有地址空间共享 |
+
+- `vmm_new_user_aspace` 复制除用户槽以外的所有 PML4 项，所以内核映射在新进程里"零成本"存在。
+- 用户窗口内部再分：ELF 映像、`mmap` 区、栈、守护区；边界写在 `include/mm/vma.h`，不要在代码里另造常量。
+- **VMA 是唯一真相**：`vma_insert` 登记范围与权限，`mmap` **只登记不分配**，页在第一次访问时由缺页补。
+- `brk` 也走 VMA/配额，上限是 `MMAP_LO`；配额来自凭据（`cred_mem_quota`）。
+- 内核 W^X 在 `vmm_init` 末尾由 `vmm_kernel_wx` 完成：把内核镜像所在的 2 MiB 大页拆成 4 KiB，按 `__text_end`/`__rodata_end`/`__bss_end` 分段赋 R-X/R--/RW-，恒等与高半两个别名一起改。
+
+**阅读顺序**：`vmm_init` → `vmm_new_user_aspace` → `vmm_map_user` → `vmm_kernel_wx` → `vma_insert`。
+
+## 3.6 一次缺页的完整路径
+
+```
+#PF（CPU 压 err/CR2）
+  → isr_common（arch/entry64.S）→ page_fault_try_fix(f, cr2)
+      → 读 err：写位？取指位？保护位？
+      → demand_page：VMA 存在且权限允许 → 补帧 → 填 PTE
+      → stack_grow：地址落在栈增长窗且靠近 RSP → 扩栈
+      → cow_fault：写 + PG_COW → page_cow_break
+  失败 → 用户态转 SIGSEGV；内核态 panic
+```
+
+三段顺序是硬约定：**先按 VMA 拒绝越权，再谈补页**。`err` 的每个位都要认：只判断"是不是写"会把 NX 取指误当成 COW，造成无限缺页循环。
+
+**阅读顺序**：`page_fault_try_fix` → `demand_page` → `stack_grow` → `cow_fault` → `page_cow_break`。
+
+## 3.7 COW 与共享页
+
+- `fork` 走 `dup_user_aspace`：共享物理帧，可写页清 `PG_W` 置 `PG_COW`，引用计数加一。
+- `page_cow_break` 的顺序是**先复制 → 再换 PTE → 最后放旧引用**；反过来会在换页表前释放唯一副本。
+- `user_ptr_writable` 是内核写用户内存前唯一的 COW 解析门；漏掉它就会直接改到共享帧。
+- `MAP_SHARED` 的文件页由 `filepage.c` 按 `(file, offset)` 全系统共享一帧；`MAP_PRIVATE` 有自己的一份。
+- 写回只发生在 `sys_munmap`、`exec_commit`、`sys_exit` 三处；哪些页脏由硬件 `PG_D` 认定。
+
+## 3.8 OOM killer
+
+- 触发面只有"用户缺页取不到帧"（以及共享文件页取不到帧）。`brk`/`kmalloc` 能回答 `ENOMEM`/`NULL` 的失败照旧回答，不杀进程。
+- 受害者是 `mem_pages` 最大的可杀任务，排除 idle、pid 1、kxld、半初始化/zombie、已带 SIGKILL 的任务。
+- 一次短缺只杀一个；`oom_frame_granted` 在帧真的被交出时重新开闩。被杀任务的帧要等 exit + reap 才回池。
+
+## 3.9 改代码前必须记住
+
+1. **`vmm_destroy_user_aspace` 必须先 `vmm_unmap_user` 再 `pmm_free`**：反了就是同一帧还两次，空闲链毒化。
+2. 固定虚拟窗（VGA/DEV/ACPI/LFB/双缓冲）与 `pmm_reserve` 必须成对增加或删除。
+3. 任何"写用户内存"的新路径都要过 `user_ptr_writable`（写侧先解 COW）。
+4. 用户页默认 NX；只有信号 restorer 与 `PROT_EXEC` 的 mmap 允许可执行。
+5. 栈守护区永远不映射；`STACK_GROW_WINDOW == STACK_GUARD` 有静态断言盯着。
+
+## 3.10 维护提示
+
+- 改常量只改头文件；本文不抄值。
+- 改 VMA/页表接口时，只更新 3.2 的入口表和 3.6 的调用链，不要把每个字段重抄一遍。
+- 历史修复（C7、C10、C61……）进 `GAP_ANALYSIS_DONE.md`，本文只写现在的规则。

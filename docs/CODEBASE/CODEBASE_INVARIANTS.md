@@ -1,38 +1,76 @@
-# lnxrm 代码库组织与子系统说明（10：关键不变式）
+# §10 关键不变式：改代码前逐条对
 
-> 配套文件：`CODEBASE_OVERVIEW.md`（§1 总览）、`CODEBASE_BOOT.md`（§2 启动）、`CODEBASE_MEMORY.md`（§3 内存）、`CODEBASE_PROC.md`（§4 进程·调度·信号）、`CODEBASE_SYSCALL.md`（§5 系统调用与 ABI）、`CODEBASE_FS.md`（§6 文件系统）、`CODEBASE_DRIVERS.md`（§7 驱动）、`CODEBASE_SMP.md`（§8 SMP 与 ACPI）、`CODEBASE_SELFTEST.md`（§9 自测）。构建与运行见 `../BUILD/BUILD.md`，差距与计划见 `../GAP_ANALYSIS.md`，项目概览见 `../README.md`。本文为 §10 关键不变式。
+> 这些是跨子系统的硬规则。每条都写明"为什么"和"哪里盯着"；破坏它们的行为通常在单核测试里看不出来，在多核/真机/重启后才炸。
 
-一条一行，改代码时逐条对：
+## 10.1 ABI 与系统调用
 
-- `.def` 是 syscall 编号**唯一**定义源：只追加不重排；未知编号回 `-38`；ABI 结构体一改用户态全量重编。
-- syscall 参数是 **Linux 六寄存器 `rdi rsi rdx r10 r8 r9`**（S3.2）：`syscall_entry` 把第 3 参从 `rdx` 交给 `syscall_do`，`h_mmap`/`h_dipc_recv`/`h_dipc_send` 按这套读帧，`ulib.h` 的四个 stub、`crt0.S` 与 signal restorer 的字节码按这套发——**改约定这五处必须同改**；`entry64.S` 里 `struct cpu_info` 的两个 `%define` 偏移另有 `percpu.c` 的 `_Static_assert` 钉着。
-- 图形门**先 `cap_gate` 后 `fb_owner_gate`**，两种拒绝都 `-13`；画屏归属释放**只在 `sys_exit` 一处**。
-- `main.c` 的 `pmm_reserve` 与 `vmm.c` 别名过滤**必须成对**，双缓冲窗 `[97,104)` 两边按整窗算（`RESV_MAX 8` 已用 7）；物理窗口 ≤ `PMM_WINDOW_TOP`(2 GiB)，越界播种 = #PF、IDT 前 = 三重故障无痕复位。
-- `console_init → gdt_init → gs → idt_init` 必须是头四步；`0x6F00` 哨兵必须按 **DWORD** 读。
-- `kernel.ld` / `entry64.S` / `vmm.c` 三处页表与段布局硬编码手工同步；`vmm.c` 跟随 `kernel.ld` 段边界赋 W^X。
-- 新地址空间只复制**除槽 255 外**的条目，槽 0/511 永远共享；只有 `pml4` 不同才切 CR3，idle 必须 `master_pml4_phys()`。
-- 释放已映射用户帧必须**先 `vmm_unmap_user` 再 `pmm_free`**；COW 帧 `pmm_free` 只减 `frame_ref`、归零才回 buddy。
-- `PG_COW` 只与清 `PG_W` **成对**出现；`!W !COW` 写保护必落 SIGSEGV；widen 不给 `PG_COW` 页回写 `PG_W`，**撤写必须连 `PG_COW` 一起清**；COW 破环恒为**先复制 → 再换 PTE → 最后放旧帧**，`user_ptr_writable` 是唯一门。
-- mmap 窗 `[MMAP_LO, MMAP_TOP)`、`brk` 上限 = `MMAP_LO`、**守护区永不映射**；`STACK_GROW_WINDOW == STACK_GUARD` 静态断言：堆/mmap/守护/栈两两不相交。
-- `PG_W ⇒ pmm_refcount == 1`（授予写只给独占帧，共享帧标 COW 推迟复制）。
-- #PF 的 `err` 位**逐位认**：`cow_fault` 只认写位、`stack_grow` 拒取指位；demand **先按 VMA prot 拒、再取帧**；拷贝门遇 not-present **先补页再判**，别把「lazy」当「unmapped」。
-- buddy 最大块 4 MiB；`kmalloc` OOM 回 `NULL` 必须检查；配额唯一来源 `cred_mem_quota()`，页数真相 `vmm_count_user_pages()`。
-- **OOM killer 只在用户缺页取不到帧时触发**；能回答的失败永远只回答；一次短缺只杀一个，闩由帧真出手开。
-- 改 `struct task` 必须**全量重编**（`cpu_info` 内嵌按值 `runq_head`）。
-- 运行队列是**尾插 FIFO/RR**（`enqueue_on` 追尾、`pick_next` 取头且读在 `runq_lock` 内，C4/C62）；重排 current 走 `runqueue_add_local()`；`sched_wake_task` 不得持 `runq_lock` 调 `runqueue_add`。
-- 信号只在 `iretq` 前带 ring-3 守卫处投递，一次一帧；**`current->tf` 只发布 ring-3 帧**；restorer 页是唯一 `exec=true` 的用户页。
-- `blk_io_read/write` 是全内核唯一调 `dev->read/write` 的地方（ktest-only 的 AHCI 中断自测除外）；驱动函数只在 `blk_drain_locked()` 持**该设备** `io_lock` 时执行，嵌套恒为「分区 → 父盘」；**FAT 区永不进块缓存**，一个扇区只走一条读写路，FAT 表只走三个 helper；**ext2 相反——每个字节都必须进块缓存**（挂载期也不许直读），写回缓存是 flush 前唯一的真相。
-- 路径路由只认**最长前缀 + 组件边界**，`ops`/`priv` 成对取自它；`vfs_close_file` 只减真有的引用；`vfs_umount` 不 free priv；`/` 不可被 mount 覆盖或 umount 弹出；`blk_register` 满槽大声拒绝且表不变。
-- shm 是两条线一扇门：表项那份 file 引用**只由 `shm_unlink` 放**，故 `close_node` 恒在 unlink **之后**触发并无条件 `kfree(ent)`；`shm_unlink` 必须「锁内摘表 → **解锁** → `vfs_close_file`」，`kmalloc` 必须在锁外并**二次查表**（输者直接 `kfree`，不走 `vfs_close_file`）。
-- dipc 同一扇门的第二条：`dipc_destroy` **只摘表 + 解锁后放 entry 引用**（绝不 `-EBUSY`，park 中的 recv 靠自己的 fd pin 住），`dipc_close_node` 恰好一次里先 `pmm_free(ring_pa)` 再 `kfree(d)`（cache 的引用仍在，帧死于第二次释放）；**wake 恒在 `dipc_lock` 之外**且先取 `next` 再唤醒；`ring_take` 的 `rd` 只在两段拷贝**都成功**后推进（`EFAULT` 不消耗数据）；索引在帧内、越界由 `ring_check` 归零。
-- AHCI 的写都以 `0xE7` CACHE FLUSH 收尾——`ahciBlkWrite` 每次 `blk_io_write` 请求发一次；失败打印 `[ahci] FLUSH CACHE (E7) failed …` 但**不改写写的结果**（盘已收下扇区，flush 失败不把一次完成的写变成失败；`ahciFlushCache` 注释写明了这个取舍，port 探针 1/3 也拿 0xE7 验非数据路径）。`ide.c` 已删，全仓只剩这一处块设备写。
-- 解码器单源：`include/abi/ps2-keyboard.h`（扫描码→ASCII 的**唯一**表定义）与 `include/abi/ps2-mouse.h`（aux 包重组/符号扩展的**唯一**定义），内核 `drivers/ps2-keyboard.c`/`drivers/ps2-mouse.c` 与 ring3 `userland/mod/ps2-keyboard.c`/`userland/mod/ps2-mouse.c` 各持**自己的**状态结构；IRQ1/IRQ12 **先解码再镜像**，`dipc_push` 失败（通道未建/环满）绝不影响解码路径。帧长以**内核 `ms_dec.bytes` 为权威**，ring3 的推断只影响它自己。
-- `kbd_decode_init()`/`mouse_decode_init()` 必须排在 ktest 之后：`t_dipc` 断言第 9 个通道 `-ENOSPC`，预建 `"kbd"`/`"mouse"` 会把 `live0+8` 顶出界。
-- `init` 是 `/mod` 的**唯一**发现者与 reaper：扫目录 + `.km` 后缀（大小写不敏感）+ 一个模块一个子进程，**成功路径静默、每条失败路径各打印一行**（「扫到文件却一个都没起来」才打统计行），任何失败只跳过，**pid 1 不因此退出**。
-- `/mod` 里的文件名必须带 `.km`（**后缀由 `MOD_ELFS` 在链期加**，安装只做 `basename` 原样搬运，再补一次就是 `ps2-keyboard.km.km`）：不带后缀时 init 一个都不起，而**镜像、串口、`ps` 三处各自看起来都正常**——这就是「`ps` 看不到驱动进程」的成因（2026-11-18 实测）。
-- **ext2 是 `e2fsck -n` 的**：位图位与描述符/超级块三处空闲计数必须同一次改，目录 `rec_len` 链必须恒落块尾（照抄 Linux `ext2/dir.c` 的切分/合并），每个变更回调必须以 `ext2_finish()` 收尾（同步空闲计数，**失败路径也走**；块层直写，没有待 flush 的缓存尾巴）；Makefile 造完镜像即查、smoke 每轮 carry-over 再查，**不过就是驱动的 bug 不是镜像的**。
-- journal `commit` 第 ④ 步失败必须**保留 COMMIT**；失败路径也必须 commit。
-- EOI 必须在 handler **之前**写；IPI 向量必须显式盖过 catch-all。
-- AP 的 `ready` 必须先于一切控制台输出；trampoline 传的 `ap_main` 是**虚拟地址**。
-- 自旋锁默认 irqsave，唯一例外 `spin_lock_irqon` 只给 `fat_fs_lock` 与 `ext2_fs_lock`（C7 起的同一理由：**这两把锁永不进中断路径**，不接管中断状态也安全——中断只会打断它自己的行，不会来抢 FS 锁）；FS 锁内嵌 `cache_lock`，顺序不得颠倒；`cache_lock` **不跨 `blk_io_*`**（`busy` 槽不可被 victim/purge 挑中）。
-- 双缓冲呈现只拷脏区域、**先写后标**，逐行拷贝全程在 `console_out_lock` 内、拷贝尾 `mfence`；绕过 `fb_store_px` 的写必须自己补标；首 tick 前只在写批次边界 present。
+- **`include/abi/lnxrm_syscalls.def` 是编号唯一来源，只追加不重排。** 编号是 ABI；未知编号回 `-ENOSYS`。盯着：`lnxrm_abi.h` 的编译期断言。
+- **参数是 Linux 六寄存器 `rdi/rsi/rdx/r10/r8/r9`。** `syscall` 门、`int 0x80` 门、用户态 stub、signal restorer 必须同改；第 4 参是 `r10`，不是 `rcx`。
+- **ABI 结构体改字段 = 用户态全量重编。** 每个结构体都有 `_Static_assert` 锁布局。
+- **门顺序：先能力门，后 `fb_owner_gate`。** 拒绝一律 `-EACCES` 且打印回执。
+
+## 10.2 启动与地址布局
+
+- **`console_init → gdt_init → GS → idt_init` 必须是头四步。** IDT 就位前的异常 = 三重故障，无痕复位。
+- **`kernel.ld` / `entry64.S` / `vmm.c` 三处页表与段布局手工同步。** 改一处必须改另两处；W^X 跟着段边界符号走。
+- **新地址空间只复制除用户槽外的 PML4 项。** 槽 0/511 永远共享；只有 `pml4` 不同才切 CR3；idle 用 `master_pml4_phys()`。
+- **固定虚拟窗与 `pmm_reserve` 必须成对。** 双缓冲窗按整窗算；漏登记 = buddy 二次分配 = 随机踩内存。
+
+## 10.3 内存与缺页
+
+- **释放已映射用户帧：先 `vmm_unmap_user`，再 `pmm_free`。** 反了就是同一帧还两次。
+- **`PG_COW` 只与清 `PG_W` 成对出现。** `!W !COW` 的写保护必须落 SIGSEGV；撤写要把 `PG_COW` 一起清。
+- **COW 破环顺序：先复制 → 再换 PTE → 最后放旧帧。** `user_ptr_writable` 是唯一写用户内存的门。
+- **`PG_W ⇒ 帧引用计数 == 1`。** 共享帧授予写时标 COW，推迟到第一次写才复制。
+- **#PF 的 `err` 逐位认。** demand 先按 VMA prot 拒绝再补帧；`stack_grow` 拒取指位；`cow_fault` 只认写位。
+- **mmap 窗、brk 上限、栈、守护区两两不相交。** `STACK_GROW_WINDOW == STACK_GUARD` 有静态断言；守护区永不映射。
+- **`kmalloc` 返回 `NULL` 必须检查。** 只有启动期不可恢复路径能用 `kmalloc_or_panic`。
+- **OOM killer 只在用户缺页取不到帧时触发。** 能回答 `ENOMEM`/`NULL` 的失败照旧回答；一次短缺只杀一个。
+
+## 10.4 进程、调度与信号
+
+- **父链接是 `(pid, generation)`，不是指针。** 槽位复用后不能认错人。
+- **`fork`/`execve` 失败必须回滚。** 地址空间、fd、配额都要恢复到进入前。
+- **`exec_commit` 先发布新 PML4，再销毁旧地址空间。**
+- **运行队列尾插 FIFO/RR。** `enqueue_on` 追尾、`pick_next` 取头且在 `runq_lock` 内；重排 current 走 `runqueue_add_local()`。
+- **`sched_wake_task` 不得持 `runq_lock` 调 `runqueue_add`。** 唤醒一律锁外。
+- **信号只在 iretq 前的 ring-3 守卫处投递，一次一帧。** `current->tf` 只发布 ring-3 帧；restorer 页是唯一 `exec=true` 的用户页。
+- **改 `struct task` 必须全量重编。** `cpu_info` 按值内嵌 `runq_head`。
+
+## 10.5 文件系统与块层
+
+- **`blk_io_read/write` 是唯一调 `dev->read/write` 的地方。** 驱动只在 `blk_drain_locked()` 持该设备 `io_lock` 时执行；分区嵌套"分区 → 父盘"。
+- **FAT 区永不进块缓存；ext2 块层直走 `blk_io_*`，一块一请求。** 一个扇区只走一条读写路。
+- **路径路由只认最长前缀 + 组件边界；`ops`/`priv` 成对取自它。** `vfs_umount` 只改命名空间，不 free priv；`/` 不可被覆盖或弹出。
+- **`vfs_close_file` 只减真有的引用。** `blk_register` 满槽大声拒绝且表不变。
+- **ext2 是 `e2fsck -n` 的。** 位图/描述符/超级块三处计数同一次改；目录 `rec_len` 链恒落块尾；每个变更回调以 `ext2_finish()` 收尾（失败路径也走）。
+- **FAT journal 的 COMMIT 是唯一提交点。** apply 失败必须保留 COMMIT；失败路径也必须 commit。
+- **shm 两条线一扇门。** 表项 file 引用只由 `shm_unlink` 放；`close_node` 恒在其后并无条件释放；`shm_unlink` 锁内摘表 → 解锁 → close。
+- **dipc 同一扇门。** `dipc_destroy` 只摘表 + 解锁后放引用；`dipc_close_node` 先 `pmm_free(ring_pa)` 再 `kfree`；wake 恒在锁外且先取 `next`；`EFAULT` 不消耗数据。
+
+## 10.6 锁与中断
+
+- **自旋锁默认 irqsave。** 唯一例外 `spin_lock_irqon` 只给 `fat_fs_lock`/`ext2_fs_lock`：它们永不进中断路径。
+- **只有变更 `fs_ops` 持 FS 锁；只读回调不取。** 锁序：变更 `FS 锁 → cache_lock → io_lock`；只读只有 `cache_lock → io_lock`。
+- **`cache_lock` 不跨 `blk_io_*`。** `busy` 槽不可被 victim/purge 选中。
+- **tick 不在 IRQ 里做 I/O。** 只置 `sync_armed`，由 idle 的 `blk_cache_kick()` 执行。
+- **EOI 在 handler 之前写；IPI 向量必须显式覆盖 catch-all。**
+- **AP 的 `ready` 必须先于任何控制台输出；trampoline 传 `ap_main` 的虚拟地址。**
+- **`swapgs` 入口/出口必须成对。** 新增 ISR 桩照抄 `SWAPGS_IN/OUT`。
+- **`kbd_decode_init`/`mouse_decode_init` 排在 ktest 之后。** 通道容量是固定表，预建会把测试用满。
+
+## 10.7 驱动与显示
+
+- **AHCI 写以 `0xE7` FLUSH 收尾；flush 失败不改写的结果。** 完成判定先 `IS_TFES` 后 `PxTFD.ERR`。
+- **PS/2 的 0x60 读取必须在锁内；IRQ 只做字节泵。** 设备协议归 `.km`，内核保留 fallback。
+- **解码器单源：`include/abi/ps2-*.h`。** 内核与模块各持自己的状态，不共享可变位。
+- **`init` 是 `/mod` 唯一发现者与 reaper。** 成功路径静默，失败逐条打印，pid 1 不因模块失败退出。
+- **`/mod` 文件名必须带 `.km`，安装只做 `basename` 搬运。** 后缀由链接期 `MOD_ELFS` 加。
+- **双缓冲呈现只拷脏区域、先写后标。** 逐行拷贝持 `console_out_lock`，拷贝尾 `mfence`；绕过 `fb_store_px` 的写自己补标。
+- **画屏归属释放只在 `sys_exit` 一处。**
+
+## 10.8 维护
+
+- 新增规则时写进本节，并注明"哪里盯着"（静态断言/ktest/编译期检查）。
+- 规则变化才改本节；实现重构不改。
+- 违反规则的修复过程进 `GAP_ANALYSIS_DONE.md`，不要在本节写历史。

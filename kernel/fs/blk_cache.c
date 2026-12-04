@@ -576,8 +576,18 @@ int blk_cache_sync_all_try(void)
  * amplification this defect is.  A trylock that loses costs one delayed
  * second (the sectors stay dirty for SYS_sync, the file close, or the next
  * tick); a trylock that wins still spends only a memcpy under the lock,
- * because cache_flush_dev() drops it around every transfer. */
+ * because cache_flush_dev() drops it around every transfer.
+ *
+ * C7 余项 (2026-12-04): "knocks" now means it only ARMS the work.  The
+ * transfer itself runs from blk_cache_kick() in the idle loop -- a task
+ * context with interrupts on -- so no timer handler does device I/O any
+ * more.  The tick may fire while the kick's ledger is being written (each
+ * transfer still holds dev->io_lock with irqsave, as every block operation
+ * must), but the IRQ itself is free to do its own work between sectors
+ * instead of being the writeback thread. */
 #define BLK_SYNC_TICKS (HZ) /* one second */
+
+static volatile u32 sync_armed;
 
 void blk_cache_tick(void)
 {
@@ -585,6 +595,17 @@ void blk_cache_tick(void)
     if (in_panic() || !current) return;
     if ((u64)(jiffies - last_sync) < BLK_SYNC_TICKS) return;
     last_sync = jiffies;
+    __sync_lock_test_and_set(&sync_armed, 1); /* IRQ side: arm only, no I/O */
+}
+
+/* C7: run the writeback the tick armed, from a context that is allowed to
+ * touch the device (idle task, IF=1).  The flag is claimed before the flush,
+ * so two CPUs cannot run the same pass and a pass that loses the cache
+ * trylock simply waits for the next tick to re-arm it. */
+void blk_cache_kick(void)
+{
+    if (!__sync_lock_test_and_set(&sync_armed, 0)) return;
+    if (in_panic()) return; /* panic has its own trylock door */
     blk_cache_sync_all_try();
 }
 

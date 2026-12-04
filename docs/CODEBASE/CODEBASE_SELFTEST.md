@@ -1,20 +1,74 @@
-# lnxrm 代码库组织与子系统说明（9：自测）
+# §9 自测：ktest、systest 与 smoke
 
-> 配套文件：`CODEBASE_OVERVIEW.md`（§1 总览）、`CODEBASE_BOOT.md`（§2 启动）、`CODEBASE_MEMORY.md`（§3 内存）、`CODEBASE_PROC.md`（§4 进程·调度·信号）、`CODEBASE_SYSCALL.md`（§5 系统调用与 ABI）、`CODEBASE_FS.md`（§6 文件系统）、`CODEBASE_DRIVERS.md`（§7 驱动）、`CODEBASE_SMP.md`（§8 SMP 与 ACPI）、`CODEBASE_INVARIANTS.md`（§10 关键不变式）。构建与运行见 `../BUILD/BUILD.md`，差距与计划见 `../GAP_ANALYSIS.md`，项目概览见 `../README.md`。本文为 §9 自测。
+> 本文回答：测试分几层、每层证明什么、怎么加一个用例、失败时看哪里。**测试数量不在文档里**——实测值以 `build/smoke/serial.log` 与 ktest 汇总行为准。
 
-**ktest（`KTEST=1`；`make smoke` 强制，直跑 `smoke_test.py` 会绕过）**：框架 + 33 个 `t_*.c`，`KTEST(suite, stage, fn)` 注册，按 `EARLY/MM/LATE` 三阶段跑。当前判据（**S2 预期 167/5290 [2 skipped]**：`ktest/t_ext2.c` 新增 5 case / 317 check（`KTEST_LATE`），`t_ioerr` 首跑环境适配净 −2（写例在空种子卷上自己种 `/t005w` +2、lookup 例 VFS 半段 `vfs_root_is_fat()` 门住 −4），推算自首跑实测 5281 +13 −4，**已由第二轮 smoke 实测确认 167/5290 [2 skipped]**；上一实测基线 2026-11-19 `make smoke` q35 + TCG 为 162/4974 [2 skipped]，再上 2026-11-17 pc 档 162/4951、3 skipped）：
+## 9.1 三层测试
 
-| 阶段 | cases | checks | failed |
+| 层 | 跑在哪 | 证明什么 | 入口 |
 |---|---|---|---|
-| early | 25 | 426 | 0 |
-| mm | 18 | 462 | 0 |
-| late | 124 | 4402 | 0 |
-| **合计** | **167** | **5290** | **0**（2 skipped、1 刻意 warn） |
+| ktest | 内核里（`KTEST=1`） | 内部函数、数据结构、锁、错误路径 | `make smoke` 自动带 `KTEST=1` |
+| systest | 用户态（`/bin/systest`） | syscall ABI、权限、信号、mmap、管道等从 ring 3 才能证明的行为 | 由 smoke 的 shell 阶段驱动 |
+| smoke | 宿主 + QEMU | 构建链、启动、真实 shell、文件系统、矩阵机型 | `make smoke`（唯一测试入口） |
 
-相对 162/4974 的 **+5 case / +316 checks** 来自 `t_ext2` 五例（+317）与 `t_ioerr` 首跑环境适配（净 −2：写例自己种 `/t005w` +2、lookup 例 VFS 半段门住 −4），余 ±1 为 late 档既有的运行期条件波动（late 档 119→124、4086→4402）：五例分别钉挂载几何与 root、块读写 + 分配器在 171 个空闲块的 forge 卷上扫满、文件读写/截断/洞、目录增删查、rename；不用 `K_ASSERT`（早 return 会泄漏 768 KiB forge 卷），本地 `env_open/env_close` + `goto done` 统一清理，收尾顺序 `blk_cache_purge → kfree(fs->gd) → kfree(fs) → kblk_free`。历史账：early 399→426 的 **+27** = S1a 的 `t_abi` `.def` 逐项循环 **+6**（3 个编号 × 每项 2 条）+ q35 下 E820 `map_len` 7→9 的 **+21**（`test_boot_e820_map` 逐条 3 检查 ×2 条目 + 两两重叠对数 3×2+(36−21)=21，逐项对上）；late 3893→4086 的 **+193** = `dipc` 四例 **+191**（S1a）+ `t_ahci` 由 skip 转实测 **+1** + 运行期条件波动 **+1**；mm 档 462 未动。skip **3→2**（`t_ahci` 不再 skip，剩 `fb` 两条条件 skip）；三轮（主跑 + 两轮 forged）late 有 **±1** 的运行期条件检查波动。
+## 9.2 ktest：内核内自测
 
-38 个 suite：`abi ahci blk blkcache blkio boot console cpu cred dipc draw elf ext2 fat32 fatfile fb input jrn kbd kheap klog ktest lib lock mbr mmap mouse oom pipe pmm prop shm stat syscall task usercopy vfs vmm`（含 late 的 `klog` 3 例、`pipe` 4 例、`shm` 3 例、`dipc` 4 例、`ext2` 5 例；q35 档最近实测为 **2026-11-19 的 162/4974**）。重点钉点：OOM killer 四例、**W^X 逐段逐页**、`t_mmap` 十一例、`t_stat` 三例、**块队列 FIFO/每设备锁**、调度 FIFO/RR（旧用例原钉 LIFO，已随 C62 改写）、**C7 锁外 I/O**、`t_klog` 三例、`t_pipe`/`t_shm`/`t_dipc` **全不阻塞**（LAPIC timer 未起，park 即挂 boot；shm 另钉「两次 open 同 `struct file` 同帧、unlink 只走名字、内容跨 close 存活」，dipc 另钉「三行门 -13、`MAP_SHARED` 读得到环字节、`EFAULT` 不消耗数据、满环计 `dropped`、假任务被 push 唤醒」）、`t_ext2` **全不阻塞且不 `K_ASSERT`**（forge 卷 768 KiB 必须走 `env_close` 还给 `kblk`，断言早 return 就漏）、AHCI 中断自测（无设备即 skip）。`MACHINE=pc` 同判据 0 failed——**这一条随 `ide.c` 删除失效**：i440fx 无 AHCI，`t_ahci` 转 skip 且根挂不上，见第 7 节。
+**框架**（`ktest/ktest.c`）：
 
-**smoke（`make smoke`，六阶段）**：`toolchain → build → artifacts → boot（22 条有序 marker）→ shell（串口驱动 /bin/lsh + systest 173 条 `SYSTEST_TAGS`）→ forged ext2`。ABI 常量从 `lnxrm_abi.h` **现读**（`abi_define()`，`past.*` 按 `SYSCALL_LAST` 现算），判据一律 `br""`、负面判据禁 `WARN(`/`[PANIC]`；**程序名从不进判据**——按 `userland/bin/*.c` 现场发现、shell 只认 `root@lnxrm$ ` 提示符。**S2 换根后总数仍 270、构成变了**：有序 marker 21→22 条——旧的根卷两条（`[fat32] journal` + `[fat32] mounted at /`）换成三条（`[vfs] ext2 mounted at / (whole disk, has /bin/init)` + ktest 种子卷的 `[fat32] journal: … LBA 8 …` 与 `[fat32] mounted kfatseed:`，+1）、可选工具 2→1 个（`fsck.vfat`+`mdir` → `e2fsck`，-1），净持平；artifacts 改 `e2fsck -n` + `debugfs` 列 `/bin` 与逐个 `stat`，shell 的 `ls` 判据改大小写敏感 `README\.md`，阶段 6 由 forged FAT 换成 **forged ext2**（坏 `rec_len` 必须报 `lookup stopped`、i_block 越界必须报 `read refused`，构建时先 `debugfs` 建 `/CYC`、**forge 前先 `e2fsck -n` 证明副本干净**再打单点损坏）。判据一律现读，历史轮次 2026-11-19 实测 270/270、S1a 轮 270/270、`--repeat 2` 门 487/487（2026-11-15）。transcript 在 `build/smoke/serial.log`；高负载下 TCG boot 可超 420 s 等待门，`--timeout 900` **只放宽等待、判据不变**。**S1b 起机型 q35**（`SMOKE_QEMU_ARGS`）。**2026-11-18 起模块的用户态串口行全部从成功路径拿掉**（`init: module ...`、统计行、`attached ...`、`ring live ...`）：正常 boot 在 `[boot] ready` 之后只剩 `A tiny unix-like kernel in ASM + C!`（**boot 段第 20 条 marker `init read /README.md`，判据、红线不可改，必须留**）与 shell 提示符；内核侧 `[kbd] raw scancodes...`/`[mouse] raw bytes...` 仍在（通道已创建的唯一可见证据，在 ktest 段之后、`spawned pid=1` 之前）；失败行（`init: ... 0 spawned`、`no dipc channel`）只在出问题时出现且**都不进判据**。`t_ahci` 由 skip 转**实测**（`ahci_irq_selftest()` 必须 `>0`，TCG 下不稳会挂）——**2026-11-19 实测通过**（`[ahci] first command completed by interrupt`）。
+- `KTEST(suite, stage, fn)` 把一个静态函数注册到某个套件/阶段。
+- 三个阶段：`KTEST_EARLY`（CPU/启动前）、`KTEST_MM`（内存子系统之后）、`KTEST_LATE`（文件系统/驱动挂好之后）。阶段顺序就是依赖顺序，注册在错误的阶段会看到未初始化的世界。
+- 断言：`K_ASSERT`（失败即停本用例）、`K_EXPECT`（记录并继续）、`K_ASSERT_EQ`/`K_EXPECT_EQ`、`ktest_skip(reason)`。
+- 汇总：`ktest_summary()` 打印 `cases/checks/failed/skipped`；smoke 把 `0 failed` 与 `selftest PASS` 当红线。
+- 可用命令行筛选（`ktest_parse_cmdline`）只跑某个 suite，调试时用；smoke 不依赖它。
 
-**systest（`userland/systest.c`）**：按 syscall 编号分节的全量自检（38 个 `t_*` 函数 + 54 行 main），末尾 `systest.done=1`，由 smoke 的 shell 阶段驱动。
+**加一个用例**：
+
+1. 在 `ktest/t_<主题>.c` 里写 `static void test_xxx(void)`。
+2. 用 `K_EXPECT*` 记录预期；只有"后面继续没有意义"时才 `K_ASSERT`。
+3. 文件末尾 `KTEST("<suite>", KTEST_<stage>, test_xxx);` 注册。源文件是自动发现的，不用改 Makefile。
+4. 需要伪造块设备时用 `ktest/kblk.c`；需要伪造 ext2/FAT 卷时看 `t_ext2.c`/`t_fs.c` 的 `env_open/env_close` 模式。
+
+**写用例的硬规则**：
+
+- **LATE 阶段不能阻塞**：LAPIC timer 在该阶段之前可能还没起，`schedule()` 会挂死 boot。需要等待链的用例用假任务直接驱动（参照 `t_pipe.c`/`t_dipc.c`）。
+- **拿到的资源必须自己还**：fork 的卷、`kmalloc` 的缓冲、页表；LATE 用例避免 `K_ASSERT` 早退导致泄漏，像 `t_ext2.c` 那样用 `goto done` 统一清理。
+- **没有硬件就 `ktest_skip`**：AHCI/帧缓冲等用例在机型不支持时跳过，不要假装通过。
+- **写完自己跑一次**：`make smoke` 的 boot 阶段会打印每个 case；失败行带文件与行号。
+
+## 9.3 systest：ring 3 的全量自检
+
+- `userland/bin/systest.c` 按 syscall 分节，覆盖 read/write/open/close、fork/exec/wait、信号、权限、mmap/mprotect/munmap、pipe/shm/dipc、stat/gettimeofday、TLS/arch_prctl 等。
+- 输出是 `tag=value` 的稳定格式，smoke 用 `SYSTEST_TAGS` 逐条匹配；最后一行 `systest.done=1` 表示跑完。
+- 加检查时：先在 systest 里打印新 tag，再到 `scripts/smoke_test.py` 的 `SYSTEST_TAGS` 里加一条 `(说明, br"tag=期望")`。**不要**把程序名写进判据；判据只认输出。
+
+## 9.4 smoke：唯一入口
+
+`make smoke` 的固定顺序：
+
+1. **host 构建脚本单测**：`scripts/bzimage.py` 的 `check`/`patch` 单元测试。
+2. **toolchain/build/artifacts**：必需工具、构建、静态产物检查（bzImage 头、ELF 形态、`e2fsck -n`、镜像内文件）。
+3. **默认档**：QEMU 无头启动，按序等串口 marker；驱动 shell 跑 `ls/cat/relro/s4test/dltest` 与 `systest`。
+4. **伪造 ext2**：坏目录记录/越界数据块必须被驱动报告且 shell 仍返回。
+5. **矩阵**：q35+KVM（可用时）、128/2048 MiB、双盘、GRUB/ISO，每个 flavour 跑完整 boot + shell + systest；缺宿主能力记 SKIP。
+
+**判据的写法**：
+
+- 有序 marker 用 `BOOT_MARKERS`，全局出现的行用 `LATE_REPORTS`；都要求是"可观察的事实"，不要依赖内部计数器。
+- 错误面用负判据：无 `[PANIC]`、无 `[ktest] FAIL`、无 `command not found`、无全 1 容量。
+- 设备相关检查允许 SKIP，但必须打印原因并进入最终 verdict。
+- 失败轮保留转写：`serial.log`、`serial-<flavour>.log`、`serial-fail-<round>.log`。
+
+## 9.5 失败时看哪里
+
+| 现象 | 先看 |
+|---|---|
+| boot 没到 shell | `build/smoke/serial.log` 末尾；`[PANIC]`、`[ktest] FAIL`、`#GP/#PF` |
+| 某个 flavour 失败 | `build/smoke/serial-<flavour>.log` |
+| 文件系统不一致 | `e2fsck -n build/disk.img`；伪造镜像在 `build/smoke/forged.img` |
+| 构建/镜像问题 | `../BUILD/ERROR.md` |
+| 测试计数变了 | 先看是否新增/删除了用例；不要靠文档里的数字，靠日志 |
+
+## 9.6 维护提示
+
+- 加/删用例**不需要改文档**：数量不写在这里。
+- 只有框架语义变了（阶段含义、断言行为、smoke 阶段顺序）才改本文。
+- 测试里发现的 bug 与修复过程进 `GAP_ANALYSIS_DONE.md`。

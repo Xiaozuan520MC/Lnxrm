@@ -16,7 +16,7 @@ ORG 0
 ; No boot sector is required for -kernel loading; QEMU/SeaBIOS enter at
 ; offset 0x200. Pad sector 0 so the header lands at the protocol offsets.
 times 0x1F1-($-$$) db 0
-setup_sects:    db 0                ; patched by scripts/patch_bzimage.py
+setup_sects:    db 0                ; patched by scripts/bzimage.py patch
                 dw 0                ; 0x1F2 root_flags
 syssize:        dd 0                ; 0x1F4 payload size /16, patched
                 dw 0                ; 0x1F8 ram_size
@@ -55,7 +55,7 @@ payload_length: dd 0
 setup_data:     dq 0
 pref_address:   dq 0x100000        ; the decompress stub uses absolute addresses
 init_size:      dd 0x400000
-handover_offset: dd 0              ; patched by scripts/patch_bzimage.py
+handover_offset: dd 0              ; patched by scripts/bzimage.py patch
 
 times 0x270-($-$$) db 0             ; canary: overrunning the header fails here
 

@@ -13,14 +13,16 @@ void *fat_priv; /* active mount or NULL */
 spinlock_t fat_fs_lock = SPINLOCK_INIT;
 
 /* Corruption reporting is rate limited: a hostile image can trip it on every
- * operation, and an unbounded console flood is its own denial of service. */
+ * operation, and an unbounded console flood is its own denial of service.
+ * C7: read callbacks no longer hold fat_fs_lock, so the counter is stepped
+ * atomically -- two racing reports must not both read the same value and
+ * write it back as one. */
 #define FAT_WARN_LIMIT 16
 
 static bool fat_warn_allowed(struct fat_mount *m)
 {
-    if (m->fat_warns >= FAT_WARN_LIMIT) return false;
-    m->fat_warns++;
-    return true;
+    u32 n = __sync_fetch_and_add(&m->fat_warns, 1);
+    return n < FAT_WARN_LIMIT;
 }
 
 static const char *fat_warn_tail(struct fat_mount *m)
@@ -225,14 +227,20 @@ u32 fat_find_free_cluster(struct fat_mount *m)
     return 0;
 }
 
-static int fat32_getdent_locked(void *mnt, void *dirnode, u64 *cookie, struct dirent_out *d)
-{
-    FAT_ENTER();
-    int r = fat32_getdent_impl(mnt, dirnode, cookie, d);
-    FAT_LEAVE();
-    return r;
-}
-
+/* --- read side: no FS lock (C7, 2026-12-04) ----------------------------
+ * The callbacks below never take fat_fs_lock.  What a read touches is
+ * per-descriptor (a resolve copy), per-call (scan buffers) or immutable
+ * after mount (the resident FAT image, the BPB geometry), so there is no
+ * shared RAM state for the lock to protect; the one shared thing -- an open
+ * journal transaction -- is consulted through fat_journal_read()'s seqlock.
+ * Device I/O therefore runs with the FS lock FREE: a slow disk or a long
+ * mutation stalls other mutations, never a lookup/read/stat/readdir.
+ *
+ * The mutations below keep FAT_ENTER across their whole read-modify-write
+ * sequence -- two creates interleaved mid-sequence would cross-link
+ * clusters.  That is the "pure reads release the lock / mutations hold it"
+ * split C7 asks for; the cache layer underneath already runs its own
+ * transfers with cache_lock released. */
 static u64 fat_freespace_impl(void *mnt)
 {
     struct fat_mount *m = mnt;
@@ -242,21 +250,20 @@ static u64 fat_freespace_impl(void *mnt)
     return free_clusters * m->cluster_size;
 }
 
-/* --- locked wrappers: single global FS lock serialises all FAT32 ops --- */
+/* --- fs_ops wrappers --- */
 static int fat_lookup(void *mnt, const char *path, struct vnode *out)
 {
-    FAT_ENTER();
-    int r = fat_lookup_impl(mnt, path, out);
-    FAT_LEAVE();
-    return r;
+    return fat_lookup_impl(mnt, path, out);
 }
 
 static int fat_read(void *mnt, void *node, u64 off, void *ubuf, size_t n)
 {
-    FAT_ENTER();
-    int r = fat_read_impl(mnt, node, off, ubuf, n);
-    FAT_LEAVE();
-    return r;
+    return fat_read_impl(mnt, node, off, ubuf, n);
+}
+
+static int fat_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_out *d)
+{
+    return fat32_getdent_impl(mnt, dirnode, cookie, d);
 }
 
 /* --- mutation transactions ---------------------------------------------
@@ -339,32 +346,26 @@ static int fat_rename(void *mnt, const char *oldpath, const char *newpath)
     return r ? r : c;
 }
 
+/* C7 read doors: a FAT-entry snapshot, one dirent-sector read and a kfree
+ * respectively -- none of them needs the mutation lock. */
 static u64 fat_freespace(void *mnt)
 {
-    FAT_ENTER();
-    u64 r = fat_freespace_impl(mnt);
-    FAT_LEAVE();
-    return r;
+    return fat_freespace_impl(mnt);
 }
 
 static u64 fat_size(void *mnt, void *node)
 {
-    FAT_ENTER();
-    u64 r = fat_size_impl(mnt, node);
-    FAT_LEAVE();
-    return r;
+    return fat_size_impl(mnt, node);
 }
 
 static void fat_close_node(void *mnt, void *node)
 {
-    FAT_ENTER();
     fat_close_node_impl(mnt, node);
-    FAT_LEAVE();
 }
 
 struct fs_ops fat32_ops = {
     .lookup = fat_lookup,
-    .getdent = fat32_getdent_locked,
+    .getdent = fat_getdent,
     .read = fat_read,
     .write = fat_write,
     .size = fat_size,

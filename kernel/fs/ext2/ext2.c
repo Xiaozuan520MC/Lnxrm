@@ -6,9 +6,20 @@
  * Shape of the driver, and why:
  *
  *  - One global lock (ext2_fs_lock, fat32.h's fat_fs_lock in another
- *    spelling) wraps every callback.  Allocation, directory editing and the
- *    inode table all move together; without the lock two creates could pick
- *    the same free bit.
+ *    spelling) wraps every MUTATING callback.  Allocation, directory editing
+ *    and the inode table all move together; without the lock two creates
+ *    could pick the same free bit.
+ *
+ *  - C7 (2026-12-04): the pure-read callbacks (lookup, getdent, read, size,
+ *    freespace, close_node) take NO lock.  They touch no shared RAM state the
+ *    lock protects -- the mount geometry is immutable after mount and a
+ *    vnode is per-descriptor -- so their device I/O runs with ext2_fs_lock
+ *    free.  A concurrent mutation can make such a read see the state before
+ *    or after its block writes (never a torn block: one ext2 block is one
+ *    device request), which is the same window a reader serialised before
+ *    the mutation would have been in.  Mutations keep the lock across their
+ *    whole read-modify-write sequence; splitting that is what would need a
+ *    validation/retry per sequence and is not what C7 asks for.
  *
  *  - A node is only "{ino, is_dir}".  Every operation re-reads the inode
  *    from disk, which is what makes two descriptors of one file agree about
@@ -766,50 +777,49 @@ static int ext2_resolve_dir(struct ext2_mount *fs, const char *path, u32 *ino)
 
 /* ======================= fs_ops callbacks ======================= */
 
+/* C7 read door: no ext2_fs_lock -- see the header comment.  A lookup is a
+ * chain of block reads and one kmalloc; nothing here is state another CPU
+ * owns, so holding the mutation lock across it would only make a slow disk
+ * stall the whole machine. */
 static int ext2_lookup(void *mnt, const char *path, struct vnode *out)
 {
-    EXT2_ENTER();
     struct ext2_mount *fs = mnt;
     int rc;
 
     while (*path == '/') path++;
-    if (!path[0]) {
-        rc = ext2_fill_vnode(fs, EXT2_ROOT_INO, out);
-        EXT2_LEAVE();
-        return rc;
-    }
+    if (!path[0]) return ext2_fill_vnode(fs, EXT2_ROOT_INO, out);
 
     struct ext2_split sp;
     rc = ext2_split_path(path, &sp);
-    if (rc) { EXT2_LEAVE(); return rc; }
+    if (rc) return rc;
 
     u32 dir_ino;
     rc = ext2_resolve_dir(fs, sp.parent, &dir_ino);
-    if (rc) { EXT2_LEAVE(); return rc; }
+    if (rc) return rc;
 
     u32 ino;
     rc = ext2_dir_find(fs, dir_ino, sp.name, sp.nlen, &ino, NULL, NULL);
-    if (rc) { EXT2_LEAVE(); return rc; }
+    if (rc) return rc;
 
-    rc = ext2_fill_vnode(fs, ino, out);
-    EXT2_LEAVE();
-    return rc;
+    return ext2_fill_vnode(fs, ino, out);
 }
 
+/* C7 read door: the directory walk reads blocks; the cursor is the caller's
+ * own `cookie`, so no lock. */
 static int ext2_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_out *d)
 {
-    EXT2_ENTER();
-    int r = ext2_getdent_impl(mnt, dirnode, cookie, d);
-    EXT2_LEAVE();
-    return r;
+    return ext2_getdent_impl(mnt, dirnode, cookie, d);
 }
 
 /* Read `n` bytes at `off`.  Short at the end of the file, 0 past it, and a
  * hole reads as zeroes -- a sparse file has no bytes on disk to return, and
- * the alternative (stale block contents) would be a disclosure. */
+ * the alternative (stale block contents) would be a disclosure.
+ *
+ * C7 read door: no ext2_fs_lock.  The inode is re-read from disk (the node is
+ * only {ino, is_dir}), so this observes whichever version the last complete
+ * inode write published; a write racing the read may be missed, never torn. */
 static int ext2_read(void *mnt, void *node, u64 off, void *ubuf, size_t n)
 {
-    EXT2_ENTER();
     struct ext2_mount *fs = mnt;
     struct ext2_node *nd = node;
     int rc;
@@ -857,7 +867,6 @@ static int ext2_read(void *mnt, void *node, u64 off, void *ubuf, size_t n)
      * stay handed over; with nothing delivered the error is the answer. */
     rc = err ? (done ? (int)done : err) : (int)done;
 out:
-    EXT2_LEAVE();
     return rc;
 }
 
@@ -947,9 +956,9 @@ out:
     return rc;
 }
 
+/* C7 read door: one inode read, no FS lock. */
 static u64 ext2_size(void *mnt, void *node)
 {
-    EXT2_ENTER();
     struct ext2_mount *fs = mnt;
     struct ext2_node *nd = node;
     u64 r = 0;
@@ -957,7 +966,6 @@ static u64 ext2_size(void *mnt, void *node)
         struct ext2_inode in;
         if (ext2_read_inode(fs, nd->ino, &in) == 0) r = in.i_size;
     }
-    EXT2_LEAVE();
     return r;
 }
 
@@ -967,13 +975,13 @@ static void ext2_close_node(void *mnt, void *node)
     kfree(node); /* a node is {ino, is_dir}: nothing on disk to release */
 }
 
+/* C7 read door: a snapshot of an in-memory counter, no FS lock.  Racing a
+ * mutation can answer the pre- or post-operation count; either is a valid
+ * answer for a free-space query that was never atomic anyway. */
 static u64 ext2_freespace(void *mnt)
 {
-    EXT2_ENTER();
     struct ext2_mount *fs = mnt;
-    u64 r = (u64)fs->free_blocks * fs->block_size;
-    EXT2_LEAVE();
-    return r;
+    return (u64)fs->free_blocks * fs->block_size;
 }
 
 /* ======================= mutations ======================= */

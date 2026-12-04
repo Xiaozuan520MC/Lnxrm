@@ -1,55 +1,104 @@
-# lnxrm 代码库组织与子系统说明（1：总览）
+# §1 总览：目录、产物与构建链
 
-> 配套文件：`CODEBASE_BOOT.md`（§2 启动）、`CODEBASE_MEMORY.md`（§3 内存）、`CODEBASE_PROC.md`（§4 进程·调度·信号）、`CODEBASE_SYSCALL.md`（§5 系统调用与 ABI）、`CODEBASE_FS.md`（§6 文件系统）、`CODEBASE_DRIVERS.md`（§7 驱动）、`CODEBASE_SMP.md`（§8 SMP 与 ACPI）、`CODEBASE_SELFTEST.md`（§9 自测）、`CODEBASE_INVARIANTS.md`（§10 关键不变式）。构建与运行见 `../BUILD/BUILD.md`，差距与计划见 `../GAP_ANALYSIS.md`，项目概览见 `../README.md`。本文为 §1 总览与容量常量。
+> 本文回答：仓库里每个目录是干什么的、`make` 产出什么、一条 `bzImage` 是怎么拼出来的。具体常量值不在这里，见各头文件。
 
-x86-64 freestanding 单体内核：C 为主体，启动/中断/上下文切换用 NASM，产出 Linux boot protocol 2.08 的 `bzImage`，**ext2 系统盘挂根**（S2 起；FAT32 驱动仍在，只是不再当根）并跑自带 shell。**只有 C 与 ASM**，构建零警告。
+## 1. 一句话定位
 
-## 1. 总览
+x86-64 freestanding 单体内核：C 写主体，NASM 写启动/中断/上下文切换；产出 Linux boot protocol 的 `bzImage`，从 ext2 系统盘挂根并运行自带 shell 和用户态程序。
 
-| 产物 | 说明 |
+## 2. 构建产物
+
+| 产物 | 是什么 | 谁生成 |
+|---|---|---|
+| `build/bzImage` | 可引导镜像：`setup.bin` + `decompress.bin` + `vmlinux.bin.gz` | `Makefile` + `scripts/bzimage.py` |
+| `build/vmlinux.elf/.bin/.map` | 内核 ELF / 裸 payload / 链接映射 | `ld.lld`（`arch/kernel.ld`） |
+| `build/disk.img` | ext2 系统盘（`/README.md`、`/bin`、`/mod`、`/lib`） | `scripts/pack_img.py` + `mke2fs`/`debugfs` |
+| `build/user/<name>` | 用户程序 ELF（`init` 静态，其余动态） | `userland/Makefile` |
+| `build/mod/<name>.km` | ring3 驱动模块（`/mod` 里同名） | `userland/Makefile` |
+| `build/lnxrm.iso` | GRUB 引导 ISO（只有 bootloader + 内核） | `make imageiso` |
+| `build/obj0/`、`build/obj1/` | `KTEST=0/1` 两套对象，切换只重链 | `Makefile` |
+| `build/smoke/` | smoke 的串口转写与伪造镜像 | `scripts/smoke_test.py` |
+
+## 3. 目录地图
+
+```
+arch/          启动与体系结构相关
+  setup.asm                实模式 setup，跳到解压 stub
+  decompress_head.S        解压 stub（BIOS/UEFI 四个入口）
+  entry64.S                _start32/_start64、中断桩、swtch、syscall 门
+  trampoline.S             AP 启动跳板
+  cpu.c                    GDT/TSS/IDT/PIT/LAPIC、保护位
+  kernel.ld                内核段布局与 W^X 边界符号
+  inflate.ld/decompress.ld 解压器与被压缩内核的链接脚本
+
+include/       全部头文件
+  abi/                   用户态可见 ABI：syscall 表、错误码、PS/2 键码
+  sys/                   内核内部接口：sched/vfs/spinlock/percpu/cred...
+  mm/                    物理/虚拟内存接口
+  （其余）                disk/fat32/ext2/console/pci 等
+
+kernel/        内核主体
+  main.c                  start_kernel：所有初始化的顺序表
+  core/                   syscall 分发、print/klog、backtrace、percpu、SMP、保护位、RTC
+  sched/                  task/fork/execve/exit、RR 调度、ELF 装载、信号
+  irq/                    ISR 分发、APIC、ACPI
+  mm/                     pmm（buddy）、kheap、vmm、vma、pagefault、filepage、oom
+  fs/                     vfs、pipe、shm、blk_cache、mbr
+  fs/ext2/                ext2 挂载/目录/文件/块层/inode
+  fs/fat32/               FAT32 挂载/目录/文件/元数据/journal
+  ipc/                    dipc 驱动 IPC 通道
+  drivers/                串口、PS/2 总线代理与键鼠、AHCI、帧缓冲、输入事件
+  lib/                    inflate（启动解压，也单独链成 0x200000 的 blob）
+
+ktest/         启动自测框架与 t_*.c
+userland/      bin/ 用户程序、mod/ ring3 驱动、lib/ crt0 + ulib、ldso/
+scripts/       bzimage.py（构建期回填/检查）、pack_img.py（造盘）、smoke_test.py（唯一测试入口）
+docs/          BUILD/ 构建运行、CODEBASE/ 代码导读、GAP_ANALYSIS*.md 差距与历史
+```
+
+## 4. bzImage 构建链
+
+```
+vmlinux.elf ──objcopy──► vmlinux.bin ──gzip──► vmlinux.bin.gz ─┐
+                                                             ├─► bzImage
+decompress.elf（解压器 @0x200000）──objcopy──► decompress.bin ─┤
+                                                             │
+setup.asm ──nasm──► setup.bin（回填 jmp 到 decompress_entry64）┘
+```
+
+- `scripts/bzimage.py` 是这条链上唯一的构建期脚本，三个子命令：
+  - `check`：断言解压输出/gzip 输入不越过固定内存区；
+  - `patch-setup`：把 `setup.bin` 的哨兵 jmp 回填成解压 stub 的 64 位入口；
+  - `patch`：填 boot header（`setup_sects`/`syssize`/`init_size`/`handover_offset`）并校验 `HdrS`/`0x55AA`/对齐。
+- 三个构建期常量（`compressed_size`、`kernel_entry_phys`、`inflate_main`）由 Makefile 生成 `.S` 烘进解压器。
+- 细节和失败对照见 `../BUILD/BUILD.md`、`../BUILD/ERROR.md`。
+
+## 5. 常量住在哪
+
+不在这里抄值，按主题找：
+
+| 主题 | 头文件/源文件 |
 |---|---|
-| `build/bzImage` | `setup.bin` + `decompress.bin` + `vmlinux.bin.gz`，两个 Python 脚本回填 boot header |
-| `build/vmlinux.elf/.bin` | 链接产物（`arch/kernel.ld`，单一 `.image` 段 VMA `0xffffffff80100000` / LMA `0x100000`）/ 裸 payload |
-| `build/disk.img` | 64 MiB ext2 系统盘（S2 起：`mke2fs` + `debugfs` 造，装 `/README.md`、`/bin`、`/mod`；4 KiB 块 × 16384、16384 个 256 B inode、单块组、**无 journal**） |
-| `build/user/<name>` | 20 个 ELF64 用户程序（init 静态 ET_EXEC + 19 个动态 ET_DYN） |
-| `build/mod/<name>.km` | ring3 驱动模块 ELF（**`.km` 由 `MOD_ELFS` 在链接期加上**，镜像 `/mod` 里同名），现为 `ps2-keyboard.km`、`ps2-mouse.km` 两个（2026-11-19 加 `ps2-` 前缀） |
-| `build/lnxrm.iso` | GRUB 引导 ISO（仅 bootloader + 内核，无根文件系统） |
-| `build/obj0/`、`build/obj1/` | 两种 `KTEST` 模式各自的对象与 `.d`（两模式并存，切换只重链 ~0.2 s、零重编；`trampoline.bin` 仍留 `build/` 根，符号名由路径导出） |
+| CPU 数、任务/描述符上限 | `include/types.h` |
+| 内核栈、调度量子 | `include/sys/sched.h`、`kernel/sched/sched.c` |
+| PMM 窗口、buddy 阶数、堆箱 | `include/mm/mm.h`、`kernel/mm/pmm.c`、`kernel/mm/kheap.c` |
+| 用户地址空间窗口、VMA | `include/mm/vma.h`、`kernel/mm/vmm.c` |
+| syscall 编号与 ABI 结构 | `include/abi/lnxrm_syscalls.def`、`include/abi/lnxrm_abi.h` |
+| 信号、凭据、配额 | `include/abi/lnxrm_abi.h`、`include/sys/cred.h` |
+| 块缓存、挂载表 | `include/disk.h`、`kernel/fs/vfs.c` |
+| PS/2 键码与鼠标协议 | `include/abi/lnxrm_keys.h`、`include/abi/ps2-*.h` |
 
-补丁脚本是构建链关键：`patch_setup_jmp.py` 把 `setup.bin` 的哨兵 `0xF00DFACE` 回填成解压 stub 的 64 位入口 `decompress_entry64`（GRUB 从 `0x100000` 的 32 位入口进），`patch_bzimage.py` 填 boot header（`setup_sects`/`syssize`/`init_size`）并断言 `HdrS`/`0x55AA`/payload 对齐；`compressed_size`、`kernel_entry_phys`、`inflate_main` 由 Makefile 构建期生成 `.S` 烘进 stub（详见 `../BUILD/BUILD.md`）。
+## 6. 阅读顺序
 
-```
-Makefile               构建入口（源文件自动发现 + 镜像/运行/冒烟）；用户态委托 userland/Makefile；工具链 clang → ld.lld → llvm-objcopy（binutils 留给 `nm` 与 smoke 检查）；对象按 KTEST 分目录 build/obj<N>/，模式标记 .mode-<N> 挂链接侧
-arch/                  setup.asm(实模式) decompress_head.S(0x100000 解压 stub) entry64.S(_start32/64、中断桩、swtch) trampoline.S(AP 入口,拷 0x8000)
-                        cpu.c(GDT/TSS/IDT/PIT/LAPIC) kernel.ld(段边界符号 __text_*/__rodata_*/__data_* 供 W^X；kernel_entry_phys) inflate.ld/decompress.ld(解压 blob @0x200000 / stub @0x100000)
-include/               全部头文件：abi/(lnxrm_abi.h + lnxrm_syscalls.def + keyboard.h + mouse.h) sys/ mm/ 其余
-kernel/                main.c(start_kernel 编排)
-  core/                syscall.c(分发/门) print.c klog.c(环+loglevel) backtrace.c percpu.c smp.c protect.c selftest.c rtc.c
-  sched/               task.c(fork/execve/exit/wait4) sched.c(RR/锁) elf.c signal.c
-  irq/                 isr.c(分发/异常/IPI) apic.c acpi.c
-  mm/                  pmm.c(buddy+帧引用计数) kheap.c vmm.c(三槽地址空间+W^X) vma.c pagefault.c
-                        filepage.c(文件映射共享页缓存) oom.c(OOM killer)
-  fs/                  vfs.c pipe.c shm.c blk_cache.c mbr.c
-  fs/ext2/             ext2.c(挂载校验/路径切分/目录记录/12 个 fs_ops 回调) block/block.c(块层：读写+bmap+组位图分配+截断) inode/inode.c(inode 表读写)；公共头 include/ext2.h（S2 起挂根）
-  fs/fat32/            fat32.c fat32_dir.c fat32_file.c fat32_meta.c fat32_journal.c
-  ipc/                 dipc.c(驱动 IPC 通道：名字表+共享帧环+等待链, 53/54/55)
-  drivers/             pci.c ahci.c uart.c ps2-mouse.c(辅助口鼠标 + dipc 通道；重组/字段解码抽到 abi/ps2-mouse.h，**2026-11-19 由 `ps2mouse.c` 改名**) framebuffer.c input_event.c ps2-keyboard.c(扫描码解码单源 + dipc 通道)
-  lib/                 inflate.c(启动 gzip 解压；同一份源码既编进内核，也单独链成 0x200000 的 inflate.elf)
-ktest/                 启动自测：ktest.c 框架 + 33 个 t_*.c + include/（在仓库根）
-userland/              Makefile + bin/ 20 个程序（新增 ldisk、mount/umount、s4test；hello 已并入 systest 的 `t_hello`；lsh 解析 `|` 与 `<`/`>`、内建 cd/pwd；mv 兼做改名；cat 无参数读 stdin；ls 无参时 kgetcwd 取当前目录）+ mod/ ring3 驱动模块（S1b，现为 ps2-keyboard 与 ps2-mouse 两个 `.km`（2026-11-19 加 `ps2-` 前缀），与 bin/ 同配方、独立对象子目录、装进镜像 `/mod`）+ lib/(crt0.S + ulib.c)
-scripts/               patch_setup_jmp.py patch_bzimage.py smoke_test.py
-```
+1. 本文 → §2 启动：先知道机器怎么起来。
+2. §5 系统调用：知道用户态怎么进内核。
+3. §3 内存 / §4 进程：内核最重要的两套对象。
+4. §6 文件系统 / §7 驱动：外设与持久化。
+5. §8 SMP：把前面的单核路径放进多核。
+6. §9 自测 / §10 不变式：怎么验证、改代码前看什么。
 
-`userland/lib/` 是**每个**用户程序链接的运行库，不是 `/init`。
+## 7. 维护提示
 
-### 容量常量
-
-| 常量 | 值 | 定义处 | 常量 | 值 | 定义处 |
-|---|---|---|---|---|---|
-| `MAX_CPUS`/`NR_TASKS`/`NR_FDS` | 8/64/16 | `include/types.h` | `MAX_ORDER`/`MIN_ORDER_BITS` | 11/12（buddy 最大 4 MiB） | `pmm.c` |
-| `KSTACK_SIZE` | 32768 | `sys/sched.h` | `PMM_WINDOW_TOP` | `0x80000000`（2 GiB） | `mm/mm.h` |
-| `LNXRM_NR_SIGNALS` | 14（编号 1..13） | `lnxrm_abi.h` | `RESV_MAX`/`KHEAP_NBINS` | 8/9 | `pmm.c`/`mm.h` |
-| `LNXRM_SYSCALL_LAST` | 57（共 58 个） | `lnxrm_abi.h` | `CRED_USER_MEM_QUOTA_PAGES` | 64 MiB/4 KiB | `sys/cred.h` |
-| `LNXRM_SHM_MAX_SIZE`/`MAX_OBJECTS` | 1 GiB/64 | `sys/shm.h` | `LNXRM_SHM_NAME_MAX` | 32（含 NUL） | `sys/shm.h` |
-| `LNXRM_DIPC_MAX`/`NAME_MAX` | 8/32（含 NUL） | `sys/dipc.h` | `LNXRM_DIPC_RING_SIZE`/`PAY_SIZE` | 4096/4088（−8 B 头） | `lnxrm_abi.h`/`sys/dipc.h` |
-| `CACHE_ENTRIES`/`MAX_MOUNTS` | 64/4 | `disk.h`/`vfs.c` | `HZ`/`AP_STARTUP_TIMEOUT_MS` | 100/100 | `sys/cpu.h`/`sys/smp.h` |
+- 目录/产物变了改第 3、4 节；**不要**把常量值抄进第 5 节，只写"住在哪"。
+- 新增构建期脚本时，先想它是否该并入 `scripts/bzimage.py` 或 `pack_img.py`，避免脚本碎片化。
+- 历史原因（为什么删了 IDE、为什么换 ext2）写 `../GAP_ANALYSIS_DONE.md`，本文只描述现状。

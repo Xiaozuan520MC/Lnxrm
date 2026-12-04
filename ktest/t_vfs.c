@@ -567,6 +567,34 @@ static void test_a_disk_without_init_is_placed_below_root(void)
     K_ASSERT(s0 != NULL);
     kblk_forge_fat32_bpb(s0, 1, 8, 2, 1 /* FAT = 512 B = 128 cells */, 256, 2);
 
+    /* C68: a dual-disk boot already carries a real data volume at /mnt, so
+     * the forged one lands on the first FREE prefix, exactly as the C51
+     * placement rule says.  Ask the same prefixes the rule walks rather than
+     * hardcoding /mnt -- a test that assumed /mnt was free made the smoke's
+     * second disk look like a driver bug.
+     *
+     * "Free" is decided by mount identity, not by vfs_free_space(): an
+     * unmounted prefix falls through to the "/" mount and reports the ROOT's
+     * free space, which looks exactly like a mounted volume.  A mounted
+     * prefix resolves to its own mount slot, so compare `dev`.  A prefix
+     * that does not exist on the root volume (the shipped image has no
+     * /mnt directory) answers ENOENT -- also free. */
+    struct vfs_attr root_attr;
+    K_ASSERT_EQ(vfs_stat_path("/", &root_attr), 0);
+
+    static const char *const cand[] = {"/mnt", "/mnt2", "/mnt3"};
+    const char *where = NULL;
+    for (int i = 0; i < (int)(sizeof(cand) / sizeof(cand[0])); i++) {
+        struct vfs_attr a;
+        /* Free: no such node on the root volume, or it resolved through the
+         * root mount itself.  Taken: it resolved to another mount slot. */
+        if (vfs_stat_path(cand[i], &a) != 0 || a.dev == root_attr.dev) {
+            where = cand[i];
+            break;
+        }
+    }
+    K_ASSERT(where != NULL);
+
     /* "/" free -- the state the rule exists for */
     K_EXPECT_EQ(vfs_umount("/"), 0);
     K_EXPECT(!vfs_root_ready()); /* derived from the table, not remembered */
@@ -577,7 +605,7 @@ static void test_a_disk_without_init_is_placed_below_root(void)
     K_EXPECT(m != NULL);
     K_EXPECT(!vfs_root_ready());  /* an init-less volume took "/" anyway? */
     K_EXPECT(vfs_data_volume_ready());   /* ...it did not: it is a data volume */
-    K_EXPECT(vfs_free_space("/mnt") >= 0); /* and it answers under /mnt */
+    K_EXPECT(vfs_free_space(where) >= 0); /* and it answers under `where` */
 
     /* Root back: same ops, same volume, no second mount of "/" created */
     if (rc == 0) vfs_umount("/"); /* bug path: give the slot back first */
@@ -585,20 +613,28 @@ static void test_a_disk_without_init_is_placed_below_root(void)
     K_EXPECT(vfs_root_ready());
 
     /* Both volumes are mounted now, so routing can be told apart by what
-     * each path answers: the root is the real disk, /mnt the empty forge. */
+     * each path answers: the root is the real disk, `where` the empty forge. */
+    char probe[32];
+    size_t wl = strlen(where);
+    memcpy(probe, where, wl);
+    memcpy(probe + wl, "/README.md", sizeof("/README.md"));
     struct file *r = NULL;
     K_EXPECT_EQ(vfs_open_file("/README.md", O_RDONLY, &r), 0);
     if (r) vfs_close_file(r);
     struct file *d = NULL;
-    K_EXPECT_EQ(vfs_open_file("/mnt/README.md", O_RDONLY, &d), (u64)LNXRM_ENOENT);
+    K_EXPECT_EQ(vfs_open_file(probe, O_RDONLY, &d), (u64)LNXRM_ENOENT);
     K_EXPECT(d == NULL);
-    K_EXPECT(vfs_free_space("/mnt") < vfs_free_space("/"));
+    K_EXPECT(vfs_free_space(where) < vfs_free_space("/"));
 
-    /* Take the data volume back out: the root stays, and so does the answer
-     * to "is anything mounted below /". */
-    K_EXPECT_EQ(vfs_umount("/mnt"), 0);
+    /* Take the forged volume back out: the root stays, and `where` is free
+     * again -- which the root mount answers for it, so "free" is mount
+     * identity once more, not vfs_free_space() (an unmounted prefix reports
+     * the ROOT's free space).  A dual-disk boot still has its own /mnt
+     * mounted, so vfs_data_volume_ready() is not the answer here either. */
+    K_EXPECT_EQ(vfs_umount(where), 0);
     K_EXPECT(vfs_root_ready());
-    K_EXPECT(!vfs_data_volume_ready());
+    struct vfs_attr after;
+    K_EXPECT(vfs_stat_path(where, &after) != 0 || after.dev == root_attr.dev);
     K_EXPECT(vfs_file_exists("/bin/init"));
 
     if (m) {

@@ -157,10 +157,13 @@ int blk_cache_flush(struct blkdev *dev);
 /* C27: durability doors.  sync_all hands every cached dirty sector of
  * every device to its device (SYS_sync, file close); the panic variant
  * wraps the same in trylocks so a panic that owns the lock still halts.
- * tick is the BSP timer hook -- one sync per second once tasks exist. */
+ * tick is the BSP timer hook -- it only ARMS a sync once per second once
+ * tasks exist (C7: no device I/O from interrupt context); kick runs the
+ * armed sync from the idle loop, where interrupts are on. */
 int blk_cache_sync_all(void);
 int blk_cache_sync_all_try(void);
 void blk_cache_tick(void);
+void blk_cache_kick(void);
 
 /* ---- counters, introspection and a known starting state (T-007/T-008) ----
  * "The cache is thrashing" and "reads see stale data" are claims about
