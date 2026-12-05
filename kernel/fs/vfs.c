@@ -241,6 +241,7 @@ static int dev_lookup(const char *path, struct vnode *vn)
         vn->mnt_data = NULL; /* not a real filesystem: there is no mount */
         vn->ino = 0;
         vn->ro = false;
+        vn->nlink = 1;
         return 0;
     }
     if (!strcmp(p, "/dev/console")) {
@@ -251,13 +252,20 @@ static int dev_lookup(const char *path, struct vnode *vn)
          * readdir must not disagree about who /dev/console is. */
         vn->ino = 1;
         vn->ro = false;
+        vn->nlink = 1;
         return 0;
     }
     return LNXRM_ENOENT;
 }
 
-/* Resolve a path to a vnode, honouring O_CREAT and O_TRUNC. */
-static long vfs_lookup(const char *path, int flags, struct vnode *vn)
+/* Resolve a path to a vnode, honouring O_CREAT and O_TRUNC.
+ *
+ * `follow` is false only for the final component (lstat/readlink): a
+ * filesystem with symlinks then reports the link itself, while every
+ * intermediate component still follows.  A filesystem without symlinks
+ * leaves lookup_nofollow NULL and the ordinary lookup answers -- there is
+ * nothing for it to stop at. */
+static long vfs_lookup(const char *path, int flags, struct vnode *vn, bool follow)
 {
     const char *p = path;
     memset(vn, 0, sizeof(*vn));
@@ -281,18 +289,26 @@ static long vfs_lookup(const char *path, int flags, struct vnode *vn)
     /* defensive: a corrupted ops table must not kill the system */
     extern bool kern_text_ptr(u64 p);
     if (!kern_text_ptr((u64)ops->lookup)) return LNXRM_ENOENT;
-    int lrc = ops->lookup(mnt, p, vn);
+    int (*lookfn)(void *, const char *, struct vnode *) = ops->lookup;
+    if (!follow && ops->lookup_nofollow) lookfn = ops->lookup_nofollow;
+    int lrc = lookfn(mnt, p, vn);
     if (lrc < 0) {
         if (dev_lookup(path, vn) == 0) return 0; /* e.g. /dev/console */
         /* T-005: "the disk would not answer" is not "there is no such file"
          * and not "you may not create it" -- an unreadable directory has to
-         * reach the caller as EIO, or open() hides a dead disk behind ENOENT. */
-        if (lrc == LNXRM_EIO) return LNXRM_EIO;
+         * reach the caller as EIO, or open() hides a dead disk behind ENOENT.
+         * M3 adds the path-shape answers a caller can act on: a component
+         * that is not a directory, a symlink cycle, and a link expansion
+         * that outgrows the walker.  Collapsing those to ENOENT would make
+         * "loop" and "not a directory" indistinguishable from "missing". */
+        if (lrc == LNXRM_EIO || lrc == LNXRM_ENOTDIR ||
+            lrc == LNXRM_ELOOP || lrc == LNXRM_ENAMETOOLONG)
+            return lrc;
         if (!(flags & O_CREAT)) return LNXRM_ENOENT;      /* ENOENT */
         int crc = ops->create(mnt, p);
         if (crc < 0)
             return crc == LNXRM_EIO ? LNXRM_EIO : LNXRM_EACCES; /* EACCES-ish */
-        int rrc = ops->lookup(mnt, p, vn);
+        int rrc = lookfn(mnt, p, vn);
         if (rrc < 0) return rrc == LNXRM_EIO ? LNXRM_EIO : LNXRM_ENOENT;
         vn->size = 0;
     } else if ((flags & O_TRUNC) && vn->type == V_REG) {
@@ -361,8 +377,12 @@ long vfs_open_file(const char *path, int flags, struct file **out)
     struct vnode vn;
     const char *p = abs_path(path, abuf, sizeof(abuf));
     if (!p) return LNXRM_ENAMETOOLONG;
-    long err = vfs_lookup(p, flags, &vn);
+    long err = vfs_lookup(p, flags, &vn, true);
     if (err < 0) return err;
+    /* open(2) follows a final symlink, so a V_LNK here would mean the
+     * filesystem ignored that; refuse rather than hand it a regular file's
+     * byte doors with no data behind them. */
+    if (vn.type == V_LNK) return LNXRM_ELOOP;
 
     struct file *f = file_alloc(&vn, flags);
     if (!f) return LNXRM_ENOMEM;
@@ -382,7 +402,7 @@ long vfs_open_file(const char *path, int flags, struct file **out)
  * flags is 0: a stat never creates and never truncates, so the O_CREAT
  * arm of vfs_lookup() is unreachable from here and asking for a missing
  * path is ENOENT, not an empty file nobody wanted. */
-long vfs_stat_path(const char *path, struct vfs_attr *out)
+static long stat_path(const char *path, struct vfs_attr *out, bool follow)
 {
     char abuf[128];
     struct vnode vn;
@@ -390,18 +410,21 @@ long vfs_stat_path(const char *path, struct vfs_attr *out)
     if (!path || !out) return LNXRM_EINVAL;
     const char *p = abs_path(path, abuf, sizeof(abuf));
     if (!p) return LNXRM_ENAMETOOLONG;
-    long err = vfs_lookup(p, 0, &vn);
+    long err = vfs_lookup(p, 0, &vn, follow);
     if (err < 0) return err;
 
     out->type = vn.type;
     out->ino = vn.ino;
     out->dev = vn.dev;
     out->ro = vn.ro;
+    out->nlink = vn.nlink ? vn.nlink : 1;
     /* Directories have no byte length in this kernel (getdent is their
      * door), and a synthesised /dev node carries no ops at all -- the
-     * lookup's own zeroed size is the honest answer for both. */
-    out->size = vn.type == V_REG && vn.ops && vn.ops->size ? vn.ops->size(vn.mnt_data, vn.fs_data)
-                                                           : vn.size;
+     * lookup's own zeroed size is the honest answer for both.  A symlink
+     * reports its target's length, the number readlink returns. */
+    out->size = vn.type != V_DIR && vn.ops && vn.ops->size
+                    ? vn.ops->size(vn.mnt_data, vn.fs_data)
+                    : vn.size;
 
     /* C40: the node belongs to the filesystem -- release it exactly the
      * way sys_close does, and only if it has a release op (a /dev node
@@ -409,6 +432,12 @@ long vfs_stat_path(const char *path, struct vfs_attr *out)
     if (vn.ops && vn.ops->close_node) vn.ops->close_node(vn.mnt_data, vn.fs_data);
     return 0;
 }
+
+long vfs_stat_path(const char *path, struct vfs_attr *out)
+{ return stat_path(path, out, true); }
+
+long vfs_stat_path_nofollow(const char *path, struct vfs_attr *out)
+{ return stat_path(path, out, false); }
 
 size_t vfs_file_size(struct file *f)
 {
@@ -600,6 +629,70 @@ long sys_rmdir(const char *path)
     struct mounted_fs *m = fs_for_path(&p);
     if (!m || !m->ops->rmdir) return LNXRM_ENOSYS;
     return m->ops->rmdir(m->priv, p);
+}
+
+/* symlink(66): `target` is the link's CONTENT and is never normalised --
+ * it may be relative, absolute, or point at nothing.  Only the path that
+ * receives the link goes through abs_path(). */
+long sys_symlink(const char *target, const char *path)
+{
+    char abuf[128];
+    if (!target) return LNXRM_EINVAL;
+    const char *norm = abs_path(path, abuf, sizeof(abuf));
+    if (!norm) return LNXRM_ENAMETOOLONG;
+    path = norm;
+    const char *p = path;
+    struct mounted_fs *m = fs_for_path(&p);
+    if (!m || !m->ops->symlink) return LNXRM_ENOSYS;
+    return m->ops->symlink(m->priv, target, p);
+}
+
+/* link(67): both ends must resolve through ONE mount -- a directory entry
+ * cannot name an inode on another device -- and neither final component is
+ * dereferenced (a hard link to a symlink names the symlink itself). */
+long sys_link(const char *oldpath, const char *newpath)
+{
+    char abuf1[128], abuf2[128];
+    const char *o = abs_path(oldpath, abuf1, sizeof(abuf1));
+    const char *n = abs_path(newpath, abuf2, sizeof(abuf2));
+    if (!o || !n) return LNXRM_ENAMETOOLONG;
+    oldpath = o;
+    newpath = n;
+    const char *p1 = oldpath, *p2 = newpath;
+    struct mounted_fs *m1 = fs_for_path(&p1);
+    struct mounted_fs *m2 = fs_for_path(&p2);
+    if (!m1 || !m2) return LNXRM_ENOENT;
+    if (m1 != m2) return LNXRM_EXDEV;
+    if (!m1->ops->link) return LNXRM_ENOSYS;
+    return m1->ops->link(m1->priv, p1, p2);
+}
+
+/* readlink(68): the path names the link (the final component is not
+ * followed), and the target lands in the caller's buffer with no
+ * terminator.  Longer targets are truncated to the buffer -- readlink's
+ * own contract; the kernel copies through a fixed 256-byte scratch because
+ * the largest target symlink(66) accepts is 255 bytes. */
+long sys_readlink(const char *path, char *ubuf, size_t len)
+{
+    char abuf[128];
+    char kbuf[256];
+    struct vnode vn;
+
+    if (!path || !ubuf) return LNXRM_EFAULT;
+    if (!len) return LNXRM_EINVAL;
+    const char *norm = abs_path(path, abuf, sizeof(abuf));
+    if (!norm) return LNXRM_ENAMETOOLONG;
+    long err = vfs_lookup(norm, 0, &vn, false);
+    if (err < 0) return err;
+
+    size_t want = len < sizeof(kbuf) ? len : sizeof(kbuf);
+    long got = LNXRM_EINVAL;
+    if (vn.type == V_LNK && vn.ops && vn.ops->readlink)
+        got = vn.ops->readlink(vn.mnt_data, vn.fs_data, kbuf, want);
+    if (vn.ops && vn.ops->close_node) vn.ops->close_node(vn.mnt_data, vn.fs_data);
+    if (got < 0) return got;
+    if (copy_to_user(ubuf, kbuf, (size_t)got) < 0) return LNXRM_EFAULT;
+    return got;
 }
 
 /* Route a two-path namespace operation to the filesystem owning both ends. */

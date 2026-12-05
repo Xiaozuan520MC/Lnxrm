@@ -1371,6 +1371,120 @@ static void t_pipe(void)
     say("pipe.rdclose2", kclose(pf[0]));
 }
 
+/* ---- M3: hard links and symlinks ----
+ *
+ * One inode under two names, and a name whose bytes are another path.
+ * The tags are split into the three claims a filesystem can get wrong:
+ *   hard  -- both names report ONE inode and nlink 2, deleting one leaves
+ *            the other readable, and a directory is refused;
+ *   sym   -- lstat sees a link (S_IFLNK) while stat/open follow it, the
+ *            target comes back from readlink byte for byte, and the link
+ *            can be renamed or unlinked without touching its target;
+ *   paths -- a symlink in the MIDDLE of a path is followed, a dangling one
+ *            fails on the target not the link, a loop stops at ELOOP, and
+ *            "link-to-file/" is ENOTDIR.
+ *
+ * Every name starts with m3. and is removed at the end: the disk image
+ * outlives one boot, and every matrix flavour boots the same file. */
+static void t_links(void)
+{
+    struct lnxrm_stat st, st2;
+    char buf[64];
+    char scratch[8];
+
+    kunlink("/m3_s");
+    kunlink("/m3_s2");
+    kunlink("/m3_h");
+    kunlink("/m3_t");
+    kunlink("/m3_bad");
+    kunlink("/m3_l1");
+    kunlink("/m3_l2");
+    kunlink("/m3_dl");
+    kunlink("/m3_d/x");
+    krmdir("/m3_d");
+
+    say("m3.dir.mkdir", kmkdir("/m3_d"));                       /* 0 */
+
+    long fd = kopen("/m3_t", 0100 | 2 | 01000);
+    say("m3.file.write", fd >= 0 ? kwrite(fd, "hello links\n", 12) : -1);
+    if (fd >= 0) kclose(fd);
+
+    say("m3.hard.create", klink("/m3_t", "/m3_h"));             /* 0 */
+    say("m3.hard.stat", kstat("/m3_h", &st));                   /* 0 */
+    say("m3.hard.nlink", st.st_nlink);                          /* 2 */
+    say("m3.hard.same.ino",
+        kstat("/m3_t", &st2) == 0 && st2.st_ino == st.st_ino);  /* 1 */
+    say("m3.hard.eexist", klink("/m3_t", "/m3_h"));             /* -17 */
+    say("m3.hard.dir", klink("/m3_d", "/m3_hr"));               /* -13 */
+    say("m3.hard.unlink.one", kunlink("/m3_t"));                /* 0 */
+    say("m3.hard.survives",
+        kstat("/m3_h", &st) == 0 && st.st_nlink == 1 && st.st_size == 12);
+    fd = kopen("/m3_h", 0);
+    long n = fd >= 0 ? kread(fd, buf, 5) : -1;
+    if (fd >= 0) kclose(fd);
+    say("m3.hard.content", n == 5 && buf[0] == 'h' && buf[4] == 'o');
+
+    say("m3.sym.create", ksymlink("/m3_h", "/m3_s"));           /* 0 */
+    say("m3.sym.lstat", klstat("/m3_s", &st));                  /* 0 */
+    say("m3.sym.mode", (st.st_mode & LNXRM_S_IFMT) == LNXRM_S_IFLNK);
+    say("m3.sym.size", st.st_size);                             /* 5 */
+    say("m3.sym.stat.follows",
+        kstat("/m3_s", &st2) == 0 &&
+        (st2.st_mode & LNXRM_S_IFMT) == LNXRM_S_IFREG &&
+        st2.st_ino != st.st_ino && st2.st_size == 12);
+    say("m3.sym.readlink", kreadlink("/m3_s", buf, sizeof(buf))); /* 5 */
+    say("m3.sym.readlink.data",
+        buf[0] == '/' && buf[1] == 'm' && buf[2] == '3' &&
+        buf[3] == '_' && buf[4] == 'h');
+    say("m3.sym.readlink.short", kreadlink("/m3_s", buf, 3));   /* 3 */
+    fd = kopen("/m3_s", 0);
+    n = fd >= 0 ? kread(fd, buf, 5) : -1;
+    if (fd >= 0) kclose(fd);
+    say("m3.sym.open.follows", n == 5 && buf[0] == 'h' && buf[4] == 'o');
+    say("m3.sym.readlink.nonlink", kreadlink("/m3_h", scratch, sizeof(scratch)));
+
+    say("m3.sym.rename", krename("/m3_s", "/m3_s2"));           /* 0 */
+    say("m3.sym.rename.same",
+        kreadlink("/m3_s2", buf, sizeof(buf)) == 5 &&
+        buf[0] == '/' && buf[4] == 'h');
+    say("m3.sym.rename.old", kstat("/m3_s", &st));              /* -2 */
+    say("m3.sym.unlink", kunlink("/m3_s2"));                    /* 0 */
+    say("m3.sym.unlink.keeps.target",
+        kstat("/m3_h", &st) == 0 && st.st_size == 12);
+
+    say("m3.sym.dangling.create", ksymlink("/m3_missing", "/m3_bad"));
+    say("m3.sym.dangling.open", kopen("/m3_bad", 0));           /* -2 */
+    say("m3.sym.dangling.stat", kstat("/m3_bad", &st));         /* -2 */
+    say("m3.sym.dangling.lstat",
+        klstat("/m3_bad", &st) == 0 &&
+        (st.st_mode & LNXRM_S_IFMT) == LNXRM_S_IFLNK);
+
+    say("m3.sym.loop.link1", ksymlink("/m3_l2", "/m3_l1"));     /* 0 */
+    say("m3.sym.loop.link2", ksymlink("/m3_l1", "/m3_l2"));     /* 0 */
+    say("m3.sym.loop", kstat("/m3_l1", &st));                   /* -40 */
+    say("m3.sym.loop.lstat",
+        klstat("/m3_l1", &st) == 0 &&
+        (st.st_mode & LNXRM_S_IFMT) == LNXRM_S_IFLNK);
+
+    say("m3.sym.dir.link", ksymlink("/m3_d", "/m3_dl"));        /* 0 */
+    fd = kopen("/m3_dl/x", 0100 | 2 | 01000);
+    say("m3.sym.dir.create", fd >= 0);
+    if (fd >= 0) kclose(fd);
+    say("m3.sym.dir.stat", kstat("/m3_d/x", &st) == 0 && st.st_size == 0);
+    say("m3.sym.dir.unlink", kunlink("/m3_dl/x"));              /* 0 */
+
+    say("m3.sym.trailing.create", ksymlink("/m3_h", "/m3_s"));   /* 0 */
+    say("m3.sym.file.trailing", kstat("/m3_s/", &st));          /* -20 */
+
+    kunlink("/m3_s");
+    kunlink("/m3_bad");
+    kunlink("/m3_l1");
+    kunlink("/m3_l2");
+    kunlink("/m3_dl");
+    kunlink("/m3_h");
+    krmdir("/m3_d");
+}
+
 /* ---- arch_prctl(56): the TLS door (S3.4) ----
  *
  * Three separate claims, each with its own way of being wrong:
@@ -1560,6 +1674,7 @@ int main(int argc, char **argv)
     t_mmap_file();
     t_stat_time();
     t_pipe();
+    t_links();
 
     /* S3.4 runs LAST on purpose: it sleeps and forks, both of which come
      * back through switch_to(), and it must hand the bases back to 0 so the

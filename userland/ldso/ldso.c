@@ -89,6 +89,11 @@ struct object {
     struct object *group; /* the dlopen root whose closure this object
                            * belongs to; the program for startup objects */
     char soname[PATH_MAX];
+    char rpath[PATH_MAX];       /* DT_RPATH of this object */
+    char runpath[PATH_MAX];     /* DT_RUNPATH of this object */
+    char rpath_chain[PATH_MAX]; /* ancestors' RPATH, nearest first */
+    bool has_rpath;
+    bool has_runpath;
     struct object *dep[MAX_NEEDED];
     int ndep;
     u64 seg_lo[16], seg_hi[16]; /* mapped PT_LOAD spans, for dlclose */
@@ -213,23 +218,100 @@ static void dec(char *dst, u64 v)
     dst[i] = 0;
 }
 
-/* Resolve a DT_NEEDED soname: an absolute name is taken as-is, anything
- * else is looked for beside this loader. */
-static void child_path(char *dst, size_t cap, const char *name)
+/* Join one directory and one name, tolerating a trailing slash in `dir`.
+ * False means "does not fit"; the caller simply tries the next candidate. */
+static bool join_path(char *dst, size_t cap, const char *dir, size_t dlen,
+                      const char *name)
 {
     size_t i = 0;
-    if (name[0] != '/') {
-        const char *p = LIB_DIR;
-        while (*p) {
-            if (i + 1 >= cap) fail("dependency path too long", name);
-            dst[i++] = *p++;
-        }
+    if (!dlen) return false;
+    while (i < dlen) {
+        if (i + 1 >= cap) return false;
+        dst[i] = dir[i];
+        i++;
     }
-    while (*name) {
-        if (i + 1 >= cap) fail("dependency path too long", name);
-        dst[i++] = *name++;
+    if (dst[i - 1] != '/') {
+        if (i + 1 >= cap) return false;
+        dst[i++] = '/';
+    }
+    for (size_t k = 0; name[k]; k++) {
+        if (i + 1 >= cap) return false;
+        dst[i++] = name[k];
     }
     dst[i] = 0;
+    return true;
+}
+
+/* A candidate must exist before it is handed to map_object(), which treats
+ * a failed open as fatal.  The probe is one open/close: the loader runs
+ * once per object, not per syscall. */
+static bool file_exists(const char *path)
+{
+    int fd = kopen(path, 0);
+    if (fd < 0) return false;
+    kclose(fd);
+    return true;
+}
+
+/* Try a colon-separated directory list.  Empty components are skipped:
+ * they would mean the current directory, which this loader never searches. */
+static bool try_path_list(const char *list, const char *name,
+                          char *dst, size_t cap)
+{
+    const char *p = list;
+    while (p && *p) {
+        const char *end = p;
+        while (*end && *end != ':') end++;
+        if (end > p && join_path(dst, cap, p, (size_t)(end - p), name) &&
+            file_exists(dst))
+            return true;
+        p = *end ? end + 1 : end;
+    }
+    return false;
+}
+
+/* Resolve a DT_NEEDED name for `o`:
+ *   1. absolute names are used as-is;
+ *   2. DT_RUNPATH, when present, is the whole search path (RPATH is ignored);
+ *   3. otherwise this object's DT_RPATH, then the ancestors' RPATH chain;
+ *   4. finally the loader's own directory.
+ * RUNPATH is deliberately not inherited: it describes one object's direct
+ * dependencies, while RPATH is part of the loading chain. */
+static bool resolve_child(const struct object *o, const char *name,
+                          char *dst, size_t cap)
+{
+    if (name[0] == '/') {
+        copy_path(dst, cap, name);
+        return true;
+    }
+    if (o->has_runpath && try_path_list(o->runpath, name, dst, cap))
+        return true;
+    if (!o->has_runpath) {
+        if (o->has_rpath && try_path_list(o->rpath, name, dst, cap))
+            return true;
+        if (o->rpath_chain[0] && try_path_list(o->rpath_chain, name, dst, cap))
+            return true;
+    }
+    return try_path_list(LIB_DIR, name, dst, cap);
+}
+
+/* A child loaded through `parent` inherits the parent's RPATH chain.  The
+ * first edge that loads an object decides its chain; a later edge to the
+ * same object does not rewrite it (the object is already mapped). */
+static void inherit_rpath(struct object *child, const struct object *parent)
+{
+    size_t n = 0;
+    if (parent->has_rpath) {
+        for (size_t i = 0; parent->rpath[i] && n + 1 < sizeof child->rpath_chain; i++)
+            child->rpath_chain[n++] = parent->rpath[i];
+    }
+    if (parent->rpath_chain[0]) {
+        if (n && n + 1 < sizeof child->rpath_chain)
+            child->rpath_chain[n++] = ':';
+        for (size_t i = 0; parent->rpath_chain[i] && n + 1 < sizeof child->rpath_chain; i++)
+            child->rpath_chain[n++] = parent->rpath_chain[i];
+    }
+    child->rpath_chain[n] = 0;
 }
 
 /* ---- symbol resolution ----------------------------------------------- */
@@ -495,6 +577,18 @@ static bool resolve(struct object *o, const Elf64_Rela *r,
         }
     }
 
+    /* A protected definition in the referencing object is not preemptible:
+     * bind it to itself even when an earlier global object defines the
+     * same name.  This is the one visibility rule object_lookup() cannot
+     * express, because it only sees one object at a time. */
+    if (s->st_shndx != SHN_UNDEF &&
+        ELF64_ST_VISIBILITY(s->st_other) == STV_PROTECTED) {
+        out->obj = o;
+        out->value = s->st_value;
+        out->tls = ELF64_ST_TYPE(s->st_info) == STT_TLS;
+        return true;
+    }
+
     if (!lookup(name, ver, out)) {
         out->obj = 0;
         out->value = 0;
@@ -730,6 +824,7 @@ static void parse_dynamic(struct object *o)
     u64 verneed = 0, verneednum = 0;
     u64 soname = 0, init = 0, fini = 0, init_array = 0, init_sz = 0;
     u64 fini_array = 0, fini_sz = 0;
+    u64 rpath = 0, runpath = 0;
     bool have_jmprel = false;
 
     o->nneeded = 0;
@@ -770,6 +865,8 @@ static void parse_dynamic(struct object *o)
         case DT_VERNEED:  verneed = o->base + d->d_un.d_ptr; break;
         case DT_VERNEEDNUM: verneednum = d->d_un.d_val; break;
         case DT_SONAME:   soname = d->d_un.d_val; break;
+        case DT_RPATH:    rpath = d->d_un.d_val; break;
+        case DT_RUNPATH:  runpath = d->d_un.d_val; break;
         case DT_INIT:     init = o->base + d->d_un.d_ptr; break;
         case DT_FINI:     fini = o->base + d->d_un.d_ptr; break;
         case DT_INIT_ARRAY:   init_array = o->base + d->d_un.d_ptr; break;
@@ -810,6 +907,22 @@ static void parse_dynamic(struct object *o)
     o->fini_sz = fini_sz;
     if (soname && o->strtab && (!strsz || soname < strsz))
         copy_path(o->soname, sizeof o->soname, o->strtab + soname);
+
+    /* DT_RPATH and DT_RUNPATH are string-table offsets, bounded the same
+     * way as every other dynstr reference.  An object that carries both
+     * keeps both; resolve_child() decides which one applies. */
+    o->has_rpath = false;
+    o->has_runpath = false;
+    o->rpath[0] = 0;
+    o->runpath[0] = 0;
+    if (rpath && o->strtab && (!strsz || rpath < strsz)) {
+        copy_path(o->rpath, sizeof o->rpath, o->strtab + rpath);
+        o->has_rpath = true;
+    }
+    if (runpath && o->strtab && (!strsz || runpath < strsz)) {
+        copy_path(o->runpath, sizeof o->runpath, o->strtab + runpath);
+        o->has_runpath = true;
+    }
 
     /* SYSV nchain is authoritative when present; a GNU-only object gets
      * its count from the chain walk.  Taking the larger of the two keeps a
@@ -943,6 +1056,11 @@ static struct object *map_object(const char *path)
     o->inited = false;
     o->group = 0;
     o->soname[0] = 0;
+    o->rpath[0] = 0;
+    o->runpath[0] = 0;
+    o->rpath_chain[0] = 0;
+    o->has_rpath = false;
+    o->has_runpath = false;
     o->init_fn = o->fini_fn = 0;
     o->init_array = o->init_sz = 0;
     o->fini_array = o->fini_sz = 0;
@@ -969,6 +1087,17 @@ static struct object *map_object(const char *path)
                         LNXRM_MAP_PRIVATE | LNXRM_MAP_FIXED, fd,
                         (long)(p->p_offset & ~(PAGE_SIZE - 1))) < 0)
             fail("cannot map segment", path);
+
+        /* p_memsz > p_filesz is the BSS tail.  The last page is still
+         * file-backed, and the file usually has bytes there (section
+         * headers, section names), so "past EOF reads zero" only covers
+         * the case where the tail starts on a page boundary.  Zero the
+         * tail explicitly; .bss always lives in a writable segment. */
+        if ((p->p_flags & PF_W) && p->p_memsz > p->p_filesz) {
+            u8 *z = (u8 *)(base + p->p_vaddr + p->p_filesz);
+            for (u64 k = 0; k < p->p_memsz - p->p_filesz; k++)
+                z[k] = 0;
+        }
         if (o->nseg == 16) fail("too many loadable segments", path);
         o->seg_lo[o->nseg] = base + s;
         o->seg_hi[o->nseg] = base + e;
@@ -1016,10 +1145,14 @@ static void load_closure(struct object *prog)
                 fail("DT_NEEDED outside dynstr", o->path);
 
             char child[PATH_MAX];
-            child_path(child, sizeof child, o->strtab + off);
+            if (!resolve_child(o, o->strtab + off, child, sizeof child))
+                fail("cannot open", o->strtab + off);
 
             struct object *c = find_object(child);
-            if (!c) c = map_object(child);
+            if (!c) {
+                c = map_object(child);
+                inherit_rpath(c, o);
+            }
             if (!c->group) c->group = prog->group;
 
             bool dup = false;
@@ -1331,7 +1464,11 @@ __attribute__((noinline)) static void *dlopen_body(const char *path, int flags,
     *root_out = 0;
 
     char full[PATH_MAX];
-    child_path(full, sizeof full, path); /* "/lib/" for a bare soname */
+    /* A bare soname resolves through the program's RUNPATH/RPATH and then
+     * the loader's directory.  dlopen() has no caller frame to recover a
+     * per-object search path from, so the program is the scope here. */
+    if (!resolve_child(&g_obj[0], path, full, sizeof full))
+        fail("cannot open", path);
 
     struct object *o = find_object(full);
     if (o) {
@@ -1579,7 +1716,7 @@ long ldso_main(long argc, char **argv, char **envp, const u64 *auxv)
     prog->handle.gen = prog->gen;
     prog->handle.obj = prog;
     prog->group = prog;
-    prog->inited = true; /* crt0, not ld.so, owns the program's init */
+    prog->inited = false; /* ld.so runs the startup constructors below */
 
     find_relro(prog, pph, (int)phnum);
     find_tls(prog, pph, (int)phnum);
@@ -1596,13 +1733,13 @@ long ldso_main(long argc, char **argv, char **envp, const u64 *auxv)
 
     /* The startup graph is the global scope and is permanent: dlopen()
      * of one of these only adds a reference, dlclose() never unmaps it.
-     * Their initializers belong to crt0, not to ld.so. */
+     * Constructors are run below, after every relocation and after the
+     * dlopen vtable exists, so a constructor may itself dlopen(). */
     prog->permanent = true;
     prog->global = true;
     for (int i = 1; i < g_nobj; i++) {
         g_obj[i].permanent = true;
         g_obj[i].global = true;
-        g_obj[i].inited = true;
     }
 
     setup_tls(); /* layout before relocations that encode TLS offsets */
@@ -1617,8 +1754,13 @@ long ldso_main(long argc, char **argv, char **envp, const u64 *auxv)
     for (int i = 0; i < g_nobj; i++) seal_relro(&g_obj[i]);
 
     /* libulib's dlopen/dlsym/dlclose wrappers call through this vtable;
-     * it has to exist before the program's first instruction runs. */
+     * it has to exist before any constructor (or the program) runs. */
     publish_dl_api();
+
+    /* Startup constructors: dependencies before dependents, DT_INIT before
+     * DT_INIT_ARRAY, exactly the dlopen order.  Running the program's own
+     * initializers here is deliberate: crt0 goes straight to main(). */
+    init_group(prog);
 
     return (long)entry;
 }

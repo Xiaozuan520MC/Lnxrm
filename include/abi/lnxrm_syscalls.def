@@ -122,6 +122,19 @@
  * same administrative surface as kbd_get/input_pop.  Arity is one
  * (claim/release/read), two (cmd/write/irq) in the ordinary rdi/rsi
  * positions.
+ *
+ * symlink/link/readlink/lstat took 66..69 (2026-12-05, M3): the two link
+ * creators, the link-target reader and the no-follow stat.  Arity is two
+ * (symlink(target, linkpath), link(oldpath, newpath)), three
+ * (readlink(path, buf, len)) and two (lstat(path, struct lnxrm_stat *)).
+ * symlink's first argument is the LINK'S CONTENT, not a path to resolve --
+ * it is copied verbatim, while linkpath is normalised like every other
+ * namespace argument.  link requires both ends on one mount (EXDEV
+ * otherwise) and never dereferences a final symlink, which is what makes
+ * "a hard link to a symlink" mean the symlink itself.  readlink does not
+ * NUL-terminate and answers EINVAL on a non-link; lstat is stat(45) with
+ * the final component not followed.  None of the four carries a gate:
+ * they create or inspect names, exactly like create/unlink/stat.
  */
 LNXRM_SYS(read, 0)
 LNXRM_SYS(write, 1)
@@ -189,3 +202,7 @@ LNXRM_SYS(ps2_cmd, 62)
 LNXRM_SYS(ps2_write, 63)
 LNXRM_SYS(ps2_read, 64)
 LNXRM_SYS(ps2_irq, 65)
+LNXRM_SYS(symlink, 66)
+LNXRM_SYS(link, 67)
+LNXRM_SYS(readlink, 68)
+LNXRM_SYS(lstat, 69)

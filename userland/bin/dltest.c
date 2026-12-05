@@ -33,6 +33,15 @@ int main(int argc, char **argv)
     check("dltest.api", g != 0);
     check("dltest.global.lookup", dlsym(g, "xputs") != 0);
 
+    /* M2: startup constructors must have run before main, dependency
+     * first (m2deep's constructor sets m2_deep_ctor, m2base counts it). */
+    int *m2ctor = (int *)dlsym(0, "m2_ctor_count");
+    int (*m2call)(void) = (int (*)(void))dlsym(0, "m2_call");
+    int (*m2deep)(void) = (int (*)(void))dlsym(0, "m2_deep_call");
+    check("dltest.m2.startup", m2ctor && *m2ctor == 2);
+    check("dltest.m2.rpath", m2call && m2call() == 10 &&
+                             m2deep && m2deep() == 2);
+
     /* RTLD_LOCAL: the module, its libs4 dependency and both constructors
      * must appear; nothing is visible through the global handle. */
     void *h = dlopen(LIB, LNXRM_RTLD_NOW | LNXRM_RTLD_LOCAL);
@@ -114,6 +123,23 @@ int main(int argc, char **argv)
     add = (int (*)(int, int))dlsym(probe, "dl1_add");
     check("dltest.nodelete.add", add && add(4, 5) == 9);
     dlclose(probe);
+
+    /* M2: RUNPATH resolves a bare soname before /lib.  The /lib decoy of
+     * libm2dir.so returns 1, so 7 proves the /lib/m2 copy was chosen. */
+    void *hd = dlopen("libm2dir.so", LNXRM_RTLD_NOW | LNXRM_RTLD_LOCAL);
+    int (*dirv)(void) = hd ? (int (*)(void))dlsym(hd, "m2_dir_value") : 0;
+    check("dltest.m2.runpath", hd != 0 && dirv != 0 && dirv() == 7);
+    if (hd) dlclose(hd);
+
+    /* M2: base was loaded first as a global object, so alt's own
+     * m2_value() must be interposed by base's 10.  The constructors and
+     * destructors make the array order visible on the console. */
+    void *ha = dlopen("/lib/libm2alt.so", LNXRM_RTLD_NOW | LNXRM_RTLD_LOCAL);
+    int (*altcall)(void) = ha ? (int (*)(void))dlsym(ha, "m2_alt_call") : 0;
+    int (*altstate)(void) = ha ? (int (*)(void))dlsym(ha, "m2_alt_ctor_state") : 0;
+    check("dltest.m2.interpose", altcall != 0 && altcall() == 10);
+    check("dltest.m2.initorder", altstate != 0 && altstate() == 3);
+    if (ha) dlclose(ha);
 
     if (total_ok) {
         xputs("dltest.pass\n");

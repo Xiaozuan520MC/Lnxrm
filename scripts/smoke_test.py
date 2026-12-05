@@ -574,6 +574,53 @@ SYSTEST_TAGS = [
     # is synced (and the volume still usable), before the long tail above
     ("sync returns zero", br"sync\.ret=0"),
     ("sync write landed", br"sync\.wrote=12"),
+    # M3: 硬链接与软链接。ext2 是唯一支持它们的根卷，所以这组判据检查：
+    # 两个名字一个 inode、删一个另一个仍可读；软链接自己的类型/长度、
+    # stat/open 跟随、readlink 原文返回；以及路径解析的三条边界（路径中间
+    # 的目录链接、悬空、循环、file/）。
+    ("m3 dir created", br"m3\.dir\.mkdir=0\b"),
+    ("m3 file written", br"m3\.file\.write=12\b"),
+    ("m3 hard link created", br"m3\.hard\.create=0\b"),
+    ("m3 hard link stat = 0", br"m3\.hard\.stat=0\b"),
+    ("m3 hard link nlink = 2", br"m3\.hard\.nlink=2\b"),
+    ("m3 hard links share one inode", br"m3\.hard\.same\.ino=1\b"),
+    ("m3 hard link onto a name = -EEXIST", br"m3\.hard\.eexist=-17\b"),
+    ("m3 hard link to a directory = -EACCES", br"m3\.hard\.dir=-13\b"),
+    ("m3 hard link unlink one = 0", br"m3\.hard\.unlink\.one=0\b"),
+    ("m3 surviving hard link keeps the inode", br"m3\.hard\.survives=1\b"),
+    ("m3 surviving hard link keeps the bytes", br"m3\.hard\.content=1\b"),
+    ("m3 symlink created", br"m3\.sym\.create=0\b"),
+    ("m3 lstat sees a symlink", br"m3\.sym\.mode=1\b"),
+    ("m3 symlink size is the target length", br"m3\.sym\.size=5\b"),
+    ("m3 stat follows a symlink", br"m3\.sym\.stat\.follows=1\b"),
+    ("m3 readlink length = 5", br"m3\.sym\.readlink=5\b"),
+    ("m3 readlink returns the target", br"m3\.sym\.readlink\.data=1\b"),
+    ("m3 readlink truncates to the caller's buffer",
+     br"m3\.sym\.readlink\.short=3\b"),
+    ("m3 open follows a symlink", br"m3\.sym\.open\.follows=1\b"),
+    ("m3 readlink on a file = -EINVAL", br"m3\.sym\.readlink\.nonlink=-22\b"),
+    ("m3 rename of a symlink = 0", br"m3\.sym\.rename=0\b"),
+    ("m3 rename keeps it a symlink", br"m3\.sym\.rename\.same=1\b"),
+    ("m3 old symlink name is gone", br"m3\.sym\.rename\.old=-2\b"),
+    ("m3 unlink of a symlink = 0", br"m3\.sym\.unlink=0\b"),
+    ("m3 unlinking a link keeps its target",
+     br"m3\.sym\.unlink\.keeps\.target=1\b"),
+    ("m3 dangling link created", br"m3\.sym\.dangling\.create=0\b"),
+    ("m3 dangling link open = -ENOENT", br"m3\.sym\.dangling\.open=-2\b"),
+    ("m3 dangling link stat = -ENOENT", br"m3\.sym\.dangling\.stat=-2\b"),
+    ("m3 dangling link lstat sees the link",
+     br"m3\.sym\.dangling\.lstat=1\b"),
+    ("m3 loop link one created", br"m3\.sym\.loop\.link1=0\b"),
+    ("m3 loop link two created", br"m3\.sym\.loop\.link2=0\b"),
+    ("m3 symlink loop = -ELOOP", br"m3\.sym\.loop=-40\b"),
+    ("m3 lstat does not follow a loop", br"m3\.sym\.loop\.lstat=1\b"),
+    ("m3 directory symlink created", br"m3\.sym\.dir\.link=0\b"),
+    ("m3 directory symlink in mid-path", br"m3\.sym\.dir\.create=1\b"),
+    ("m3 symlinked directory reaches the file", br"m3\.sym\.dir\.stat=1\b"),
+    ("m3 unlink through a directory symlink", br"m3\.sym\.dir\.unlink=0\b"),
+    ("m3 trailing-slash probe link created", br"m3\.sym\.trailing\.create=0\b"),
+    ("m3 link-to-file with a slash = -ENOTDIR",
+     br"m3\.sym\.file\.trailing=-20\b"),
     ("systest.done = 1", br"systest\.done=1"),
 ]
 
@@ -1059,6 +1106,16 @@ def run_shell_steps(report, guest, args):
             guest.wait(SHELL_PROMPT, timeout or args.timeout)
         return guest.region(start)
 
+    def quiet(cmd):
+        """Send a command whose success prints nothing (rm, ln) and only
+        require the prompt back."""
+        if not guest.send(cmd):
+            report.add("shell: send '%s'" % cmd, False, "stdin closed")
+            return
+        m = guest.wait(SHELL_PROMPT, args.timeout)
+        report.add("shell: %s" % cmd, m is not None,
+                   "prompt did not return")
+
     # S2: ext2 stores names byte for byte, so the root file must come back
     # with the case it was written with -- under the old FAT32 root the same
     # step could only ask for 8.3's lower-cased "readme.md".
@@ -1110,7 +1167,38 @@ def run_shell_steps(report, guest, args):
                    b"dltest.errmsg=1" in region and
                    b"dltest.recover=1" in region,
                    "scope or error handling wrong")
+        report.add("dltest M2 startup + RPATH/RUNPATH",
+                   b"dltest.m2.startup=1" in region and
+                   b"dltest.m2.rpath=1" in region and
+                   b"dltest.m2.runpath=1" in region,
+                   "startup init or DT_RPATH/DT_RUNPATH wrong")
+        report.add("dltest M2 interposition + array order",
+                   b"dltest.m2.interpose=1" in region and
+                   b"dltest.m2.initorder=1" in region and
+                   region.find(b"m2.alt.c1") >= 0 and
+                   region.find(b"m2.alt.c2") > region.find(b"m2.alt.c1") and
+                   region.find(b"m2.alt.d2") >= 0 and
+                   region.find(b"m2.alt.d1") > region.find(b"m2.alt.d2"),
+                   "interposition or INIT/FINI_ARRAY order wrong")
     step("cat /README.md", re.escape(README_LINE), "cat /README.md")
+    # M3: /bin/ln from the shell.  The cleanup runs first because every
+    # matrix flavour boots the same disk image -- the second flavour would
+    # otherwise find the names the first one left and ln would answer EEXIST.
+    # Short names on purpose: the 16550 can still lose a byte inside a
+    # command, and a typo in a long path is a silent wrong name (the prompt
+    # returns either way), so the markers stay small.
+    quiet("rm /M3SL")
+    quiet("rm /M3HL")
+    # ln itself says nothing on success, so it goes through quiet(): step()
+    # would wait for the prompt twice when the expected pattern IS the prompt.
+    quiet("ln -s /README.md /M3SL")
+    step("ls", br"M3SL@", "ls marks the symlink with @")
+    step("cat /M3SL", re.escape(README_LINE), "cat follows the symlink")
+    quiet("ln /README.md /M3HL")
+    step("ls", br"M3HL\b", "ls shows the hard link")
+    step("cat /M3HL", re.escape(README_LINE), "cat reads the hard link")
+    quiet("rm /M3SL")
+    quiet("rm /M3HL")
     # T-031 interactive face: a refused kill must SAY so, and an absent
     # pid must say that too (the old build printed nothing on success
     # *or* refusal -- impossible to tell apart).

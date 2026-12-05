@@ -78,8 +78,12 @@ KOBJ     := $(KOBJ_C) $(KOBJ_ASM)
 USER_PROGS := $(notdir $(basename $(wildcard userland/bin/*.c)))
 USER_ELFS  := $(addprefix $(BUILD)/user/,$(USER_PROGS))
 
+M2_LIBS    := $(BUILD)/lib/m2/libm2deep.so $(BUILD)/lib/m2/libm2dir.so
+M2_LIBS_DISK := $(foreach l,$(M2_LIBS),$(l)=/lib/m2/$(notdir $(l)))
 USER_LIBS  := $(BUILD)/lib/ld.so $(BUILD)/lib/libulib.so $(BUILD)/lib/libs4.so \
-              $(BUILD)/lib/libdl1.so
+              $(BUILD)/lib/libdl1.so $(BUILD)/lib/libm2base.so \
+              $(BUILD)/lib/libm2alt.so $(BUILD)/lib/libm2deep.so \
+              $(BUILD)/lib/libm2dir.so $(M2_LIBS)
 
 MOD_PROGS  := $(notdir $(basename $(wildcard userland/mod/*.c)))
 MOD_ELFS   := $(addprefix $(BUILD)/mod/,$(addsuffix .km,$(MOD_PROGS)))
@@ -199,10 +203,12 @@ mod:
 
 install: user mod $(BUILD)/README.md
 	@printf "  INSTALL $(INSTALL_DIR)\n"
-	@mkdir -p $(INSTALL_DIR)/bin $(INSTALL_DIR)/mod $(INSTALL_DIR)/lib
+	@mkdir -p $(INSTALL_DIR)/bin $(INSTALL_DIR)/mod $(INSTALL_DIR)/lib \
+	          $(INSTALL_DIR)/lib/m2
 	@cp -f $(USER_ELFS) $(INSTALL_DIR)/bin/
 	@cp -f $(MOD_ELFS) $(INSTALL_DIR)/mod/
-	@cp -f $(USER_LIBS) $(INSTALL_DIR)/lib/
+	@cp -f $(filter-out $(M2_LIBS),$(USER_LIBS)) $(INSTALL_DIR)/lib/
+	@cp -f $(M2_LIBS) $(INSTALL_DIR)/lib/m2/
 	@cp -f $(BUILD)/README.md $(INSTALL_DIR)/README.md
 
 $(USER_ELFS): $(BUILD)/user/%: userland/bin/%.c userland/lib/ulib.c userland/lib/crt0.S | user
@@ -225,7 +231,9 @@ $(BUILD)/disk.img: Makefile $(BUILD)/README.md $(USER_ELFS) $(USER_LIBS) $(MOD_E
 	    exit 1; }; \
 	done
 	@$(PYTHON3) scripts/pack_img.py $(BUILD) $(BUILD)/README.md $@ \
-	       --user-elfs $(USER_ELFS) --libs $(USER_LIBS) --mods $(MOD_ELFS)
+	       --user-elfs $(USER_ELFS) \
+	       --libs $(filter-out $(M2_LIBS),$(USER_LIBS)) $(M2_LIBS_DISK) \
+	       --mods $(MOD_ELFS)
 
 run: user build/bzImage $(RUN_DEPS)
 	@qemu-system-x86_64 $(KVM) -machine $(MACHINE) -m 256 -smp 2 -cpu qemu64,+smep,+smap \

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-enum vnode_type { V_REG, V_DIR, V_CHR };
+enum vnode_type { V_REG, V_DIR, V_CHR, V_LNK };
 
 struct file;
 
@@ -26,6 +26,9 @@ struct vnode {
     u64 ino;
     u64 dev;
     bool ro;
+    /* Links naming this inode.  ext2 reports i_links_count; FAT32 and the
+     * synthesised nodes answer 1 (0 would read as deleted). */
+    u32 nlink;
 };
 
 struct dirent_out {
@@ -49,6 +52,16 @@ struct fs_ops {
     int (*rmdir)(void *mnt, const char *path);
     int (*rename)(void *mnt, const char *oldpath, const char *newpath);
     u64 (*freespace)(void *mnt);
+    /* M3: symlink-aware path work.  `lookup_nofollow` resolves every
+     * component except the last, so lstat/readlink can name a link itself;
+     * a filesystem with no links (FAT32) leaves it NULL and lookup doubles
+     * for it.  `readlink` copies the target (no NUL) and answers its full
+     * length even when `bufsz` truncated the copy.  `symlink` takes the
+     * target verbatim; `link` never dereferences either final component. */
+    int (*lookup_nofollow)(void *mnt, const char *path, struct vnode *out);
+    int (*readlink)(void *mnt, void *node, char *buf, size_t bufsz);
+    int (*symlink)(void *mnt, const char *target, const char *path);
+    int (*link)(void *mnt, const char *oldpath, const char *newpath);
 };
 
 struct file_ops {
@@ -185,8 +198,12 @@ struct vfs_attr {
     u64 ino;
     u64 dev;
     u64 size;
+    u32 nlink;
 };
 long vfs_stat_path(const char *path, struct vfs_attr *out);
+/* stat without following a symlink in the FINAL component (lstat).  A
+ * filesystem without links answers through its ordinary lookup. */
+long vfs_stat_path_nofollow(const char *path, struct vfs_attr *out);
 
 long sys_read(int fd, void *buf, size_t n);
 long sys_write(int fd, const void *buf, size_t n);
@@ -201,6 +218,15 @@ long sys_rmdir(const char *upath);
  * is a KERNEL string (the dispatcher copied it out of user space), the same
  * convention sys_unlink/sys_rename follow. */
 long sys_stat(const char *path, struct lnxrm_stat *buf);
+/* lstat(69): stat with the final component not followed. */
+long sys_lstat(const char *path, struct lnxrm_stat *buf);
+/* symlink(66)/link(67)/readlink(68).  Paths are KERNEL strings (the
+ * dispatcher copied them); symlink's `target` is the link's content and is
+ * never normalised.  readlink copies into a user buffer and answers the
+ * number of bytes written (never a terminator). */
+long sys_symlink(const char *target, const char *path);
+long sys_link(const char *oldpath, const char *newpath);
+long sys_readlink(const char *path, char *ubuf, size_t len);
 /* C27: make every cached dirty sector durable before returning. */
 long sys_sync(void);
 long sys_rename(const char *uold, const char *unew);

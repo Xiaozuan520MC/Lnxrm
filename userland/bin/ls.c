@@ -41,6 +41,7 @@ int main(int argc, char **argv)
         if (i > 0) putc_(' ');
         xputs(entries[i].d_name);
         if (entries[i].d_type == 4) putc_('/');
+        else if (entries[i].d_type == 10) putc_('@'); /* symlink */
     }
     putc_('\n');
     return 0;

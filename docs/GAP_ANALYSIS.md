@@ -33,9 +33,9 @@
 | 系统调用 / ABI | 3 | 56 个全实现，指针一律 `copy_*_user` → `user_ptr_ok`（写侧先解 COW）；缺 `fstat`、单调钟 |
 | 并发正确性 | 3 | 打印锁/任务表锁/fd 引用计数已就位；C62 已收口（2026-11-13）、**C7 已收口（2026-12-04）**：只读 `fs_ops` 回调不持 FS 锁、变更序列按设计持锁、tick 回写移出 IRQ；C4 与 C10 半修（C10 余合并/取消） |
 | 设备驱动 | 3 | PS/2 键鼠中断驱动、AHCI 中断 + DMA、多盘挂载分流（C49/C51）；**`ide.c` 已删、smoke 切 q35（2026-11-18）**，全仓只剩 AHCI 一条块设备栈；PCI 配置机制半修（C56） |
-| 文件系统 | 3 | **ext2 挂根（S2，完整读/写 + 目录/改名，`e2fsck -n` 为判据）** + FAT32（on-disk redo journal）+ 时间戳 LRU 块缓存 + 簇链步数预算；FAT 边界/挂载批次已收口（C28–C47，见 GAP_ANALYSIS_DONE.md）；ext2 无 journal（靠 `ext2_finish` 失败路径也 flush + 每轮 e2fsck 兜底）、不落 uid/gid |
+| 文件系统 | 3 | **ext2 挂根（S2，完整读/写 + 目录/改名，`e2fsck -n` 为判据）** + **硬链接/软链接（M3，2026-12-05：`link/symlink/readlink/lstat`，fast/slow symlink、循环与悬空检测）** + FAT32（on-disk redo journal）+ 时间戳 LRU 块缓存 + 簇链步数预算；FAT 边界/挂载批次已收口（C28–C47，见 GAP_ANALYSIS_DONE.md）；ext2 无 journal（靠 `ext2_finish` 失败路径也 flush + 每轮 e2fsck 兜底）、不落 uid/gid |
 | 图形 / 显示 | 3 | 帧缓冲控制台 + 双缓冲 `fb_flip` + `CAP_FB`/归属两道门；无图元（暂不作为缺口） |
-| 用户态 | 3 | 20 个 ELF64（init 静态 ET_EXEC + 19 个动态 ET_DYN，`/lib/ld.so` + `/lib/libulib.so` + `/lib/libs4.so`）+ 自带 crt0/迷你 libc，mmap 三件套；**`/mod` ring3 驱动模块已就位（S1b）**；**S3 动态链接与共享库收口（2026-11-25）**：用户态 ldso（ET_DYN + PT_INTERP）、libulib.so、MAP_FIXED 0x10、auxv 6 对（+AT_BASE）；**S3.1 ET_DYN（PIE）+ AT_BASE 收口**：全部 ET_DYN 由内核选基址（elf_place）、AT_BASE 发布解释器 bias、ld.so 经 PT_PHDR 自恢 program bias、Eager 重定位 RELATIVE/GLOB_DAT/JUMP_SLOT/64、sysv hash；20 个 program 全部通过 execve 装载；**S4 递归依赖 + GLOB_DAT 收口（2026-11-29）**：DT_NEEDED BFS 全图加载、STB_LOCAL/HIDDEN 过滤、weak 未定义=0、共享库全局变量重定位实测通过 |
+| 用户态 | 3 | 22 个 ELF64（init 静态 ET_EXEC + 21 个动态 ET_DYN，`/lib/ld.so` + `/lib/libulib.so` + `/lib/libs4.so`）+ 自带 crt0/迷你 libc，mmap 三件套；**`/mod` ring3 驱动模块已就位（S1b）**；**S3 动态链接与共享库收口（2026-11-25）**：用户态 ldso（ET_DYN + PT_INTERP）、libulib.so、MAP_FIXED 0x10、auxv 6 对（+AT_BASE）；**S3.1 ET_DYN（PIE）+ AT_BASE 收口**：全部 ET_DYN 由内核选基址（elf_place）、AT_BASE 发布解释器 bias、ld.so 经 PT_PHDR 自恢 program bias、Eager 重定位 RELATIVE/GLOB_DAT/JUMP_SLOT/64、sysv hash；20 个 program 全部通过 execve 装载；**S4 递归依赖 + GLOB_DAT 收口（2026-11-29）**：DT_NEEDED BFS 全图加载、STB_LOCAL/HIDDEN 过滤、weak 未定义=0、共享库全局变量重定位实测通过 |
 | 安全模型 | 2 | `cred` + 3 能力位 + `setuid` 单向降权；NXE/WP/SMEP/SMAP + **W^X 已收口（2026-11-12）**；无 gid、RLIMIT、文件属主、KASLR、栈保护 |
 | 测试 | 4 | ktest **174/5591 [2 skipped]**（HEAD `3932d1f` 实测；S3.1 `0c14cc6` 加 `t_elf` 三例 + `test_mmap_fixed` 共 4 例，171+，其后提交再增 3 例；**2026-12-04 `make smoke` 实测**）、**全量 `make smoke` 1249/1249**（host 单测 + 默认档 + C68 矩阵；kvm 档本机 SKIP；**2026-12-04 实测**）、`--repeat 2` 连跑 487/487（2026-11-15，本轮未复跑）；**GitHub Actions CI 与唯一的 `make smoke` 已接入（2026-12-04）** |
 | 可观测性 | 3 | 串口日志、分阶段启动、`ps` 内存列、块缓存统计；**loglevel + 崩溃环 + backtrace 已收口（2026-11-15）**；无 `/proc` |
@@ -73,7 +73,7 @@
 | 加固 | IST、KPTI | **`swapgs`+TLS 已落地（S3.4，2026-11-28）**；无故障栈（引导栈 16 KiB 无 guard）、用户页表带完整内核映射（KPTI 未做） | 80 行 / 先量代价 |
 | 抢占 | syscall 全程关中断、内核态不可抢占 | 慢盘 I/O 期间本核无时钟、无抢占（C7 收口后只读路径不再持 FS 锁，变更序列仍会按设计串行化）；长临界区拖住整核 | 1 天+审计 / 1–2 周 |
 | 可观测 | `/proc`、debug syscall、统计计数器 | panic 后已有崩溃环形缓冲 + backtrace 兜底（2026-11-15 收口），但运行期黑盒测试仍只能读串口 | 合计约 400 行 |
-| syscall | `fstat`（描述符侧元数据）、`clock_gettime`（单调钟）、`umask`、`fcntl`/`poll`/`select`（多路等待）、`chmod`/`link` | 路径侧 `stat`(45)、`gettimeofday`(46)、`pipe`(47) 与 `reboot`(48)、`chdir`(49)、`getcwd`(50)、`shm_open`(51)/`shm_unlink`(52)、`dipc_open`(53)/`dipc_recv`(54)/`dipc_send`(55) 已收口，以上仍缺 | 各半天–3 天 |
+| syscall | `fstat`（描述符侧元数据）、`clock_gettime`（单调钟）、`umask`、`fcntl`/`poll`/`select`（多路等待）、`chmod` | 路径侧 `stat`(45)、`gettimeofday`(46)、`pipe`(47) 与 `reboot`(48)、`chdir`(49)、`getcwd`(50)、`shm_open`(51)/`shm_unlink`(52)、`dipc_open`(53)/`dipc_recv`(54)/`dipc_send`(55)、`symlink`(66)/`link`(67)/`readlink`(68)/`lstat`(69) 已收口，以上仍缺 | 各半天–3 天 |
 | syscall | 固定容量 `NR_TASKS 64`/`NR_FDS 16`/`MAX_MOUNTS 4`/缓存 64 槽 | 用满即失败且诊断有限 | 约 1 天 |
 | 存储 | 块请求合并/取消（队列已就位，见 C10 半修）、用户可见 umount | 同 LBA 的连续请求仍各发一趟；内核侧挂载 API 齐但无 syscall | 见 C10 / 约 1 天 |
 

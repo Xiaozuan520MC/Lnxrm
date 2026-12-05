@@ -50,7 +50,7 @@
 | 进程 | `fork/execve/exit/wait4/getpid/getppid/ps` | `kernel/sched/task.c`、`kernel/core/syscall.c` |
 | 信号 | `kill/sigaction/sigprocmask/sigreturn` | `kernel/sched/signal.c` |
 | 内存 | `brk/mmap/munmap/mprotect` | `kernel/core/syscall.c`、`kernel/mm/vma.c` |
-| 文件系统 | `mkdir/unlink/rmdir/rename/stat/sync/mount/umount/chdir/getcwd` | `kernel/fs/vfs.c` + 根 fs 的 `fs_ops` |
+| 文件系统 | `mkdir/unlink/rmdir/rename/stat/lstat/symlink/link/readlink/sync/mount/umount/chdir/getcwd` | `kernel/fs/vfs.c` + 根 fs 的 `fs_ops` |
 | 时间 | `nanosleep/gettimeofday` | `kernel/sched/sched.c`、`kernel/core/rtc.c` |
 | IPC | `pipe/shm_open/shm_unlink/dipc_open/dipc_recv/dipc_send` | `kernel/fs/pipe.c`、`shm.c`、`ipc/dipc.c` |
 | 图形 | `fb_info/fb_clear/fb_fill/fb_char/fb_puts/fb_flip` | `kernel/drivers/framebuffer.c` |

@@ -14,7 +14,12 @@ Replaces the inline shell recipe in the root Makefile.  It does three things:
 
 Usage:
     python3 scripts/pack_img.py <build_dir> <readme> <output.img> \
-        --user-elfs <file>... --libs <file>... --mods <file>...
+        --user-elfs <file>... --libs <file>[=<dest>]... --mods <file>...
+
+A --libs entry may carry an explicit destination, e.g.
+    --libs build/lib/libm2base.so=build/lib/m2/libm2deep.so
+    --libs build/lib/m2/libm2deep.so=/lib/m2/libm2deep.so
+Without `=`, the library is written to /lib/<basename>.
 
 The build_dir is only used to locate mke2fs/debugfs by name (they must be on
 PATH) and to write the throwaway debugfs command script into.
@@ -65,7 +70,16 @@ def main(argv):
 
     if not os.path.isfile(readme):
         die("readme not found: %s" % readme)
-    for f in user_elfs + libs + mods:
+    lib_entries = []
+    for tok in libs:
+        if "=" in tok:
+            src, dest = tok.split("=", 1)
+        else:
+            src, dest = tok, "/lib/" + os.path.basename(tok)
+        if not dest.startswith("/"):
+            die("library destination is not absolute: %s" % dest)
+        lib_entries.append((src, dest))
+    for f in user_elfs + [s for s, _ in lib_entries] + mods:
         if not os.path.isfile(f):
             die("source file not found: %s" % f)
 
@@ -89,8 +103,13 @@ def main(argv):
     for f in user_elfs:
         cmds.append("write %s /bin/%s" % (f, os.path.basename(f)))
     cmds.append("mkdir /lib")
-    for f in libs:
-        cmds.append("write %s /lib/%s" % (f, os.path.basename(f)))
+    lib_dirs = sorted({os.path.dirname(d) for _, d in lib_entries
+                       if os.path.dirname(d) != "/lib"},
+                      key=lambda p: (p.count("/"), p))
+    for d in lib_dirs:
+        cmds.append("mkdir %s" % d)
+    for src, dest in lib_entries:
+        cmds.append("write %s %s" % (src, dest))
     cmds.append("mkdir /mod")
     for f in mods:
         cmds.append("write %s /mod/%s" % (f, os.path.basename(f)))
@@ -104,7 +123,8 @@ def main(argv):
     # ---- 4. verify every expected path has an inode ------------------
     expected = ["/README.md", "/bin", "/lib", "/mod"]
     expected += ["/bin/%s" % os.path.basename(f) for f in user_elfs]
-    expected += ["/lib/%s" % os.path.basename(f) for f in libs]
+    expected += [d for _, d in lib_entries]
+    expected += [d for d in lib_dirs]
     expected += ["/mod/%s" % os.path.basename(f) for f in mods]
 
     missing = []

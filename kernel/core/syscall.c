@@ -523,13 +523,13 @@ long sys_uname(struct lnxrm_utsname *u)
  * "filesystem vocabulary -> st_mode bits", and it is deliberately total:
  * every vnode_type has an arm, so a new type cannot fall through to
  * "regular file" by accident. */
-long sys_stat(const char *path, struct lnxrm_stat *buf)
+static long stat_common(const char *path, struct lnxrm_stat *buf, bool follow)
 {
     struct vfs_attr a;
     struct lnxrm_stat st;
 
     if (!path || !buf) return LNXRM_EFAULT;
-    long err = vfs_stat_path(path, &a);
+    long err = follow ? vfs_stat_path(path, &a) : vfs_stat_path_nofollow(path, &a);
     if (err < 0) return err;
 
     memset(&st, 0, sizeof(st));
@@ -538,8 +538,7 @@ long sys_stat(const char *path, struct lnxrm_stat *buf)
     st.st_size = a.size;
     st.st_blksize = 512;                    /* one sector, what the fs reads */
     st.st_blocks = (a.size + 511) / 512;    /* rounded up, like every df */
-    st.st_nlink = 1;                        /* FAT32 has no hard links
-                                             * (see abi.h) */
+    st.st_nlink = a.nlink;                  /* ext2: real count; FAT32: 1 */
     st.st_uid = 0;                          /* no per-file owner yet: root */
     st.st_gid = 0;
 
@@ -550,6 +549,9 @@ long sys_stat(const char *path, struct lnxrm_stat *buf)
     case V_CHR:
         st.st_mode = LNXRM_S_IFCHR | 0666; /* /dev/console is everyone's */
         break;
+    case V_LNK:
+        st.st_mode = LNXRM_S_IFLNK | 0777; /* symlink(66) creates mode 0777 */
+        break;
     case V_REG:
         st.st_mode = LNXRM_S_IFREG | (a.ro ? 0444 : 0644);
         break;
@@ -557,6 +559,13 @@ long sys_stat(const char *path, struct lnxrm_stat *buf)
     if (copy_to_user(buf, &st, sizeof(st)) < 0) return LNXRM_EFAULT;
     return 0;
 }
+
+long sys_stat(const char *path, struct lnxrm_stat *buf)
+{ return stat_common(path, buf, true); }
+
+/* lstat(69): same numbers, final component not followed. */
+long sys_lstat(const char *path, struct lnxrm_stat *buf)
+{ return stat_common(path, buf, false); }
 
 /* ---- gettimeofday(46): the wall clock ----
  *
@@ -941,6 +950,33 @@ static long h_gettimeofday(struct intr_frame *f, u64 a3)
     return sys_gettimeofday((struct lnxrm_timeval *)f->rdi,
                             (struct lnxrm_timezone *)f->rsi);
 }
+/* 66..69: the M3 link calls.  symlink carries two strings; its first one
+ * is the link's CONTENT, so it is copied (never resolved).  readlink's
+ * buffer is the user address in rsi and `len` in rdx, exactly the shape
+ * read(2) already uses; lstat is stat's frame with a different door. */
+static long h_symlink(struct intr_frame *f, u64 a3)
+{
+    char target[128], path[128];
+    if (copy_user_str(target, f->rdi, sizeof(target)) != 0) return LNXRM_EFAULT;
+    if (copy_user_str(path, f->rsi, sizeof(path)) != 0) return LNXRM_EFAULT;
+    return sys_symlink(target, path);
+}
+static long h_link(struct intr_frame *f, u64 a3)
+{
+    return path2_syscall(f->rdi, f->rsi, sys_link);
+}
+static long h_readlink(struct intr_frame *f, u64 a3)
+{
+    char path[128];
+    if (copy_user_str(path, f->rdi, sizeof(path)) != 0) return LNXRM_EFAULT;
+    return sys_readlink(path, (char *)f->rsi, (size_t)a3);
+}
+static long h_lstat(struct intr_frame *f, u64 a3)
+{
+    char path[128];
+    if (copy_user_str(path, f->rdi, sizeof(path)) != 0) return LNXRM_EFAULT;
+    return sys_lstat(path, (struct lnxrm_stat *)f->rsi);
+}
 static long h_setuid(struct intr_frame *f, u64 a3) { return sys_setuid((u32)f->rdi); }
 /* C27: flush staged bytes to every device */
 static long h_sync(struct intr_frame *f, u64 a3) { return sys_sync(); }
@@ -1300,6 +1336,12 @@ static const struct sysent sysents[LNXRM_SYSCALL_LAST + 1] = {
     [SYS_ps2_write]   = { h_ps2_write,   GATE_ADMIN, "ps2_write" },
     [SYS_ps2_read]    = { h_ps2_read,    GATE_ADMIN, "ps2_read" },
     [SYS_ps2_irq]     = { h_ps2_irq,     GATE_ADMIN, "ps2_irq" },
+    /* 66..69: no gate.  Creating or inspecting a name is the same
+     * administrative surface open/unlink/stat already expose. */
+    [SYS_symlink]     = { h_symlink,     0, NULL },
+    [SYS_link]        = { h_link,        0, NULL },
+    [SYS_readlink]    = { h_readlink,    0, NULL },
+    [SYS_lstat]       = { h_lstat,       0, NULL },
 };
 
 /* Look the row up, refuse what the gates refuse, then run it.  Register

@@ -35,7 +35,7 @@ blk_io_read/write：每设备 io_lock + FIFO 队列
 | `kernel/ipc/dipc.c` | 驱动 IPC 通道 | `sys_dipc_open`、`sys_dipc_send`、`sys_dipc_recv` |
 | `kernel/fs/blk_cache.c` | 块缓存与请求队列入口 | `blk_cache_read/write`、`blk_cache_flush`、`blk_io_read/write` |
 | `kernel/fs/mbr.c` | MBR/GPT 解析 | `mbr_parse`、`gpt_parse`、`mbr_get_partition` |
-| `kernel/fs/ext2/ext2.c` | 挂载、路径、目录记录、`fs_ops` | `ext2_mount`、`ext2_lookup`、`ext2_read/write`、`ext2_create/mkdir/unlink/rmdir/rename` |
+| `kernel/fs/ext2/ext2.c` | 挂载、路径、目录记录、`fs_ops` | `ext2_mount`、`ext2_walk`、`ext2_lookup(_nofollow)`、`ext2_read/write`、`ext2_create/mkdir/unlink/rmdir/rename`、`ext2_symlink/link/readlink` |
 | `kernel/fs/ext2/block/block.c` | 块层、bmap、组位图分配、截断 | `ext2_read_data_block`、`ext2_bmap`、`ext2_block_alloc`、`ext2_truncate_blocks` |
 | `kernel/fs/ext2/inode/inode.c` | inode 表读写与分配 | `ext2_read_inode`、`ext2_write_inode`、`ext2_inode_alloc` |
 | `kernel/fs/fat32/fat32.c` | FAT 挂载、FAT 表、锁 wrapper | `fat_mount`、`fat_set_entry`、`fat32_ops` |
@@ -46,9 +46,9 @@ blk_io_read/write：每设备 io_lock + FIFO 队列
 
 ## 6.3 VFS 对象
 
-- `struct vnode`：类型、大小、`fs_data`（fs 私有）、`ops`、`mnt_data`、`ino/dev/ro`。open 时在栈上创建拷贝；**没有持久 inode 缓存**。
+- `struct vnode`：类型（`V_REG/V_DIR/V_CHR/V_LNK`）、大小、`fs_data`（fs 私有）、`ops`、`mnt_data`、`ino/dev/ro/nlink`。open 时在栈上创建拷贝；**没有持久 inode 缓存**。
 - `struct file`：`ops`、游标 `pos`、`priv`（vnode）、`drv`（无 vnode 的私有对象，如 pipe）、`refcnt`。read/write/getdent/close 是 `file_ops`。
-- `fs_ops`：lookup/getdent/read/write/size/close_node/create/mkdir/unlink/rmdir/rename/freespace。**新增文件系统只需实现这张表**。
+- `fs_ops`：lookup/getdent/read/write/size/close_node/create/mkdir/unlink/rmdir/rename/freespace，外加链接四件套 `lookup_nofollow/readlink/symlink/link`（FAT32 留空 ⇒ `ENOSYS`）。**新增文件系统只需实现这张表**。
 - 路径路由：`fs_for_path` 按最长前缀 + 组件边界选挂载项；`"/"` 不吞 `"/alt"`。跨挂载 rename 返回 `EXDEV`。
 - 挂载：`vfs_try_mount_disk` 逐盘先整盘 ext2/FAT32，再分区表；带 `/bin/init` 的卷进 `/`，其余进 `/mnt`、`/mnt2`……；`mount/umount` 只改命名空间，不释放 priv。
 
@@ -84,6 +84,9 @@ sys_read(fd)
 - 目录 vnode 的 size 恒 0；目录的 `O_APPEND` 不会追加。
 - 权限位来自 inode mode；`0222` 为 0 的文件是只读。
 - 没有 journal：靠每次回调落盘 + `ext2_finish` + 每轮 `e2fsck -n` 兜底。
+- 硬链接：`link()` 先 `ext2_dir_add` 再 `++i_links_count`（Linux ext2 顺序）；`unlink` 只在计数归零时 truncate + free。`st_nlink` 因此是真实计数，`e2fsck` 用它对照目录项数。
+- 软链接：独立 inode，mode `S_IFLNK|0777`、目录项 `FT_SYMLINK(7)`；目标 ≤60 字节存 `i_block[]`（`i_blocks==0`，fast），更长存一个数据块（slow）。两种都读，创建按长度选。
+- 路径解析只有一个入口 `ext2_walk(path, follow_last)`：逐组件读 inode 判类型，遇软链接把目标拼回路径并从卷根重走（深度 8 → `ELOOP`，路径 512/目标 255 → `ENAMETOOLONG`）。`lookup` 跟随最后一项；`lookup_nofollow` 不跟；`unlink/rmdir/rename/link` 的最后一项天然不跟。绝对目标在**本卷根**解析，不跨 mount。
 
 ## 6.7 FAT32 的关键规则
 

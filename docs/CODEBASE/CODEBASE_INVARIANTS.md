@@ -35,6 +35,8 @@
 - **运行队列尾插 FIFO/RR。** `enqueue_on` 追尾、`pick_next` 取头且在 `runq_lock` 内；重排 current 走 `runqueue_add_local()`。
 - **`sched_wake_task` 不得持 `runq_lock` 调 `runqueue_add`。** 唤醒一律锁外。
 - **信号只在 iretq 前的 ring-3 守卫处投递，一次一帧。** `current->tf` 只发布 ring-3 帧；restorer 页是唯一 `exec=true` 的用户页。
+- **启动构造函数由 ld.so 在返回程序入口前运行。** 依赖先、`DT_INIT` 先于 `DT_INIT_ARRAY` 正序；`dlclose` 反序（依赖者先、`FINI_ARRAY` 逆序后 `DT_FINI`）。crt0 只负责 `main`，不碰构造/析构。
+- **dlopen 映射的 BSS 尾必须显式清零。** 最后一页仍是文件映射，`p_filesz` 之后可能是节头/节名；"越过 EOF 读零"只覆盖尾页整页在 EOF 之后的情况。
 - **改 `struct task` 必须全量重编。** `cpu_info` 按值内嵌 `runq_head`。
 
 ## 10.5 文件系统与块层
@@ -44,6 +46,8 @@
 - **路径路由只认最长前缀 + 组件边界；`ops`/`priv` 成对取自它。** `vfs_umount` 只改命名空间，不 free priv；`/` 不可被覆盖或弹出。
 - **`vfs_close_file` 只减真有的引用。** `blk_register` 满槽大声拒绝且表不变。
 - **ext2 是 `e2fsck -n` 的。** 位图/描述符/超级块三处计数同一次改；目录 `rec_len` 链恒落块尾；每个变更回调以 `ext2_finish()` 收尾（失败路径也走）。
+- **链接名与 inode 计数同生共死。** 硬链接的 `i_links_count` 必须等于指向该 inode 的目录项数（目录另计 "." 与子目录的 ".."）；软链接是独立 inode（`S_IFLNK`、`FT_SYMLINK`），fast/slow 两种形态的 `i_blocks` 必须与 `i_size` 相符。
+- **路径解析的唯一入口是 `ext2_walk()`。** 任何新的按路径操作都必须经过它（或 `ext2_split_path` + `ext2_resolve_dir`），否则路径中间/末尾的软链接语义会分叉；`lookup_nofollow` 是唯一的"最后一项不跟随"出口。
 - **FAT journal 的 COMMIT 是唯一提交点。** apply 失败必须保留 COMMIT；失败路径也必须 commit。
 - **shm 两条线一扇门。** 表项 file 引用只由 `shm_unlink` 放；`close_node` 恒在其后并无条件释放；`shm_unlink` 锁内摘表 → 解锁 → close。
 - **dipc 同一扇门。** `dipc_destroy` 只摘表 + 解锁后放引用；`dipc_close_node` 先 `pmm_free(ring_pa)` 再 `kfree`；wake 恒在锁外且先取 `next`；`EFAULT` 不消耗数据。

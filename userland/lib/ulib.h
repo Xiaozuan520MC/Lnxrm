@@ -183,12 +183,27 @@ static inline long krmdir(const char *path)
 static inline long krename(const char *oldpath, const char *newpath)
 { return sys_call3(SYS_rename, (long)oldpath, (long)newpath, 0); }
 
+/* M3: names with more than one reference.  `target` is the symlink's
+ * content, not a path this process resolves. */
+static inline long ksymlink(const char *target, const char *path)
+{ return syscall2(SYS_symlink, (long)target, (long)path); }
+static inline long klink(const char *oldpath, const char *newpath)
+{ return syscall2(SYS_link, (long)oldpath, (long)newpath); }
+/* readlink: returns the bytes copied, no terminator; EINVAL when `path`
+ * is not a symlink. */
+static inline long kreadlink(const char *path, char *buf, size_t n)
+{ return sys_call3(SYS_readlink, (long)path, (long)buf, n); }
+
 /* stat 45: a file's metadata without opening it -- st_mode tells type and
  * (as far as this filesystem stores them) permissions, st_ino is stable
  * for the file, st_size is the length it has RIGHT NOW (not the one an
  * open had at the time).  Kernel struct, same bytes ring 0 fills. */
 static inline long kstat(const char *path, struct lnxrm_stat *st)
 { return syscall2(SYS_stat, (long)path, (long)st); }
+
+/* lstat: stat without following a symlink in the last component. */
+static inline long klstat(const char *path, struct lnxrm_stat *st)
+{ return syscall2(SYS_lstat, (long)path, (long)st); }
 
 /* gettimeofday 46: seconds since 1970-01-01 UTC plus microseconds.
  * `tz` may be NULL (the normal case) -- the kernel writes zeros there

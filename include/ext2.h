@@ -39,12 +39,23 @@
 #define EXT2_FT_REG     1
 #define EXT2_FT_DIR     2
 #define EXT2_FT_CHR     3
+#define EXT2_FT_SYMLINK 7
 
 /* i_mode type bits (the high nibble of st_mode's S_IFMT). */
 #define EXT2_S_IFMT   0xF000
 #define EXT2_S_IFREG  0x8000
 #define EXT2_S_IFDIR  0x4000
 #define EXT2_S_IFCHR  0x2000
+#define EXT2_S_IFLNK  0xA000
+
+/* M3 symlink bounds.  A target up to EXT2_SYMLINK_FAST bytes lives in i_block[15]
+ * (60 bytes); anything longer takes a data block.  The walker caps a
+ * target it will expand and the path built from it, so a link can never
+ * make path resolution run off a fixed buffer. */
+#define EXT2_SYMLINK_FAST   60
+#define EXT2_SYMLINK_MAX    255
+#define EXT2_PATH_MAX       512
+#define EXT2_SYMLINK_DEPTH  8
 
 /* The root directory's inode number -- inode 1 is the bad-blocks record and
  * inode 2 is defined to be the root on every ext2 volume. */

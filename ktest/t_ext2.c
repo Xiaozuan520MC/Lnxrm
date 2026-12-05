@@ -228,6 +228,43 @@ static int env_read_all(struct ext2_env *e, const char *path, void *buf, size_t 
     return rc;
 }
 
+/* lookup() that stops at the final component (a symlink stays a link). */
+static void *env_lookup_nofollow(struct ext2_env *e, const char *path,
+                                 struct vnode *out)
+{
+    memset(out, 0, sizeof(*out));
+    int rc = ext2_ops.lookup_nofollow(e->fs, path, out);
+    if (rc != 0) {
+        (void)ktest_check(rc == 0, __FILE__, __LINE__, path);
+        memset(out, 0, sizeof(*out));
+        return NULL;
+    }
+    return out->fs_data;
+}
+
+/* The inode behind a name WITHOUT following a final symlink -- the number
+ * a link's own record carries, which env_ino() (follow) would miss. */
+static u32 env_ino_nofollow(struct ext2_env *e, const char *path)
+{
+    struct vnode vn;
+    void *node = env_lookup_nofollow(e, path, &vn);
+    if (!node) return 0;
+    u32 ino = (u32)vn.ino;
+    ext2_ops.close_node(e->fs, node);
+    return ino;
+}
+
+/* readlink() against the link itself; a non-link answers EINVAL. */
+static int env_readlink(struct ext2_env *e, const char *path, char *buf, size_t n)
+{
+    struct vnode vn;
+    void *node = env_lookup_nofollow(e, path, &vn);
+    if (!node) return LNXRM_ENOENT;
+    int rc = ext2_ops.readlink(e->fs, node, buf, n);
+    ext2_ops.close_node(e->fs, node);
+    return rc;
+}
+
 /* ---- case 1: the mount and the object it answers for ------------------- */
 
 /* The numbers ext2_mount() read out of the superblock, and the root vnode:
@@ -906,8 +943,187 @@ static void test_ext2_rename(void)
     env_close(&e);
 }
 
+/* ---- case 6: hard links ------------------------------------------------ *
+ * M3's first half.  Two names, one inode: link() adds the name and steps
+ * i_links_count, unlink() drops the name and only frees the inode when the
+ * count reaches zero -- the path e2fsck checks.  A directory is not a
+ * linkable object, and a missing source or an existing destination must
+ * leave the volume untouched. */
+static void test_ext2_hard_links(void)
+{
+    struct ext2_env e;
+    if (!env_open(&e)) return;
+    struct ext2_mount *fs = e.fs;
+    struct ext2_inode in;
+    struct ext2_dirent de;
+    char buf[16];
+
+    K_EXPECT_EQ(env_make_file(&e, "hl_a", "hello", 5), 5);
+    u32 A = env_ino(&e, "hl_a");
+    K_EXPECT(A > EXT2_ROOT_INO);
+
+    K_EXPECT_EQ(ext2_ops.link(fs, "hl_a", "hl_b"), 0);
+    K_EXPECT_EQ(env_ino(&e, "hl_b"), A);
+    K_EXPECT_EQ(env_inode(&e, A, &in), 0);
+    K_EXPECT_EQ(in.i_links_count, 2);
+    K_EXPECT_EQ(env_find_raw(&e, EXT2_ROOT_INO, "hl_b", 4, &de), 0);
+    K_EXPECT_EQ(de.file_type, EXT2_FT_REG);
+
+    K_EXPECT_EQ(ext2_ops.link(fs, "hl_a", "hl_b"), LNXRM_EEXIST);
+    K_EXPECT_EQ(ext2_ops.link(fs, "hl_a", "hl_a"), LNXRM_EEXIST);
+    K_EXPECT_EQ(ext2_ops.link(fs, "hl_nope", "hl_c"), LNXRM_ENOENT);
+
+    /* The name goes, the inode does not. */
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "hl_a"), 0);
+    K_EXPECT_EQ(env_ino(&e, "hl_b"), A);
+    K_EXPECT_EQ(env_inode(&e, A, &in), 0);
+    K_EXPECT_EQ(in.i_links_count, 1);
+    K_EXPECT_EQ(env_read_all(&e, "hl_b", buf, sizeof(buf)), 5);
+    K_EXPECT(memcmp(buf, "hello", 5) == 0);
+
+    /* Last name: blocks and inode go, counters return. */
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "hl_b"), 0);
+    K_EXPECT_EQ(env_lookup_rc(&e, "hl_b"), LNXRM_ENOENT);
+    K_EXPECT_EQ(fs->free_inodes, FORGED_INODES);
+    K_EXPECT_EQ(ext2_ops.freespace(fs), (u64)FORGED_BLOCKS * 4096);
+
+    /* A directory is not linkable, and "." is not a name to create. */
+    K_EXPECT_EQ(ext2_ops.mkdir(fs, "hl_d"), 0);
+    K_EXPECT_EQ(ext2_ops.link(fs, "hl_d", "hl_e"), LNXRM_EACCES);
+    K_EXPECT_EQ(ext2_ops.link(fs, "hl_d/.", "hl_e"), LNXRM_EINVAL);
+    K_EXPECT_EQ(env_lookup_rc(&e, "hl_e"), LNXRM_ENOENT);
+    K_EXPECT_EQ(ext2_ops.rmdir(fs, "hl_d"), 0);
+
+    env_close(&e);
+}
+
+/* ---- case 7: symlinks -------------------------------------------------- *
+ * M3's second half.  Both on-disk shapes are written and read back: a
+ * short target inside i_block[] (i_blocks == 0) and a 61-byte one in a
+ * data block.  lookup() follows the last component, lookup_nofollow()
+ * does not, and readlink reports the bytes without a terminator.  The path
+ * cases are the ones a naive "resolve one name" misses: a link in the
+ * MIDDLE of a path, a dangling link (ENOENT on the target, not the link),
+ * a loop (ELOOP), and "link-to-file/" (ENOTDIR). */
+static void test_ext2_symlinks(void)
+{
+    struct ext2_env e;
+    if (!env_open(&e)) return;
+    struct ext2_mount *fs = e.fs;
+    struct ext2_inode in;
+    struct ext2_dirent de;
+    struct vnode vn;
+    char buf[300];
+    char long_name[80];
+
+    K_EXPECT_EQ(env_make_file(&e, "sl_t", "body", 4), 4);
+    u32 T = env_ino(&e, "sl_t");
+
+    /* fast shape: the target lives in the inode itself */
+    K_EXPECT_EQ(ext2_ops.symlink(fs, "sl_t", "sl_s"), 0);
+    u32 S = env_ino_nofollow(&e, "sl_s");
+    K_EXPECT(S > EXT2_ROOT_INO);
+    K_EXPECT_EQ(env_inode(&e, S, &in), 0);
+    K_EXPECT_EQ(in.i_mode & EXT2_S_IFMT, EXT2_S_IFLNK);
+    K_EXPECT_EQ(in.i_size, 4);
+    K_EXPECT_EQ(in.i_blocks, 0);
+    K_EXPECT(memcmp(in.i_block, "sl_t", 4) == 0);
+    K_EXPECT_EQ(env_find_raw(&e, EXT2_ROOT_INO, "sl_s", 4, &de), 0);
+    K_EXPECT_EQ(de.file_type, EXT2_FT_SYMLINK);
+
+    memset(&vn, 0, sizeof(vn));
+    K_EXPECT_EQ(ext2_ops.lookup(fs, "sl_s", &vn), 0);
+    K_EXPECT_EQ(vn.type, V_REG);
+    K_EXPECT_EQ(vn.ino, T);
+    if (vn.fs_data) ext2_ops.close_node(fs, vn.fs_data);
+
+    memset(&vn, 0, sizeof(vn));
+    K_EXPECT_EQ(ext2_ops.lookup_nofollow(fs, "sl_s", &vn), 0);
+    K_EXPECT_EQ(vn.type, V_LNK);
+    K_EXPECT_EQ(vn.ino, S);
+    K_EXPECT_EQ(vn.size, 4);
+    if (vn.fs_data) ext2_ops.close_node(fs, vn.fs_data);
+
+    K_EXPECT_EQ(env_readlink(&e, "sl_s", buf, sizeof(buf)), 4);
+    K_EXPECT(memcmp(buf, "sl_t", 4) == 0);
+    K_EXPECT_EQ(env_readlink(&e, "sl_s", buf, 2), 2);
+    K_EXPECT(memcmp(buf, "sl", 2) == 0);
+    K_EXPECT_EQ(env_readlink(&e, "sl_t", buf, sizeof(buf)), LNXRM_EINVAL);
+    K_EXPECT_EQ(ext2_ops.symlink(fs, "x", "sl_s"), LNXRM_EEXIST);
+
+    /* slow shape: 61 bytes do not fit i_block[], so a block is charged */
+    for (int i = 0; i < 61; i++) long_name[i] = (char)('a' + (i % 26));
+    long_name[61] = 0;
+    K_EXPECT_EQ(env_make_file(&e, long_name, "L", 1), 1);
+    u32 LN = env_ino(&e, long_name);
+    K_EXPECT_EQ(ext2_ops.symlink(fs, long_name, "sl_l"), 0);
+    u32 L = env_ino_nofollow(&e, "sl_l");
+    K_EXPECT_EQ(env_inode(&e, L, &in), 0);
+    K_EXPECT_EQ(in.i_size, 61);
+    K_EXPECT_EQ(in.i_blocks, (u32)(fs->block_size / 512));
+    K_EXPECT_EQ(env_readlink(&e, "sl_l", buf, sizeof(buf)), 61);
+    K_EXPECT(memcmp(buf, long_name, 61) == 0);
+    K_EXPECT_EQ(env_ino(&e, "sl_l"), LN); /* lookup follows to the target */
+
+    /* Deleting the link never touches the target. */
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "sl_s"), 0);
+    K_EXPECT_EQ(env_ino(&e, "sl_t"), T);
+    K_EXPECT_EQ(env_read_all(&e, "sl_t", buf, sizeof(buf)), 4);
+
+    /* Dangling: stat fails on the target, lstat sees the link. */
+    K_EXPECT_EQ(ext2_ops.symlink(fs, "sl_missing", "sl_d"), 0);
+    K_EXPECT_EQ(env_lookup_rc(&e, "sl_d"), LNXRM_ENOENT);
+    memset(&vn, 0, sizeof(vn));
+    K_EXPECT_EQ(ext2_ops.lookup_nofollow(fs, "sl_d", &vn), 0);
+    K_EXPECT_EQ(vn.type, V_LNK);
+    if (vn.fs_data) ext2_ops.close_node(fs, vn.fs_data);
+    K_EXPECT_EQ(env_readlink(&e, "sl_d", buf, sizeof(buf)), 10);
+    K_EXPECT(memcmp(buf, "sl_missing", 10) == 0);
+
+    /* A loop stops at the depth bound. */
+    K_EXPECT_EQ(ext2_ops.symlink(fs, "sl_y", "sl_x"), 0);
+    K_EXPECT_EQ(ext2_ops.symlink(fs, "sl_x", "sl_y"), 0);
+    K_EXPECT_EQ(env_lookup_rc(&e, "sl_x"), LNXRM_ELOOP);
+
+    /* A link in the MIDDLE of a path is followed. */
+    K_EXPECT_EQ(ext2_ops.mkdir(fs, "sl_dd"), 0);
+    K_EXPECT_EQ(ext2_ops.symlink(fs, "sl_dd", "sl_dl"), 0);
+    K_EXPECT_EQ(env_make_file(&e, "sl_dl/z", "z", 1), 1);
+    K_EXPECT_EQ(env_ino(&e, "sl_dd/z"), env_ino(&e, "sl_dl/z"));
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "sl_dd/z"), 0);
+
+    /* "link-to-file/" asks for a directory and must not resolve. */
+    K_EXPECT_EQ(ext2_ops.symlink(fs, "sl_t", "sl_f"), 0);
+    K_EXPECT_EQ(env_lookup_rc(&e, "sl_f/"), LNXRM_ENOTDIR);
+
+    /* A hard link to a symlink names the symlink itself. */
+    K_EXPECT_EQ(ext2_ops.link(fs, "sl_f", "sl_f2"), 0);
+    K_EXPECT_EQ(env_readlink(&e, "sl_f2", buf, sizeof(buf)), 4);
+    K_EXPECT(memcmp(buf, "sl_t", 4) == 0);
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "sl_f"), 0);
+    K_EXPECT_EQ(env_readlink(&e, "sl_f2", buf, sizeof(buf)), 4);
+
+    /* Cleanup, then the numbers the forge wrote. */
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "sl_f2"), 0);
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "sl_dl"), 0);
+    K_EXPECT_EQ(ext2_ops.rmdir(fs, "sl_dd"), 0);
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "sl_l"), 0);
+    K_EXPECT_EQ(ext2_ops.unlink(fs, long_name), 0);
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "sl_d"), 0);
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "sl_x"), 0);
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "sl_y"), 0);
+    K_EXPECT_EQ(ext2_ops.unlink(fs, "sl_t"), 0);
+    K_EXPECT_EQ(env_lookup_rc(&e, "sl_t"), LNXRM_ENOENT);
+    K_EXPECT_EQ(fs->free_inodes, FORGED_INODES);
+    K_EXPECT_EQ(ext2_ops.freespace(fs), (u64)FORGED_BLOCKS * 4096);
+
+    env_close(&e);
+}
+
 KTEST("ext2", KTEST_LATE, test_ext2_mount_and_root);
 KTEST("ext2", KTEST_LATE, test_ext2_block_io);
 KTEST("ext2", KTEST_LATE, test_ext2_file_read_write);
 KTEST("ext2", KTEST_LATE, test_ext2_directory_ops);
 KTEST("ext2", KTEST_LATE, test_ext2_rename);
+KTEST("ext2", KTEST_LATE, test_ext2_hard_links);
+KTEST("ext2", KTEST_LATE, test_ext2_symlinks);

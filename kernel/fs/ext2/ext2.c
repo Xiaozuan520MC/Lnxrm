@@ -109,6 +109,7 @@ static u8 dt_of_ft(u8 ft)
 {
     if (ft == EXT2_FT_DIR) return 4;
     if (ft == EXT2_FT_CHR) return 3;
+    if (ft == EXT2_FT_SYMLINK) return 10; /* DT_LNK */
     return 8;
 }
 
@@ -116,6 +117,7 @@ static u8 ft_of_mode(u16 mode)
 {
     if ((mode & EXT2_S_IFMT) == EXT2_S_IFDIR) return EXT2_FT_DIR;
     if ((mode & EXT2_S_IFMT) == EXT2_S_IFCHR) return EXT2_FT_CHR;
+    if ((mode & EXT2_S_IFMT) == EXT2_S_IFLNK) return EXT2_FT_SYMLINK;
     return EXT2_FT_REG;
 }
 
@@ -722,11 +724,13 @@ static int ext2_fill_vnode(struct ext2_mount *fs, u32 ino, struct vnode *out)
     struct ext2_node *n = (struct ext2_node *)kmalloc(sizeof(*n));
     if (!n) return LNXRM_ENOMEM;
     n->ino = ino;
-    n->is_dir = (in.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+    u16 fmt = in.i_mode & EXT2_S_IFMT;
+    n->is_dir = fmt == EXT2_S_IFDIR;
 
-    out->type = n->is_dir ? V_DIR : V_REG;
+    out->type = n->is_dir ? V_DIR : (fmt == EXT2_S_IFLNK ? V_LNK : V_REG);
     out->size = n->is_dir ? 0 : in.i_size;
     out->ino = ino;
+    out->nlink = in.i_links_count;
     /* st_mode's permission bits come from the file's own mode: a 0444 file
      * on an ext2 volume really is read-only, which FAT32's ATTR_READONLY
      * used to be the only way to express. */
@@ -737,41 +741,210 @@ static int ext2_fill_vnode(struct ext2_mount *fs, u32 ino, struct vnode *out)
     return 0;
 }
 
-/* Walk `path` as a chain of directories, returning its inode.  "" is the
- * mount root; a component that is not a directory is ENOTDIR. */
-static int ext2_resolve_dir(struct ext2_mount *fs, const char *path, u32 *ino)
+/* Copy a symlink's target into `buf`, at most `cap` bytes, and report its
+ * real length in *out_len.  ext2 has two on-disk shapes: a short target
+ * lives in the inode's own i_block[] (i_blocks == 0), a longer one in a
+ * data block.  A "fast" record claiming more than 60 bytes is corrupt --
+ * a slow link always accounts its block -- so that is EIO, not a read. */
+static int ext2_symlink_target(struct ext2_mount *fs, const struct ext2_inode *in,
+                               char *buf, size_t cap, u32 *out_len)
 {
-    while (*path == '/') path++;
-    u32 cur = EXT2_ROOT_INO;
+    if ((in->i_mode & EXT2_S_IFMT) != EXT2_S_IFLNK) return LNXRM_EINVAL;
+    u32 len = in->i_size;
+    size_t n = len < cap ? len : cap;
+    *out_len = len;
 
-    const char *p = path;
+    if (in->i_blocks == 0) {
+        if (len > EXT2_SYMLINK_FAST) return LNXRM_EIO;
+        memcpy(buf, in->i_block, n);
+        return 0;
+    }
+
+    u32 bs = fs->block_size;
+    u8 *tmp = (u8 *)kmalloc(bs);
+    if (!tmp) return LNXRM_ENOMEM;
+    size_t done = 0;
+    int rc = 0;
+    while (done < n) {
+        u32 lblk = (u32)(done / bs);
+        u32 boff = (u32)(done % bs);
+        size_t chunk = bs - boff;
+        if (chunk > n - done) chunk = n - done;
+        u32 pblk = 0;
+        rc = ext2_bmap(fs, in, lblk, &pblk);
+        if (rc) break;
+        if (!pblk) {
+            memset(buf + done, 0, chunk);
+        } else {
+            rc = ext2_read_data_block(fs, pblk, tmp);
+            if (rc) break;
+            memcpy(buf + done, tmp + boff, chunk);
+        }
+        done += chunk;
+    }
+    kfree(tmp);
+    return rc;
+}
+
+/* Is the rest of the path nothing but separators? */
+static bool ext2_path_rest_is_slash(const char *p)
+{
     while (*p) {
+        if (*p != '/') return false;
+        p++;
+    }
+    return true;
+}
+
+/* Resolve `path` to an inode, following symlinks in every component before
+ * the last and -- when follow_last is set -- in the last one too.  This is
+ * the one path walker: lookup, resolve_dir, lstat and readlink all call it,
+ * so "what does a link mean here" has a single answer.
+ *
+ * A symlink restarts the walk from the volume root with its target spliced
+ * in place: an absolute target replaces the path, a relative one is joined
+ * to the directory that holds the link (the `prefix` built on the way
+ * down).  Restarts are iterative rather than recursive -- the kernel stack
+ * is 32 KiB and a chain of eight links must not eat it.  Every splice is
+ * bounded by EXT2_PATH_MAX, and a target by EXT2_SYMLINK_MAX, so no link
+ * can make resolution run off a fixed buffer. */
+static int ext2_walk(struct ext2_mount *fs, const char *path, bool follow_last,
+                     u32 *out)
+{
+    char work[EXT2_PATH_MAX];
+    char next[EXT2_PATH_MAX];
+    char prefix[EXT2_PATH_MAX];
+    char target[EXT2_SYMLINK_MAX + 1];
+    unsigned depth = 0;
+
+    size_t plen = strlen(path);
+    size_t skip = 0;
+    while (skip < plen && path[skip] == '/') skip++;
+    if (plen - skip + 2 > sizeof(work)) return LNXRM_ENAMETOOLONG;
+    work[0] = '/';
+    memcpy(work + 1, path + skip, plen - skip + 1);
+
+restart:;
+    u32 cur = EXT2_ROOT_INO;
+    /* `prefix` is the resolved directory holding the component under
+     * examination; a relative symlink target is joined to it. */
+    size_t pi = 1;
+    prefix[0] = '/';
+    prefix[1] = 0;
+
+    const char *p = work;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+
         const char *e = p;
         while (*e && *e != '/') e++;
         u32 nlen = (u32)(e - p);
-        if (nlen) {
-            if (nlen > 255) return LNXRM_ENAMETOOLONG;
-            u32 next;
-            u8 ft;
-            int rc = ext2_dir_find(fs, cur, p, nlen, &next, &ft, NULL);
+        if (nlen > 255) return LNXRM_ENAMETOOLONG;
+
+        bool has_slash = (*e == '/');
+        bool final = has_slash ? ext2_path_rest_is_slash(e) : true;
+        bool trailing = final && has_slash;
+
+        if (nlen == 1 && p[0] == '.') { p = e; continue; }
+
+        if (nlen == 2 && p[0] == '.' && p[1] == '.') {
+            u32 parent = 0;
+            int rc = ext2_dir_find(fs, cur, "..", 2, &parent, NULL, NULL);
             if (rc) return rc;
-            if (ft == EXT2_FT_UNKNOWN) {
-                /* A tool that left the type byte empty must not make a real
-                 * directory unopenable: the inode's own mode is the answer. */
-                struct ext2_inode child;
-                rc = ext2_read_inode(fs, next, &child);
-                if (rc) return rc;
-                if ((child.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR)
-                    return LNXRM_ENOTDIR;
-            } else if (ft != EXT2_FT_DIR) {
-                return LNXRM_ENOTDIR;
+            cur = parent;
+            size_t k = pi;
+            while (k > 1 && prefix[k - 1] != '/') k--;
+            if (k > 1) {
+                prefix[k - 1] = 0;
+                pi = k - 1;
+            } else {
+                pi = 1;
+                prefix[1] = 0;
             }
-            cur = next;
+            p = e;
+            continue;
         }
+
+        u32 child = 0;
+        int rc = ext2_dir_find(fs, cur, p, nlen, &child, NULL, NULL);
+        if (rc) return rc;
+
+        /* The inode's own mode is authoritative: a tool that left the
+         * directory entry's type byte empty must not turn a real link or
+         * directory into a plain file. */
+        struct ext2_inode cin;
+        rc = ext2_read_inode(fs, child, &cin);
+        if (rc) return rc;
+        u16 fmt = cin.i_mode & EXT2_S_IFMT;
+
+        if (fmt == EXT2_S_IFLNK && (follow_last || !final)) {
+            if (++depth > EXT2_SYMLINK_DEPTH) return LNXRM_ELOOP;
+            u32 tlen = 0;
+            rc = ext2_symlink_target(fs, &cin, target, sizeof(target), &tlen);
+            if (rc) return rc;
+            if (tlen > EXT2_SYMLINK_MAX) return LNXRM_ENAMETOOLONG;
+            if (!tlen) return LNXRM_ENOENT; /* empty target names nothing */
+
+            size_t nl = 0;
+            if (target[0] != '/') {
+                memcpy(next, prefix, pi);
+                nl = pi;
+                if (pi > 1) next[nl++] = '/';
+            }
+            if (nl + tlen + 1 > sizeof(next)) return LNXRM_ENAMETOOLONG;
+            memcpy(next + nl, target, tlen);
+            nl += tlen;
+            if (!final || trailing) {
+                /* The link is followed but what came after it (a trailing
+                 * slash, or the remaining components) still has to be
+                 * resolved against the target. */
+                size_t rest = strlen(e);
+                if (nl + rest + 1 > sizeof(next)) return LNXRM_ENAMETOOLONG;
+                memcpy(next + nl, e, rest + 1);
+            } else {
+                next[nl] = 0;
+            }
+            memcpy(work, next, strlen(next) + 1);
+            goto restart;
+        }
+
+        if (fmt != EXT2_S_IFDIR) {
+            /* A non-directory may only end the walk, and "file/" is not a
+             * way to name a file (POSIX: the trailing slash asks for a
+             * directory). */
+            if (!final) return LNXRM_ENOTDIR;
+            if (trailing) return LNXRM_ENOTDIR;
+            *out = child;
+            return 0;
+        }
+
+        size_t add = nlen + (pi > 1 ? 1 : 0);
+        if (pi + add + 1 > sizeof(prefix)) return LNXRM_ENAMETOOLONG;
+        if (pi > 1) prefix[pi++] = '/';
+        memcpy(prefix + pi, p, nlen);
+        pi += nlen;
+        prefix[pi] = 0;
+        cur = child;
         p = e;
-        while (*p == '/') p++;
     }
-    *ino = cur;
+
+    *out = cur;
+    return 0;
+}
+
+/* Walk `path` as a chain of directories, returning its inode.  "" is the
+ * mount root; a component that resolves to a non-directory is ENOTDIR. */
+static int ext2_resolve_dir(struct ext2_mount *fs, const char *path, u32 *ino)
+{
+    u32 got = 0;
+    int rc = ext2_walk(fs, path, true, &got);
+    if (rc) return rc;
+    struct ext2_inode in;
+    rc = ext2_read_inode(fs, got, &in);
+    if (rc) return rc;
+    if ((in.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return LNXRM_ENOTDIR;
+    *ino = got;
     return 0;
 }
 
@@ -784,23 +957,20 @@ static int ext2_resolve_dir(struct ext2_mount *fs, const char *path, u32 *ino)
 static int ext2_lookup(void *mnt, const char *path, struct vnode *out)
 {
     struct ext2_mount *fs = mnt;
-    int rc;
-
-    while (*path == '/') path++;
-    if (!path[0]) return ext2_fill_vnode(fs, EXT2_ROOT_INO, out);
-
-    struct ext2_split sp;
-    rc = ext2_split_path(path, &sp);
+    u32 ino = 0;
+    int rc = ext2_walk(fs, path, true, &ino);
     if (rc) return rc;
+    return ext2_fill_vnode(fs, ino, out);
+}
 
-    u32 dir_ino;
-    rc = ext2_resolve_dir(fs, sp.parent, &dir_ino);
+/* lstat/readlink's door: every component but the last follows a link; the
+ * last one is the object being asked about. */
+static int ext2_lookup_nofollow(void *mnt, const char *path, struct vnode *out)
+{
+    struct ext2_mount *fs = mnt;
+    u32 ino = 0;
+    int rc = ext2_walk(fs, path, false, &ino);
     if (rc) return rc;
-
-    u32 ino;
-    rc = ext2_dir_find(fs, dir_ino, sp.name, sp.nlen, &ino, NULL, NULL);
-    if (rc) return rc;
-
     return ext2_fill_vnode(fs, ino, out);
 }
 
@@ -868,6 +1038,27 @@ static int ext2_read(void *mnt, void *node, u64 off, void *ubuf, size_t n)
     rc = err ? (done ? (int)done : err) : (int)done;
 out:
     return rc;
+}
+
+/* readlink(68)'s door.  The node came from lookup_nofollow, so it names the
+ * link itself; the copy is truncated to `bufsz` (readlink has no
+ * terminator and no "too small" error) while the return value stays the
+ * full target length, which is what lets a caller detect truncation.
+ * C7 read door: inode + blocks only, no ext2_fs_lock. */
+static int ext2_readlink(void *mnt, void *node, char *buf, size_t bufsz)
+{
+    struct ext2_mount *fs = mnt;
+    struct ext2_node *nd = node;
+    if (!nd || !buf || !bufsz) return LNXRM_EINVAL;
+
+    struct ext2_inode in;
+    int rc = ext2_read_inode(fs, nd->ino, &in);
+    if (rc) return rc;
+
+    u32 len = 0;
+    rc = ext2_symlink_target(fs, &in, buf, bufsz, &len);
+    if (rc) return rc;
+    return (int)(len < bufsz ? len : bufsz);
 }
 
 /* Write `n` bytes at `off`, growing the file (and allocating the blocks on
@@ -1087,6 +1278,135 @@ undo_parent:
     if (pin.i_links_count) pin.i_links_count--;
     pin.i_mtime = now_secs();
     ext2_write_inode(fs, dir_ino, &pin);
+out:
+    rc = ext2_finish(fs, rc);
+    EXT2_LEAVE();
+    return rc;
+}
+
+/* symlink(66): a new inode whose bytes ARE the target.  Up to 60 bytes
+ * live in i_block[] itself (the ext2 "fast symlink" shape e2fsprogs
+ * writes); anything longer takes one data block.  A failed directory add
+ * goes through ext2_inode_discard(), which knows about the block the slow
+ * shape claimed, so a refused symlink never leaks a bitmap bit. */
+static int ext2_symlink(void *mnt, const char *target, const char *path)
+{
+    EXT2_ENTER();
+    struct ext2_mount *fs = mnt;
+    struct ext2_split sp;
+    int rc = ext2_split_path(path, &sp);
+    if (rc) goto out;
+    if (ext2_split_is_dot(&sp)) { rc = LNXRM_EINVAL; goto out; }
+    if (!target) { rc = LNXRM_EINVAL; goto out; }
+
+    size_t tlen = strlen(target);
+    if (tlen > EXT2_SYMLINK_MAX) { rc = LNXRM_ENAMETOOLONG; goto out; }
+
+    u32 dir_ino;
+    rc = ext2_resolve_dir(fs, sp.parent, &dir_ino);
+    if (rc) goto out;
+
+    u32 exist;
+    rc = ext2_dir_find(fs, dir_ino, sp.name, sp.nlen, &exist, NULL, NULL);
+    if (rc == 0) { rc = LNXRM_EEXIST; goto out; }
+    if (rc != LNXRM_ENOENT) goto out;
+
+    u32 ino;
+    rc = ext2_inode_alloc(fs, &ino);
+    if (rc) goto out;
+
+    struct ext2_inode in;
+    memset(&in, 0, sizeof(in));
+    in.i_mode = EXT2_S_IFLNK | 0777;
+    in.i_links_count = 1;
+    in.i_size = (u32)tlen;
+    in.i_atime = in.i_ctime = in.i_mtime = now_secs();
+
+    if (tlen <= EXT2_SYMLINK_FAST) {
+        memcpy(in.i_block, target, tlen);
+    } else {
+        u32 pblk = 0;
+        rc = ext2_bmap_alloc(fs, &in, 0, &pblk);
+        if (rc) { ext2_inode_free(fs, ino); goto out; }
+        u8 *blk = (u8 *)kmalloc(fs->block_size);
+        if (!blk) { ext2_inode_discard(fs, ino, &in); rc = LNXRM_ENOMEM; goto out; }
+        memset(blk, 0, fs->block_size);
+        memcpy(blk, target, tlen);
+        rc = ext2_write_data_block(fs, pblk, blk);
+        kfree(blk);
+        if (rc) { ext2_inode_discard(fs, ino, &in); goto out; }
+    }
+
+    rc = ext2_write_inode(fs, ino, &in);
+    if (rc) { ext2_inode_discard(fs, ino, &in); goto out; }
+    rc = ext2_dir_add(fs, dir_ino, sp.name, sp.nlen, ino, EXT2_FT_SYMLINK);
+    if (rc) { ext2_inode_discard(fs, ino, &in); goto out; }
+    rc = 0;
+out:
+    rc = ext2_finish(fs, rc);
+    EXT2_LEAVE();
+    return rc;
+}
+
+/* link(67): a second directory entry for `oldpath`'s inode.  Neither end
+ * dereferences a final symlink (POSIX link(2)); a directory is refused
+ * with EACCES -- this errno table has no EPERM -- and 65000 links is ext2's
+ * own ceiling.  The order is Linux's ext2_link(): publish the entry, then
+ * step i_links_count.  A failed inode write is walked back by deleting
+ * that very entry, so the volume never keeps a name whose inode does not
+ * know about it. */
+static int ext2_link(void *mnt, const char *oldpath, const char *newpath)
+{
+    EXT2_ENTER();
+    struct ext2_mount *fs = mnt;
+    struct ext2_split os, ns;
+    int rc = ext2_split_path(oldpath, &os);
+    if (rc) goto out;
+    if (ext2_split_is_dot(&os)) { rc = LNXRM_EINVAL; goto out; }
+    rc = ext2_split_path(newpath, &ns);
+    if (rc) goto out;
+    if (ext2_split_is_dot(&ns)) { rc = LNXRM_EINVAL; goto out; }
+
+    u32 old_dir;
+    rc = ext2_resolve_dir(fs, os.parent, &old_dir);
+    if (rc) goto out;
+
+    u32 old_ino = 0;
+    u8 old_ft = EXT2_FT_UNKNOWN;
+    rc = ext2_dir_find(fs, old_dir, os.name, os.nlen, &old_ino, &old_ft, NULL);
+    if (rc) goto out;
+
+    struct ext2_inode in;
+    rc = ext2_read_inode(fs, old_ino, &in);
+    if (rc) goto out;
+    if ((in.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) { rc = LNXRM_EACCES; goto out; }
+    if (in.i_links_count >= 65000) { rc = LNXRM_EMLINK; goto out; }
+    if (old_ft == EXT2_FT_UNKNOWN) old_ft = ft_of_mode(in.i_mode);
+
+    u32 new_dir;
+    rc = ext2_resolve_dir(fs, ns.parent, &new_dir);
+    if (rc) goto out;
+
+    u32 exist;
+    rc = ext2_dir_find(fs, new_dir, ns.name, ns.nlen, &exist, NULL, NULL);
+    if (rc == 0) { rc = LNXRM_EEXIST; goto out; }
+    if (rc != LNXRM_ENOENT) goto out;
+
+    rc = ext2_dir_add(fs, new_dir, ns.name, ns.nlen, old_ino, old_ft);
+    if (rc) goto out;
+
+    in.i_links_count++;
+    in.i_ctime = now_secs();
+    rc = ext2_write_inode(fs, old_ino, &in);
+    if (rc) {
+        u32 back = 0;
+        u64 back_off = 0;
+        if (ext2_dir_find(fs, new_dir, ns.name, ns.nlen, &back, NULL, &back_off) == 0 &&
+            back == old_ino)
+            ext2_dir_del_at(fs, new_dir, back_off);
+        goto out;
+    }
+    rc = 0;
 out:
     rc = ext2_finish(fs, rc);
     EXT2_LEAVE();
@@ -1486,4 +1806,8 @@ struct fs_ops ext2_ops = {
     .rmdir = ext2_rmdir,
     .rename = ext2_rename,
     .freespace = ext2_freespace,
+    .lookup_nofollow = ext2_lookup_nofollow,
+    .readlink = ext2_readlink,
+    .symlink = ext2_symlink,
+    .link = ext2_link,
 };

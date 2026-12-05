@@ -99,6 +99,8 @@ typedef struct {
 #define DT_INIT     12 /* one function to run after relocation */
 #define DT_FINI     13 /* one function to run before unloading */
 #define DT_SONAME   14 /* dynstr offset of the shared object's name */
+#define DT_RPATH    15 /* dynstr offset of a colon-separated search path */
+#define DT_RUNPATH  29 /* like DT_RPATH, but only for direct dependencies */
 #define DT_INIT_ARRAY   25
 #define DT_FINI_ARRAY   26
 #define DT_INIT_ARRAYSZ 27

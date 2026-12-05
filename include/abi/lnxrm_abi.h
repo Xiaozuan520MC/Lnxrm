@@ -25,6 +25,8 @@ enum lnxrm_errno {
     LNXRM_EINVAL = -22,
     LNXRM_EMFILE = -24,
     LNXRM_ENOSPC = -28,
+    /* link(2) on an inode already carrying EXT2_LINK_MAX names. */
+    LNXRM_EMLINK = -31,
     /* write(2) to a pipe whose read end is gone.  Linux pairs it with
      * SIGPIPE (13) -- this kernel's 13 is SIGSTOP and LNXRM_NR_SIGNALS is
      * 14, so there is no signal number left to deliver: the call answers
@@ -36,7 +38,10 @@ enum lnxrm_errno {
     LNXRM_ERANGE = -34,
     LNXRM_ENAMETOOLONG = -36,
     LNXRM_ENOSYS = -38,
-    LNXRM_ENOTEMPTY = -39
+    LNXRM_ENOTEMPTY = -39,
+    /* stat(2)/open(2) followed more symlinks than a path may contain, or
+     * met a link that points at itself. */
+    LNXRM_ELOOP = -40
 };
 
 #if defined(__cplusplus)
@@ -55,7 +60,7 @@ enum lnxrm_syscall_number {
 };
 
 #define LNXRM_SYSCALL_FIRST 0
-#define LNXRM_SYSCALL_LAST  65
+#define LNXRM_SYSCALL_LAST  69
 
 /* arch_prctl(56) codes -- S3.4 TLS.  Values are Linux's own
  * (arch/x86/include/uapi/asm/prctl.h) so a ported test can compare them
@@ -283,7 +288,9 @@ LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_timespec) == 16, "timespec ABI");
  *    + 8.3 record offset); 0 when no directory record backs the node.
  *  - st_mode: LNXRM_S_IF* | permission bits; FAT32 maps the read-only
  *    attribute to 0555/0755, synthesised devices report 0666.
- *  - st_nlink: always 1 (FAT32 has no hard links; 0 would read as deleted).
+ *  - st_nlink: the inode's link count on ext2 (hard links share one inode,
+ *    so 2 there), 1 on FAT32 and on every synthesised node -- 0 would read
+ *    as deleted.
  *  - st_uid/st_gid: always 0 (no per-file owner yet).
  *  - st_size: the size RIGHT NOW, never an open-time snapshot.
  *  - st_blksize/st_blocks: 512-byte sectors and the size in them, rounded up.
@@ -310,6 +317,7 @@ LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_stat) == 56, "stat ABI");
 #define LNXRM_S_IFREG 0100000
 #define LNXRM_S_IFDIR 0040000
 #define LNXRM_S_IFCHR 0020000
+#define LNXRM_S_IFLNK 0120000
 
 /* ---- gettimeofday (46): the wall clock, microsecond resolution ----
  *

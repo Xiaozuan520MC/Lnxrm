@@ -30,12 +30,19 @@ LIBULIB  := $(LIBDIR)/libulib.so
 LDSO     := $(LIBDIR)/ld.so
 S4LIB    := $(LIBDIR)/libs4.so
 DL1LIB   := $(LIBDIR)/libdl1.so
+M2BASE   := $(LIBDIR)/libm2base.so
+M2ALT    := $(LIBDIR)/libm2alt.so
+M2DEEP   := $(LIBDIR)/m2/libm2deep.so
+M2DEEP_DECOY := $(LIBDIR)/libm2deep.so
+M2DIR    := $(LIBDIR)/m2/libm2dir.so
+M2DIR_DECOY  := $(LIBDIR)/libm2dir.so
+M2LIBS   := $(M2BASE) $(M2ALT) $(M2DEEP) $(M2DEEP_DECOY) $(M2DIR) $(M2DIR_DECOY)
 
 USER_ALL_C := $(shell find bin -maxdepth 1 -name '*.c' 2>/dev/null)
 UIMG      := $(patsubst bin/%.c,%,$(USER_ALL_C))
 
 STATIC_PROGS := init
-DYN_PROGS    := $(filter-out $(STATIC_PROGS) s4test,$(UIMG))
+DYN_PROGS    := $(filter-out $(STATIC_PROGS) s4test dltest,$(UIMG))
 
 MOD_ALL_C := $(shell find mod -maxdepth 1 -name '*.c' 2>/dev/null)
 MODIMG    := $(patsubst mod/%.c,%,$(MOD_ALL_C))
@@ -44,14 +51,15 @@ USER_OBJDIR := $(BUILD)/usero
 DYN_ELFS    := $(addprefix $(BUILD)/user/,$(DYN_PROGS))
 STATIC_ELFS := $(addprefix $(BUILD)/user/,$(STATIC_PROGS))
 S4_ELF      := $(BUILD)/user/s4test
-USER_ELFS   := $(DYN_ELFS) $(STATIC_ELFS) $(S4_ELF)
+DLTEST_ELF  := $(BUILD)/user/dltest
+USER_ELFS   := $(DYN_ELFS) $(STATIC_ELFS) $(S4_ELF) $(DLTEST_ELF)
 
 MOD_ELFS    := $(addprefix $(BUILD)/mod/,$(addsuffix .km,$(MODIMG)))
 
 SHORT = $(patsubst $(BUILD)/%,%,$@)
 
 .PHONY: all mod clean
-all: $(USER_ELFS) $(LDSO) $(LIBULIB) $(S4LIB) $(DL1LIB)
+all: $(USER_ELFS) $(LDSO) $(LIBULIB) $(S4LIB) $(DL1LIB) $(M2LIBS)
 mod: $(MOD_ELFS)
 
 $(BUILD):
@@ -97,6 +105,11 @@ $(USER_OBJDIR)/pic/dl1lib.o: lib/dl1lib.c | $(BUILD)
 	@printf "  CC      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -MMD -MP -c -o $@ $<
 
+$(USER_OBJDIR)/pic/m2%.o: lib/m2%.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  CC      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) -MMD -MP -c -o $@ $<
+
 $(USER_OBJDIR)/pic/ldso/ldso.o: ldso/ldso.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  CC      $(SHORT)\n"
@@ -124,6 +137,15 @@ $(DYN_ELFS): $(BUILD)/user/%: $(USER_OBJDIR)/pic/%.o $(USER_OBJDIR)/crt0.o $(LIB
 	@$(CC) $(DYNFLAGS) $(DYNLDFLAGS) -L$(LIBDIR) -lulib \
 	   -o $@ $(filter-out %.so,$^)
 
+$(DLTEST_ELF): $(USER_OBJDIR)/pic/dltest.o $(USER_OBJDIR)/crt0.o $(LIBULIB) $(M2BASE) $(M2DEEP) | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  LD      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) $(DYNLDFLAGS) \
+	   -Wl,--enable-new-dtags -Wl,-rpath,/lib/m2 \
+	   -Wl,-rpath-link,$(LIBDIR) -Wl,-rpath-link,$(LIBDIR)/m2 \
+	   -Wl,--no-as-needed -L$(LIBDIR) -lulib -lm2base \
+	   -o $@ $(USER_OBJDIR)/pic/dltest.o $(USER_OBJDIR)/crt0.o
+
 $(LIBULIB): $(USER_OBJDIR)/pic/ulib.o | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  LD      $(SHORT)\n"
@@ -146,6 +168,51 @@ $(DL1LIB): $(USER_OBJDIR)/pic/dl1lib.o $(S4LIB) $(LIBULIB) | $(BUILD)
 	   -Wl,--hash-style=gnu -Wl,-z,relro,-z,now -Wl,-soname,libdl1.so \
 	   -Wl,-rpath-link,$(LIBDIR) -L$(LIBDIR) -ls4 -lulib \
 	   -o $@ $(USER_OBJDIR)/pic/dl1lib.o
+
+$(M2DEEP): $(USER_OBJDIR)/pic/m2deep.o | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  LD      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) -nostdlib -fuse-ld=lld -shared \
+	   -Wl,--hash-style=gnu -Wl,-z,relro,-z,now -Wl,-soname,libm2deep.so \
+	   -o $@ $^
+
+$(M2DEEP_DECOY): $(USER_OBJDIR)/pic/m2deep_decoy.o | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  LD      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) -nostdlib -fuse-ld=lld -shared \
+	   -Wl,--hash-style=gnu -Wl,-z,relro,-z,now -Wl,-soname,libm2deep.so \
+	   -o $@ $^
+
+$(M2DIR): $(USER_OBJDIR)/pic/m2dir.o | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  LD      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) -nostdlib -fuse-ld=lld -shared \
+	   -Wl,--hash-style=gnu -Wl,-z,relro,-z,now -Wl,-soname,libm2dir.so \
+	   -o $@ $^
+
+$(M2DIR_DECOY): $(USER_OBJDIR)/pic/m2dir_decoy.o | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  LD      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) -nostdlib -fuse-ld=lld -shared \
+	   -Wl,--hash-style=gnu -Wl,-z,relro,-z,now -Wl,-soname,libm2dir.so \
+	   -o $@ $^
+
+$(M2ALT): $(USER_OBJDIR)/pic/m2alt.o $(LIBULIB) | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  LD      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) -nostdlib -fuse-ld=lld -shared \
+	   -Wl,--hash-style=gnu -Wl,-z,relro,-z,now -Wl,-soname,libm2alt.so \
+	   -Wl,-rpath-link,$(LIBDIR) -L$(LIBDIR) -lulib \
+	   -o $@ $(USER_OBJDIR)/pic/m2alt.o
+
+$(M2BASE): $(USER_OBJDIR)/pic/m2base.o $(M2DEEP) | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  LD      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) -nostdlib -fuse-ld=lld -shared \
+	   -Wl,--hash-style=gnu -Wl,-z,relro,-z,now -Wl,-soname,libm2base.so \
+	   -Wl,--disable-new-dtags -Wl,-rpath,/lib/m2 \
+	   -Wl,-rpath-link,$(LIBDIR)/m2 -L$(LIBDIR)/m2 -lm2deep \
+	   -o $@ $(USER_OBJDIR)/pic/m2base.o
 
 $(BUILD)/user/s4test: $(USER_OBJDIR)/pic/s4test.o $(USER_OBJDIR)/crt0.o $(S4LIB) | $(BUILD)
 	@mkdir -p $(dir $@)
@@ -176,4 +243,5 @@ clean:
          $(USER_OBJDIR)/pic/s4lib.d \
          $(USER_OBJDIR)/pic/dl1lib.d \
          $(USER_OBJDIR)/pic/ldso/ldso.d \
+         $(patsubst lib/%.c,$(USER_OBJDIR)/pic/%.d,$(wildcard lib/m2*.c)) \
          $(MOD_ALL_C:mod/%.c=$(USER_OBJDIR)/mod/%.d)
