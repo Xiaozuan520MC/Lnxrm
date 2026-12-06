@@ -3,12 +3,21 @@
 /* Virtual filesystem: path routing to a root mounted at / (ext2 first, then
  * FAT32), plus synthesised device nodes under /dev and the fd table & surface. */
 #include <sys/vfs.h>
+#include <sys/dev.h>
 #include <console.h>
 #include <mm/mm.h>
 #include <mm/filepage.h> /* MAP_SHARED frames die with their struct file */
 #include <sys/sched.h>
 #include <sys/cpu.h>
+#include <sys/cred.h>       /* cred_capable() -- /dev/fb0's open gate */
+#include <framebuffer.h>    /* the drawing primitives /dev/fb0 forwards to */
 #include <disk.h>
+#include <abi/lnxrm_abi.h>      /* Step4 device request codes and ABI structs */
+#include <abi/ps2-keyboard.h>   /* LNXRM_KBD_CHANNEL */
+#include <abi/ps2-mouse.h>      /* LNXRM_MOUSE_CHANNEL */
+#include <sys/input.h>          /* unified input queue doors (/dev/input0) */
+#include <sys/dipc.h>           /* channel backing (/dev/dipc-*) */
+#include <sys/ps2.h>            /* role broker doors (/dev/ps2-*) */
 
 /* ---- fat32 backend (fs/fat32.c) ---- */
 #include <fat32.h> /* C51: fat_priv, set here when a volume takes "/" */
@@ -22,9 +31,15 @@ struct mounted_fs {
     char prefix[32];
     int prefix_len;
     bool active;
+    /* A builtin mount is published by the kernel itself (/dev) and has no
+     * volume behind it: unmounting it, or replacing it through mount(2),
+     * would take the device namespace away from every process. */
+    bool builtin;
 };
 
-#define MAX_MOUNTS 4
+/* Four disk placements (home_prefixes below) plus room for the builtin /dev
+ * and explicit mount(2)s. */
+#define MAX_MOUNTS 8
 static struct mounted_fs mounts[MAX_MOUNTS];
 static int mount_count;
 static bool disk_ready;
@@ -86,9 +101,9 @@ static void refresh_root(void)
 }
 
 /* Register a filesystem mount */
-static int register_mount(struct fs_ops *ops, void *priv, const char *prefix)
+static int register_mount(struct fs_ops *ops, void *priv, const char *prefix, bool builtin)
 {
-    if (!ops || !priv || !prefix || prefix[0] != '/') return LNXRM_EINVAL;
+    if (!ops || !prefix || prefix[0] != '/') return LNXRM_EINVAL;
     /* Two active entries under one prefix would make routing depend on
      * registration order, and umount() could not say which one it removed. */
     int slot = -1;
@@ -112,6 +127,7 @@ static int register_mount(struct fs_ops *ops, void *priv, const char *prefix)
     mounts[slot].prefix[sizeof(mounts[slot].prefix) - 1] = 0;
     mounts[slot].prefix_len = strlen(mounts[slot].prefix);
     mounts[slot].active = true;
+    mounts[slot].builtin = builtin;
     refresh_root();
 
     return 0;
@@ -121,7 +137,12 @@ static int register_mount(struct fs_ops *ops, void *priv, const char *prefix)
  * and mount(58) share this one entry point so that a second mount point
  * cannot be wired up in a way umount() then cannot undo (C47). */
 int vfs_mount_fs(struct fs_ops *ops, void *priv, const char *prefix)
-{ return register_mount(ops, priv, prefix); }
+{ return register_mount(ops, priv, prefix, false); }
+
+/* A mount the kernel publishes for itself (currently only /dev): no volume,
+ * no mount data, and immune to mount(2)/umount(2). */
+static int register_builtin(struct fs_ops *ops, const char *prefix)
+{ return register_mount(ops, NULL, prefix, true); }
 
 /* Deactivate every mount at `prefix` (C47).
  *
@@ -139,6 +160,8 @@ static int umount_prefix(const char *prefix, const char *why)
     int n = 0;
     for (int i = 0; i < mount_count; i++) {
         if (!mounts[i].active || strcmp(mounts[i].prefix, prefix)) continue;
+        /* The kernel's own mounts are not the caller's to remove. */
+        if (mounts[i].builtin) return LNXRM_EINVAL;
         mounts[i].active = false;
         n++;
         kprintf("[vfs] unmounted %s (%s)\n", prefix, why);
@@ -203,61 +226,6 @@ const char *vfs_abs_path(const char *path, char *buf, size_t bufsz)
     return abs_path(path, buf, bufsz);
 }
 
-/* ---- synthesised device nodes ----
- * FAT32 has no device files, so the nodes under /dev are built here instead
- * of living in a whole in-memory filesystem.  Elsewhere returns ENOENT. */
-static int dev_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_out *d)
-{
-    (void)mnt;
-    (void)dirnode;
-    if (*cookie) return LNXRM_EFAIL; /* exhausted */
-    *cookie = 1;
-    memset(d, 0, sizeof(*d));
-    strncpy(d->name, "console", sizeof(d->name) - 1);
-    d->name[sizeof(d->name) - 1] = 0;
-    d->type = 3; /* DT_CHR */
-    /* Synthesised node: there is no on-disk record, so give it a small
-     * id from the reserved low range instead of leaving d_ino at 0. */
-    d->ino = 1;
-    return 0;
-}
-
-static struct fs_ops dev_ops = {
-    .getdent = dev_getdent,
-};
-
-static int dev_lookup(const char *path, struct vnode *vn)
-{
-    char p[32];
-    strncpy(p, path, sizeof(p) - 1);
-    p[sizeof(p) - 1] = 0;
-    size_t n = strlen(p);
-    while (n > 1 && p[n - 1] == '/') p[--n] = 0;
-
-    if (!strcmp(p, "/dev")) {
-        vn->type = V_DIR;
-        vn->fs_data = NULL;
-        vn->ops = &dev_ops;
-        vn->mnt_data = NULL; /* not a real filesystem: there is no mount */
-        vn->ino = 0;
-        vn->ro = false;
-        vn->nlink = 1;
-        return 0;
-    }
-    if (!strcmp(p, "/dev/console")) {
-        vn->type = V_CHR;
-        vn->fs_data = NULL;
-        vn->mnt_data = NULL;
-        /* The id dev_getdent() reports for this very node: stat and
-         * readdir must not disagree about who /dev/console is. */
-        vn->ino = 1;
-        vn->ro = false;
-        vn->nlink = 1;
-        return 0;
-    }
-    return LNXRM_ENOENT;
-}
-
 /* Resolve a path to a vnode, honouring O_CREAT and O_TRUNC.
  *
  * `follow` is false only for the final component (lstat/readlink): a
@@ -283,7 +251,7 @@ static long vfs_lookup(const char *path, int flags, struct vnode *vn, bool follo
     }
 
     struct mounted_fs *m = fs_for_path(&p);
-    if (!m) return dev_lookup(path, vn); /* unmounted: virtual nodes only */
+    if (!m) return LNXRM_ENOENT; /* no mount owns this path */
     struct fs_ops *ops = m->ops;
     void *mnt = m->priv;
     /* defensive: a corrupted ops table must not kill the system */
@@ -293,7 +261,6 @@ static long vfs_lookup(const char *path, int flags, struct vnode *vn, bool follo
     if (!follow && ops->lookup_nofollow) lookfn = ops->lookup_nofollow;
     int lrc = lookfn(mnt, p, vn);
     if (lrc < 0) {
-        if (dev_lookup(path, vn) == 0) return 0; /* e.g. /dev/console */
         /* T-005: "the disk would not answer" is not "there is no such file"
          * and not "you may not create it" -- an unreadable directory has to
          * reach the caller as EIO, or open() hides a dead disk behind ENOENT.
@@ -304,7 +271,7 @@ static long vfs_lookup(const char *path, int flags, struct vnode *vn, bool follo
         if (lrc == LNXRM_EIO || lrc == LNXRM_ENOTDIR ||
             lrc == LNXRM_ELOOP || lrc == LNXRM_ENAMETOOLONG)
             return lrc;
-        if (!(flags & O_CREAT)) return LNXRM_ENOENT;      /* ENOENT */
+        if (!(flags & O_CREAT) || !ops->create) return LNXRM_ENOENT; /* ENOENT */
         int crc = ops->create(mnt, p);
         if (crc < 0)
             return crc == LNXRM_EIO ? LNXRM_EIO : LNXRM_EACCES; /* EACCES-ish */
@@ -324,10 +291,15 @@ static long vfs_lookup(const char *path, int flags, struct vnode *vn, bool follo
      * below never have to ask "which volume was that?" by matching ops.
      * The slot index rides along for stat's st_dev, numbered FROM ONE so
      * that 0 stays unambiguous: 0 means "this node has no volume behind
-     * it" (a synthesised /dev node, an unmounted fallback), which slot 0
-     * at "/". would otherwise also read as. */
-    vn->mnt_data = m->priv;
-    vn->dev = (u64)(m - mounts) + 1;
+     * it" (the builtin /dev mount, an unmounted fallback), which slot 0
+     * at "/" would otherwise also read as. */
+    if (m->builtin) {
+        vn->mnt_data = NULL;
+        vn->dev = 0;
+    } else {
+        vn->mnt_data = m->priv;
+        vn->dev = (u64)(m - mounts) + 1;
+    }
     return 0;
 }
 
@@ -341,8 +313,20 @@ static struct file *file_alloc(const struct vnode *vn, int flags)
     f->refcnt = 1;
 
     if (vn->type == V_CHR) {
-        extern struct file_ops console_fops;
-        f->ops = &console_fops;
+        extern struct file_ops dev_fops;
+        /* No devfs record means no device to reach: there is nothing to
+         * hand the caller an fd for.  (Unreachable today -- every V_CHR
+         * node comes from devfs -- but the alternative is a NULL ops
+         * dereference if a filesystem ever grows device files.) */
+        if (!vn->devnode) {
+            kfree(f);
+            return NULL;
+        }
+        f->ops = &dev_fops;
+        /* `drv`, not `priv`: priv is the "backing vnode" slot that
+         * vfs_file_size()/vfs_pread() dereference, and a device has no
+         * vnode copy behind it. */
+        f->drv = vn->devnode;
         f->is_dir = false;
     } else if (vn->type == V_DIR) {
         extern struct file_ops dir_fops;
@@ -386,6 +370,28 @@ long vfs_open_file(const char *path, int flags, struct file **out)
 
     struct file *f = file_alloc(&vn, flags);
     if (!f) return LNXRM_ENOMEM;
+    /* A device whose bytes live in a shared file answers that file here
+     * and the descriptor is the backing file's, not the fresh device
+     * one (the dipc channels).  Its own read/write/mmap/close doors then
+     * apply, so a /dev node and dipc_open(53) hand out the same object. */
+    if (vn.type == V_CHR && vn.devnode->ops->backing) {
+        long err = 0;
+        struct file *bf = vn.devnode->ops->backing(vn.devnode, flags, &err);
+        kfree(f);
+        if (!bf) return err ? err : LNXRM_ENOMEM;
+        *out = bf;
+        return 0;
+    }
+    /* The device's own open hook runs before the descriptor is published,
+     * so a refusal (CAP_FB on /dev/fb0) costs the caller no fd slot.  A
+     * regular file or directory has no such hook. */
+    if (vn.type == V_CHR && vn.devnode->ops->open) {
+        long rc = vn.devnode->ops->open(vn.devnode, flags);
+        if (rc < 0) {
+            kfree(f);
+            return rc;
+        }
+    }
     *out = f;
     return 0;
 }
@@ -824,10 +830,26 @@ long sys_write(int fd, const void *ubuf, size_t n)
     /* Symmetric with sys_read: no write door (the read end of a pipe) is
      * EBADF, not a NULL call and not a silent success. */
     if (!f->ops->write) return LNXRM_EBADF;
+    /* count==0 is a legal no-op that touches no memory (POSIX: write may
+     * return 0 without looking at buf).  Symmetric with sys_read's
+     * `if (n && ...)`; without this copy_from_user refuses an empty range
+     * and every zero-length write answers EFAULT. (2026-12-06) */
+    if (!n) return 0;
     char kbuf[4096];
     if (n > sizeof(kbuf)) n = sizeof(kbuf);
     if (copy_from_user(kbuf, ubuf, n) < 0) return LNXRM_EFAULT;
     return f->ops->write(f, kbuf, n);
+}
+
+/* ioctl(70): the fd gate first, then the flavour's own request door.  A
+ * regular file, a directory and a pipe have none, so ENOTTY -- the answer
+ * Linux gives an operation a descriptor's type does not speak. */
+long sys_ioctl(int fd, u64 req, u64 arg)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return LNXRM_EBADF;
+    if (!f->ops->ioctl) return LNXRM_ENOTTY;
+    return f->ops->ioctl(f, req, arg);
 }
 
 long sys_getdent(int fd, void *ubuf, size_t len)
@@ -935,9 +957,6 @@ static long dir_getdent(struct file *f, void *buf, size_t n)
     return cnt;
 }
 
-static int noop_close(struct file *f)
-{ (void)f; return 0; }
-
 static long noop_read(struct file *f, void *buf, size_t n)
 {
     (void)f;
@@ -977,10 +996,409 @@ int reg_close(struct file *f)
     return 0;
 }
 
-struct file_ops console_fops = {
-    .read = console_read,
-    .write = console_write,
-    .close = noop_close,
+/* Character-device flavour: every door forwards to the struct dev the
+ * vnode named.  A missing door answers EINVAL instead of calling NULL. */
+static long devf_read(struct file *f, void *buf, size_t n)
+{
+    struct dev *d = f->drv;
+    if (!d || !d->ops->read) return LNXRM_EINVAL;
+    return d->ops->read(d, buf, n);
+}
+
+static long devf_write(struct file *f, const void *buf, size_t n)
+{
+    struct dev *d = f->drv;
+    if (!d || !d->ops->write) return LNXRM_EINVAL;
+    return d->ops->write(d, buf, n);
+}
+
+static int devf_close(struct file *f)
+{
+    struct dev *d = f->drv;
+    if (d && d->ops->close) return d->ops->close(d);
+    return 0;
+}
+
+static long devf_ioctl(struct file *f, u64 req, u64 arg)
+{
+    struct dev *d = f->drv;
+    if (!d) return LNXRM_ENODEV;
+    if (!d->ops->ioctl) return LNXRM_ENOTTY;
+    return d->ops->ioctl(d, req, arg);
+}
+
+struct file_ops dev_fops = {
+    .read = devf_read,
+    .write = devf_write,
+    .ioctl = devf_ioctl,
+    .close = devf_close,
+};
+
+/* /dev/console: the same byte doors the console has always had. */
+static long console_dev_read(struct dev *d, void *buf, size_t n)
+{
+    (void)d;
+    return console_read(NULL, buf, n);
+}
+
+static long console_dev_write(struct dev *d, const void *buf, size_t n)
+{
+    (void)d;
+    return console_write(NULL, buf, n);
+}
+
+static const struct dev_ops console_dev_ops = {
+    .read = console_dev_read,
+    .write = console_dev_write,
+};
+
+/* /dev/fb0: the framebuffer as one character device.  CAP_FB is checked
+ * once, when the device is opened -- a process that may not draw never gets
+ * a descriptor -- and the single-owner rule is enforced per request: a
+ * descriptor can be inherited across fork(), and a child must not take the
+ * surface just because it holds its parent's fd.  Ownership is claimed by
+ * the first drawing request and released when the last descriptor closes
+ * (or when the holder dies: sys_exit's fallback covers that). */
+static int fb_open_count;
+
+static long fb_dev_open(struct dev *d, int flags)
+{
+    (void)d;
+    (void)flags;
+    if (!cred_capable(&current->cred, CAP_FB)) {
+        kprintf("[cap] denied fb_open: pid %u (uid %u) lacks CAP_FB\n",
+                (unsigned)current->pid, (unsigned)current->cred.uid);
+        return LNXRM_EACCES;
+    }
+    fb_open_count++;
+    return 0;
+}
+
+static int fb_dev_close(struct dev *d)
+{
+    (void)d;
+    if (fb_open_count > 0) fb_open_count--;
+    /* Only the holder releases the surface: a descriptor inherited by a
+     * child must not clear its parent's claim when the child closes it.
+     * A holder that dies without closing is covered by sys_exit. */
+    if (fb_open_count == 0) fb_disown(current->pid);
+    return 0;
+}
+
+/* The owner gate for requests that touch the surface.  Capability was
+ * settled at open; this answers only "is this process the one sitting in
+ * front of the screen?".  A refusal never takes the surface. */
+static long fb_io_owner(const char *what)
+{
+    if (fb_claim(current->pid)) return 0;
+    kprintf("[fb] denied %s: pid %u holds the surface, pid %u draws\n", what,
+            (unsigned)fb_owner_get(), (unsigned)current->pid);
+    return LNXRM_EACCES;
+}
+
+static long fb_dev_ioctl(struct dev *d, u64 req, u64 arg)
+{
+    (void)d;
+    struct lnxrm_fb_info info;
+    struct lnxrm_fb_rect r;
+    struct lnxrm_fb_char c;
+    struct lnxrm_fb_str s;
+    char kbuf[256];
+    u64 fl;
+    long err;
+
+    switch (req) {
+    case LNXRM_FBIO_INFO:
+        /* Geometry only: reads and draws nothing, so it needs no owner. */
+        info.width = fb_width;
+        info.height = fb_height;
+        info.bpp = fb_bpp;
+        info.pitch = fb_pitch;
+        return copy_to_user((void *)arg, &info, sizeof(info)) < 0
+                   ? LNXRM_EFAULT : 0;
+
+    case LNXRM_FBIO_CLEAR:
+        if ((err = fb_io_owner("fb_clear")) != 0) return err;
+        console_out_lock(&fl);
+        fb_clear((u32)arg);
+        console_out_unlock(fl);
+        return 0;
+
+    case LNXRM_FBIO_FILL:
+        if ((err = fb_io_owner("fb_fill")) != 0) return err;
+        if (!user_ptr_ok(arg, sizeof(r))) return LNXRM_EFAULT;
+        if (copy_from_user(&r, (void *)arg, sizeof(r)) < 0) return LNXRM_EFAULT;
+        console_out_lock(&fl);
+        fb_fill_rect(r.x, r.y, r.w, r.h, r.color);
+        console_out_unlock(fl);
+        return 0;
+
+    case LNXRM_FBIO_CHAR:
+        if ((err = fb_io_owner("fb_char")) != 0) return err;
+        if (!user_ptr_ok(arg, sizeof(c))) return LNXRM_EFAULT;
+        if (copy_from_user(&c, (void *)arg, sizeof(c)) < 0) return LNXRM_EFAULT;
+        console_out_lock(&fl);
+        fb_draw_char(c.x, c.y, (char)c.ch, c.fg, c.bg);
+        console_out_unlock(fl);
+        return 0;
+
+    case LNXRM_FBIO_PUTS:
+        if ((err = fb_io_owner("fb_puts")) != 0) return err;
+        if (!user_ptr_ok(arg, sizeof(s))) return LNXRM_EFAULT;
+        if (copy_from_user(&s, (void *)arg, sizeof(s)) < 0) return LNXRM_EFAULT;
+        if (copy_user_str(kbuf, (u64)s.str, sizeof(kbuf)) < 0)
+            return LNXRM_EFAULT;
+        console_out_lock(&fl);
+        fb_puts(s.x, s.y, kbuf, s.fg, s.bg);
+        console_out_unlock(fl);
+        return 0;
+
+    case LNXRM_FBIO_FLIP:
+        if ((err = fb_io_owner("fb_flip")) != 0) return err;
+        fb_flip();
+        return 0;
+
+    default:
+        /* A request this device does not implement: the same answer a
+         * descriptor with no request door gives. */
+        return LNXRM_ENOTTY;
+    }
+}
+
+static const struct dev_ops fb_dev_ops = {
+    .open = fb_dev_open,
+    .ioctl = fb_dev_ioctl,
+    .close = fb_dev_close,
+};
+
+/* ---- input stack as /dev character devices (Step4) ----
+ *
+ * Each door below is a thin POSIX face over the same kernel routine the
+ * private syscalls (34-41, 53-55, 60-65) still call, so both paths share
+ * one ring and one set of counters until Step5 retires the old numbers.
+ *
+ * CAP_SYS_ADMIN is checked ONCE, when a node is opened: the raw key/mouse
+ * bytes and the event queue are administrative, exactly as the old rows
+ * gated them per call.  A process without the capability never gets a
+ * descriptor, so the per-request functions below need no gate of their
+ * own. */
+static long devf_admin_gate(const char *what)
+{
+    if (cred_capable(&current->cred, CAP_SYS_ADMIN)) return 0;
+    kprintf("[cap] denied %s: pid %u (uid %u) lacks CAP_SYS_ADMIN\n", what,
+            (unsigned)current->pid, (unsigned)current->cred.uid);
+    return LNXRM_EACCES;
+}
+
+/* /dev/kbd0: read() pops one console key byte, write() injects bytes on the
+ * console's behalf, INFO reports the ring counters. */
+static long kbd_dev_open(struct dev *d, int flags)
+{
+    (void)d;
+    (void)flags;
+    return devf_admin_gate("kbd_open");
+}
+
+static long kbd_dev_read(struct dev *d, void *buf, size_t n)
+{
+    (void)d;
+    if (n < 1) return LNXRM_EINVAL;
+    long k = kbd_get_byte();
+    if (k < 0) return k;
+    *(u8 *)buf = (u8)k;
+    return 1;
+}
+
+static long kbd_dev_write(struct dev *d, const void *buf, size_t n)
+{
+    (void)d;
+    if (!n) return 0;
+    if (n > 256) n = 256; /* the inject door's own bound (syscall 35) */
+    return kbd_inject_bytes((const char *)buf, (u32)n);
+}
+
+static long kbd_dev_ioctl(struct dev *d, u64 req, u64 arg)
+{
+    (void)d;
+    if (req != LNXRM_KBDIO_INFO) return LNXRM_ENOTTY;
+    struct lnxrm_kbd_info info;
+    kbd_stats(&info);
+    return copy_to_user((void *)arg, &info, sizeof(info)) < 0
+               ? LNXRM_EFAULT : 0;
+}
+
+static const struct dev_ops kbd_dev_ops = {
+    .open = kbd_dev_open,
+    .read = kbd_dev_read,
+    .write = kbd_dev_write,
+    .ioctl = kbd_dev_ioctl,
+};
+
+/* /dev/mouse0: read() hands back one decoded packet, INFO the counters. */
+static long mouse_dev_open(struct dev *d, int flags)
+{
+    (void)d;
+    (void)flags;
+    return devf_admin_gate("mouse_open");
+}
+
+static long mouse_dev_read(struct dev *d, void *buf, size_t n)
+{
+    (void)d;
+    if (n < sizeof(struct lnxrm_mouse_state)) return LNXRM_EINVAL;
+    struct lnxrm_mouse_state m;
+    if (mouse_pop(&m) != 0) return LNXRM_EAGAIN;
+    memcpy(buf, &m, sizeof(m));
+    return (long)sizeof(m);
+}
+
+static long mouse_dev_ioctl(struct dev *d, u64 req, u64 arg)
+{
+    (void)d;
+    if (req != LNXRM_MOUSEIO_INFO) return LNXRM_ENOTTY;
+    struct lnxrm_mouse_info info;
+    ms_stats(&info);
+    return copy_to_user((void *)arg, &info, sizeof(info)) < 0
+               ? LNXRM_EFAULT : 0;
+}
+
+static const struct dev_ops mouse_dev_ops = {
+    .open = mouse_dev_open,
+    .read = mouse_dev_read,
+    .ioctl = mouse_dev_ioctl,
+};
+
+/* /dev/input0: read() pops one unified event without blocking; the
+ * blocking timeout shape is ioctl(INPUTIO_WAIT), whose argument is a
+ * struct lnxrm_input_wait (event buffer first, then ms). */
+static long input_dev_open(struct dev *d, int flags)
+{
+    (void)d;
+    (void)flags;
+    return devf_admin_gate("input_open");
+}
+
+static long input_dev_read(struct dev *d, void *buf, size_t n)
+{
+    (void)d;
+    if (n < sizeof(struct lnxrm_input_event)) return LNXRM_EINVAL;
+    struct lnxrm_input_event e;
+    if (input_event_pop(&e) != 0) return LNXRM_EAGAIN;
+    memcpy(buf, &e, sizeof(e));
+    return (long)sizeof(e);
+}
+
+static long input_dev_ioctl(struct dev *d, u64 req, u64 arg)
+{
+    (void)d;
+    switch (req) {
+    case LNXRM_INPUTIO_INFO: {
+        struct lnxrm_input_info info;
+        input_event_stats(&info);
+        return copy_to_user((void *)arg, &info, sizeof(info)) < 0
+                   ? LNXRM_EFAULT : 0;
+    }
+    case LNXRM_INPUTIO_WAIT: {
+        /* The event buffer leads the ABI struct so input_event_wait() can
+         * fill it in place; ms is the word that follows it. */
+        if (!user_ptr_ok(arg, sizeof(struct lnxrm_input_wait)))
+            return LNXRM_EFAULT;
+        u64 ms;
+        if (copy_from_user(&ms,
+                           (const void *)(arg + sizeof(struct lnxrm_input_event)),
+                           sizeof(ms)) < 0)
+            return LNXRM_EFAULT;
+        return input_event_wait((struct lnxrm_input_event *)arg, ms);
+    }
+    default:
+        return LNXRM_ENOTTY;
+    }
+}
+
+static const struct dev_ops input_dev_ops = {
+    .open = input_dev_open,
+    .read = input_dev_read,
+    .ioctl = input_dev_ioctl,
+};
+
+/* /dev/ps2-kbd and /dev/ps2-mouse: the role broker as a character device.
+ * open() claims the role (masking its IRQ), close() releases it, read/write
+ * move one device byte at a time, and CMD/IRQ reach the controller.  The
+ * two nodes share one ops table and differ only in priv (the role number). */
+static int ps2_role_kbd = LNXRM_PS2_KBD;
+static int ps2_role_mouse = LNXRM_PS2_MOUSE;
+
+static long ps2_dev_open(struct dev *d, int flags)
+{
+    (void)flags;
+    int role = *(int *)d->priv;
+    long rc = devf_admin_gate(role == LNXRM_PS2_KBD ? "ps2-kbd_open"
+                                                    : "ps2-mouse_open");
+    if (rc < 0) return rc;
+    /* A second opener answers -EBUSY and a role still resetting answers
+     * -EAGAIN, which the ring3 module retries on its own open(). */
+    return sys_ps2_claim((u64)role);
+}
+
+static int ps2_dev_close(struct dev *d)
+{
+    int role = *(int *)d->priv;
+    (void)sys_ps2_release((u64)role); /* a non-owner (fork child) is refused */
+    return 0;
+}
+
+static long ps2_dev_read(struct dev *d, void *buf, size_t n)
+{
+    int role = *(int *)d->priv;
+    if (n < 1) return LNXRM_EINVAL;
+    long b = sys_ps2_read((u64)role);
+    if (b < 0) return b;
+    *(u8 *)buf = (u8)b;
+    return 1;
+}
+
+static long ps2_dev_write(struct dev *d, const void *buf, size_t n)
+{
+    int role = *(int *)d->priv;
+    if (n != 1) return LNXRM_EINVAL; /* one device byte per write */
+    long rc = sys_ps2_write((u64)role, ((const u8 *)buf)[0]);
+    return rc < 0 ? rc : 1; /* POSIX write returns the byte count */
+}
+
+static long ps2_dev_ioctl(struct dev *d, u64 req, u64 arg)
+{
+    int role = *(int *)d->priv;
+    switch (req) {
+    case LNXRM_PS2IO_CMD: return sys_ps2_cmd((u64)role, arg);
+    case LNXRM_PS2IO_IRQ: return sys_ps2_irq((u64)role, arg);
+    default: return LNXRM_ENOTTY;
+    }
+}
+
+static const struct dev_ops ps2_dev_ops = {
+    .open = ps2_dev_open,
+    .read = ps2_dev_read,
+    .write = ps2_dev_write,
+    .ioctl = ps2_dev_ioctl,
+    .close = ps2_dev_close,
+};
+
+/* /dev/dipc-kbd and /dev/dipc-mouse: names for the driver channels.  The
+ * backing door hands out THE channel file, so read()/write()/mmap() are the
+ * channel's own and a /dev open is indistinguishable from dipc_open(53). */
+static struct file *dipc_dev_backing(struct dev *d, int flags, long *err)
+{
+    (void)flags;
+    long rc = devf_admin_gate("dipc_open");
+    if (rc < 0) {
+        if (err) *err = rc;
+        return NULL;
+    }
+    return dipc_open_file((const char *)d->priv, err);
+}
+
+static const struct dev_ops dipc_dev_ops = {
+    .backing = dipc_dev_backing,
 };
 
 struct file_ops reg_fops = {
@@ -1069,6 +1487,21 @@ long console_write(struct file *f, const void *buf, size_t n)
 void vfs_init(void)
 {
     blk_cache_init();
+    /* /dev is a mount the kernel publishes for itself, so a device node is
+     * an ordinary path whatever (or whether) the disk root turns out to
+     * be.  Devices register here, once, and the nodes are resolvable from
+     * the first lookup. */
+    register_builtin(&devfs_ops, "/dev");
+    dev_register("console", &console_dev_ops, NULL);
+    dev_register("fb0", &fb_dev_ops, NULL);
+    /* Step4: the input stack as ordinary device nodes. */
+    dev_register("kbd0", &kbd_dev_ops, NULL);
+    dev_register("mouse0", &mouse_dev_ops, NULL);
+    dev_register("input0", &input_dev_ops, NULL);
+    dev_register("ps2-kbd", &ps2_dev_ops, &ps2_role_kbd);
+    dev_register("ps2-mouse", &ps2_dev_ops, &ps2_role_mouse);
+    dev_register("dipc-kbd", &dipc_dev_ops, (void *)LNXRM_KBD_CHANNEL);
+    dev_register("dipc-mouse", &dipc_dev_ops, (void *)LNXRM_MOUSE_CHANNEL);
 }
 
 /* True once a real filesystem answers at "/".  Lets the boot self-test skip
@@ -1255,7 +1688,7 @@ int vfs_mount_dev(const char *devname, const char *prefix)
         return LNXRM_EINVAL;
     }
 
-    int rc = register_mount(ops, priv, prefix);
+    int rc = register_mount(ops, priv, prefix, false);
     if (rc == 0)
         kprintf("[vfs] %s mounted at %s (device %s, explicit)\n",
                 ops == &ext2_ops ? "ext2" : "FAT32", prefix, devname);
@@ -1277,14 +1710,16 @@ static bool volume_has_init(struct fs_ops *ops, void *priv)
     return rc == 0 && vn.type == V_REG;
 }
 
-/* Where a volume may be mounted, in preference order.  Four entries is not
- * a coincidence: it is MAX_MOUNTS, so "some prefix here is free" and "the
- * table still has room" are the same statement. */
+/* Where a volume may be mounted, in preference order.  The four data
+ * placements (/ plus three spares) leave the rest of MAX_MOUNTS to the
+ * builtin /dev and explicit mount(2)s; the trailing NULLs are slots a data
+ * volume never takes and home_volume() skips. */
 static const char *const home_prefixes[MAX_MOUNTS] = {"/", "/mnt", "/mnt2", "/mnt3"};
 
 static const char *home_volume(bool has_init)
 {
     for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (i > 0 && !home_prefixes[i]) break;
         if (prefix_taken(home_prefixes[i])) continue;
         /* "/" is not a data slot: an init-less disk mounted there would
          * displace nothing -- it would just leave every path resolving
@@ -1479,7 +1914,7 @@ static int vfs_try_mount_one(struct blkdev *bd, void **mounted)
         kprintf("[vfs] no place left for %s\n", bd->name);
         return LNXRM_EFAIL;
     }
-    if (register_mount(ops, priv, where) != 0) return LNXRM_EFAIL;
+    if (register_mount(ops, priv, where, false) != 0) return LNXRM_EFAIL;
     if (mounted) *mounted = priv;
 
     /* C51: the FAT32 helpers that take no mount argument work through

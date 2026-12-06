@@ -11,11 +11,16 @@ extern "C" {
 enum vnode_type { V_REG, V_DIR, V_CHR, V_LNK };
 
 struct file;
+struct dev;
 
 struct vnode {
     enum vnode_type type;
     u64 size;
     void *fs_data; /* fs-private node */
+    /* V_CHR: the device a /dev node names (NULL for a character device with
+     * no devfs record behind it).  file_alloc() keys the device fops off
+     * this -- the type alone cannot say WHICH device the fd reaches. */
+    struct dev *devnode;
     struct fs_ops *ops;
     void *mnt_data; /* fs-private mount data (fs_ops.mnt) */
     /* Identity for stat(2), from the same lookup that fills the rest (0 =
@@ -68,6 +73,9 @@ struct file_ops {
     long (*read)(struct file *, void *buf, size_t n);
     long (*write)(struct file *, const void *buf, size_t n);
     long (*getdent)(struct file *, void *ubuf, size_t n);
+    /* ioctl(fd, req, arg): a flavour with no requests leaves it NULL and
+     * sys_ioctl() answers ENOTTY before anything is called. */
+    long (*ioctl)(struct file *, u64 req, u64 arg);
     int (*close)(struct file *);
 };
 
@@ -207,6 +215,10 @@ long vfs_stat_path_nofollow(const char *path, struct vfs_attr *out);
 
 long sys_read(int fd, void *buf, size_t n);
 long sys_write(int fd, const void *buf, size_t n);
+/* ioctl(70): hand `req`/`arg` to the opened file's own request door.  A fd
+ * naming no character device, and a device with no ioctl op, both answer
+ * LNXRM_ENOTTY -- the kernel reads neither scalar. */
+long sys_ioctl(int fd, u64 req, u64 arg);
 long sys_close(int fd);
 long sys_lseek(int fd, long off, int whence);
 long sys_getdent(int fd, void *ubuf, size_t len);

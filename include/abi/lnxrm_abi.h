@@ -21,9 +21,14 @@ enum lnxrm_errno {
     LNXRM_EBUSY = -16,
     LNXRM_EEXIST = -17,
     LNXRM_EXDEV = -18,
+    /* ioctl(2) on a descriptor that names no character device. */
+    LNXRM_ENODEV = -19,
     LNXRM_ENOTDIR = -20,
     LNXRM_EINVAL = -22,
     LNXRM_EMFILE = -24,
+    /* ioctl(2) on a device that has no request door, or a request it does
+     * not implement. */
+    LNXRM_ENOTTY = -25,
     LNXRM_ENOSPC = -28,
     /* link(2) on an inode already carrying EXT2_LINK_MAX names. */
     LNXRM_EMLINK = -31,
@@ -60,7 +65,7 @@ enum lnxrm_syscall_number {
 };
 
 #define LNXRM_SYSCALL_FIRST 0
-#define LNXRM_SYSCALL_LAST  69
+#define LNXRM_SYSCALL_LAST  47
 
 /* arch_prctl(56) codes -- S3.4 TLS.  Values are Linux's own
  * (arch/x86/include/uapi/asm/prctl.h) so a ported test can compare them
@@ -383,6 +388,47 @@ LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_rect) == 20, "fb_rect ABI");
 LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_char) == 20, "fb_char ABI");
 LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_str) == 24, "fb_str ABI");
 
+/* ioctl(70) request codes for the /dev/fb0 character device.  The device
+ * owns its whole command space (the dispatcher interprets neither scalar),
+ * so these six are the surface calls the old SYS_fb_* numbers spelled: a
+ * program opens /dev/fb0 once -- CAP_FB is checked there -- and then draws
+ * through the descriptor.  Arguments:
+ *   INFO  -> struct lnxrm_fb_info *   (kernel fills, draws nothing)
+ *   CLEAR -> the 0x00RRGGBB colour itself (no pointer)
+ *   FILL  -> struct lnxrm_fb_rect *
+ *   CHAR  -> struct lnxrm_fb_char *
+ *   PUTS  -> struct lnxrm_fb_str *
+ *   FLIP  -> no argument (publishes what was drawn) */
+#define LNXRM_FBIO_INFO  0xFB00
+#define LNXRM_FBIO_CLEAR 0xFB01
+#define LNXRM_FBIO_FILL  0xFB02
+#define LNXRM_FBIO_CHAR  0xFB03
+#define LNXRM_FBIO_PUTS  0xFB04
+#define LNXRM_FBIO_FLIP  0xFB05
+
+/* Step4 input-stack device requests.  Each /dev character device owns its
+ * own command space exactly like /dev/fb0, and every multi-field request
+ * passes a user pointer in `arg`.
+ *
+ *   /dev/kbd0    INFO -> struct lnxrm_kbd_info *
+ *                read() = one console key byte; write() = inject bytes
+ *   /dev/mouse0  INFO -> struct lnxrm_mouse_info *
+ *                read() = one struct lnxrm_mouse_state
+ *   /dev/input0  INFO -> struct lnxrm_input_info *
+ *                WAIT -> struct lnxrm_input_wait * (blocking read)
+ *                read() = one struct lnxrm_input_event (non-blocking)
+ *   /dev/ps2-kbd, /dev/ps2-mouse
+ *                CMD  -> the 0..0xFF command byte itself
+ *                IRQ  -> 0 stop the byte channel, 1 start it
+ *                read() = one device byte; write() = one device byte
+ *                (open() claims the role, close() releases it) */
+#define LNXRM_KBDIO_INFO    0x4B00
+#define LNXRM_MOUSEIO_INFO  0x4D00
+#define LNXRM_INPUTIO_INFO  0x4900
+#define LNXRM_INPUTIO_WAIT  0x4901
+#define LNXRM_PS2IO_CMD     0x5000
+#define LNXRM_PS2IO_IRQ     0x5001
+
 /* kbd_info (36): the keyboard/input-stream counters a keyboard probe
  * wants.  capacity is the ring's usable size (255: full at in_w+1==in_r),
  * pending is what a kbd_get would answer, pushed/dropped are the ring's
@@ -491,6 +537,16 @@ struct lnxrm_input_event {
 };
 
 LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_input_event) == 24, "input event ABI");
+
+/* input0's blocking door (ioctl LNXRM_INPUTIO_WAIT).  The event buffer
+ * leads so input_event_wait() can fill it in place; ms follows it and is
+ * 0 = poll, (uint64_t)-1 = wait for an event or a signal forever. */
+struct lnxrm_input_wait {
+    struct lnxrm_input_event ev;
+    uint64_t ms;
+};
+
+LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_input_wait) == 32, "input_wait ABI");
 
 /* input_info (40): the unified queue's counters, the same shape and the
  * same honesty as kbd_info (36) and mouse_info (38): capacity/pending

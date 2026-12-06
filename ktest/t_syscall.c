@@ -185,26 +185,33 @@ static void test_syscall_pointer_sweep(void)
     K_EXPECT_EQ(syscall_probe(SYS_uname, 0, 0, 0), LNXRM_EFAULT);
     K_EXPECT_EQ(syscall_probe(SYS_uname, NONCANON, 0, 0), LNXRM_EFAULT);
 
-    /* fb_info: no capability or owner gate, so this is pure validation */
-    K_EXPECT_EQ(syscall_probe(SYS_fb_info, (u64)klocal, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_fb_info, 0, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_fb_info, p_info, 0, 0), 0);
+    /* /dev/fb0: info and drawing are ioctl requests now.  Opening the node
+     * is the CAP_FB gate; the requests below only validate their pointers.
+     * The request number picks the operation, the third argument is the
+     * same struct the retired fb_* rows used to take. */
+    long fbfd = sys_open("/dev/fb0", O_RDWR);
+    K_ASSERT(fbfd >= 0);
+    K_EXPECT_EQ(sys_ioctl((int)fbfd, LNXRM_FBIO_INFO, (u64)klocal), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fbfd, LNXRM_FBIO_INFO, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fbfd, LNXRM_FBIO_INFO, p_info), 0);
     struct lnxrm_fb_info fin;
     uget(&fin, p_info, sizeof(fin));
     K_EXPECT(fin.width > 0 && fin.height > 0);
 
-    /* the five drawing calls: gates pass for this caller (kxld holds every
-     * capability, the surface is free), then the pointer check refuses */
+    /* the drawing requests: the node is open (gate passed, the surface is
+     * free), then the pointer check refuses */
     K_ASSERT_EQ(fb_owner_get(), 0);
-    K_EXPECT_EQ(syscall_probe(SYS_fb_fill, (u64)klocal, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_fb_fill, 0, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_fb_char, NONCANON, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_fb_puts, UNMAPPED, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_fb_flip, 0, 0, 0), 0); /* pointer-free publish */
+    K_EXPECT_EQ(sys_ioctl((int)fbfd, LNXRM_FBIO_FILL, (u64)klocal), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fbfd, LNXRM_FBIO_FILL, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fbfd, LNXRM_FBIO_CHAR, NONCANON), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fbfd, LNXRM_FBIO_PUTS, UNMAPPED), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fbfd, LNXRM_FBIO_FLIP, 0), 0); /* pointer-free publish */
     /* two-level check: a well-formed struct whose string field is bad */
     struct lnxrm_fb_str fs = {0, 0, 0xffffff, 0, (const char *)NONCANON};
     uput(p_fbs, &fs, sizeof(fs));
-    K_EXPECT_EQ(syscall_probe(SYS_fb_puts, p_fbs, 0, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fbfd, LNXRM_FBIO_PUTS, p_fbs), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fbfd, 0x1234, 0), LNXRM_ENOTTY);
+    K_EXPECT_EQ(sys_close((int)fbfd), 0);
 
     /* ps: bad buffers refused, NULL with max 0 stays the legal count-only
      * form, a real buffer answers */

@@ -21,7 +21,7 @@
 - `include/abi/lnxrm_syscalls.def` 是 X-macro 的唯一列表：编号、名字、入口、门、门名。
 - `include/abi/lnxrm_abi.h` 用编译期断言校验编号与结构体布局；用户态与内核共用这份定义。
 - `kernel/core/syscall.c` 的 `sysents[]` 由 `.def` 展开；新增编号只需改 `.def` + 实现函数 + `lnxrm_syscalls.def` 的末尾计数。
-- **只追加不重排**：编号是 ABI，已发布的编号不能改；删除的编号留空洞并在表里标 retired（当前实现没有空洞）。
+- **只追加不重排**：编号是 ABI，已发布的编号不能改。`/dev` 抽象（2026-12-06）一次性退役了 23 个私有编号（fb/kbd/mouse/input/dipc/ps2），剩余 48 项压紧为 `0..47`（`ioctl=47`）——这次是唯一一次重排，用户态与内核同批重建。此后恢复"只追加、删除留洞"的规则。
 - ABI 结构体（`lnxrm_stat`、`timespec`、`utsname`、`ps_entry`、`dirent`、`fb_info`、`sigaction` 等）都有 `_Static_assert` 锁布局；改字段必须全量重编用户态。
 
 ## 5.3 参数与指针
@@ -36,11 +36,11 @@
 | 门 | 语义 | 拒绝 |
 |---|---|---|
 | `GATE_ADMIN` | 需要 `CAP_SYS_ADMIN` | `-EACCES` + 一行回执 |
-| `GATE_FB` | 需要 `CAP_FB` | `-EACCES` + 一行回执 |
-| `fb_owner_gate` | 同一时刻只允许一个画屏归属者 | `-EACCES` + 回执 |
+| 设备 open 门 | `/dev/fb0` 需 `CAP_FB`；`/dev/kbd0`、`/dev/mouse0`、`/dev/input0`、`/dev/ps2-*`、`/dev/dipc-*` 需 `CAP_SYS_ADMIN` | `-EACCES` + 一行回执 |
+| `fb_owner_gate` | 同一时刻只允许一个画屏归属者（设备层，`kernel/fs/vfs.c`） | `-EACCES` + 回执 |
 | 无门 | 普通用户可用 | — |
 
-顺序是硬的：**先能力门，后归属门**。`fb_info` 两道门都不过（只读几何信息）。
+顺序是硬的：**先能力门，后归属门**。`/dev/fb0` 的 `FBIO_INFO` 只读几何信息，不过归属门；画屏请求先过 open 时的 `CAP_FB`，再过 `fb_owner_gate`。
 
 ## 5.5 syscall 分类（找实现用）
 
@@ -52,9 +52,9 @@
 | 内存 | `brk/mmap/munmap/mprotect` | `kernel/core/syscall.c`、`kernel/mm/vma.c` |
 | 文件系统 | `mkdir/unlink/rmdir/rename/stat/lstat/symlink/link/readlink/sync/mount/umount/chdir/getcwd` | `kernel/fs/vfs.c` + 根 fs 的 `fs_ops` |
 | 时间 | `nanosleep/gettimeofday` | `kernel/sched/sched.c`、`kernel/core/rtc.c` |
-| IPC | `pipe/shm_open/shm_unlink/dipc_open/dipc_recv/dipc_send` | `kernel/fs/pipe.c`、`shm.c`、`ipc/dipc.c` |
-| 图形 | `fb_info/fb_clear/fb_fill/fb_char/fb_puts/fb_flip` | `kernel/drivers/framebuffer.c` |
-| 输入 | `kbd_*/mouse_*/input_*/ps2_*` | `kernel/drivers/`、`kernel/core/syscall.c` |
+| IPC | `pipe/shm_open/shm_unlink`（驱动通道走 `/dev/dipc-*`） | `kernel/fs/pipe.c`、`shm.c`、`ipc/dipc.c` |
+| 图形 | `ioctl(/dev/fb0)`：`FBIO_INFO/CLEAR/FILL/CHAR/PUTS/FLIP` | `kernel/fs/vfs.c`、`kernel/drivers/framebuffer.c` |
+| 输入 | `open/read/write/ioctl(/dev/kbd0,mouse0,input0,ps2-*)` | `kernel/fs/vfs.c`、`kernel/drivers/` |
 | 系统 | `uname/setuid/reboot/shutdown/arch_prctl` | `kernel/core/`、`kernel/irq/acpi.c` |
 
 ## 5.6 加一个 syscall 的步骤
@@ -66,7 +66,7 @@
 5. 在 `userland/bin/systest.c` 加 `tag=value` 检查，并在 `scripts/smoke_test.py` 的 `SYSTEST_TAGS` 里加一条判据。
 6. 跑 `make smoke`：boot 阶段会验证编号连续/门行为，shell 阶段验证实调用。
 
-**编号不重排**；如果新 syscall 需要新结构体，先加 `_Static_assert` 再写实现。
+**编号不重排**（`/dev` 抽象那一次压紧除外）；如果新 syscall 需要新结构体，先加 `_Static_assert` 再写实现。
 
 ## 5.7 swapgs 与 TLS（入口/出口必须成对）
 

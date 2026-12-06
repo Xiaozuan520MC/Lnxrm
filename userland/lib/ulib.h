@@ -251,62 +251,7 @@ static inline long kgetcwd(char *buf, size_t len)
 static inline long kpipe(int fds[2])
 { return syscall1(SYS_pipe, (long)fds); }
 
-/* dipc_open(53): attach to a driver channel that the KERNEL created --
- * there is no dipc_create call, because which drivers exist is a kernel
- * decision, not a process's, and eight channels is the whole table.
- * `flags` must be 0 (a channel has no mode or creation flag to choose).
- *
- * Returns the descriptor, or -EACCES (this row carries CAP_SYS_ADMIN, and
- * root holds it by construction), -ENOENT (no such channel), -EINVAL (empty
- * name, interior '/', a non-zero flag), -ENAMETOOLONG (32 bytes or more) or
- * -EMFILE.  The descriptor is an ordinary one: kmmap_file() maps the
- * channel's ring page, fork() hands it along, close() releases it -- and
- * read()/write() on it are EBADF, because the bytes live in the ring, not
- * behind a cursor. */
-static inline long kdipc_open(const char *name, long flags)
-{ return syscall2(SYS_dipc_open, (long)name, flags); }
-
-/* dipc_recv(54): take up to `len` bytes (1..LNXRM_DIPC_RECV_MAX) out of the
- * channel and into buf.  Returns the count (>= 1), -EAGAIN when the ring is
- * empty and LNXRM_DIPC_NONBLOCK was passed, -EINTR when an actionable signal
- * cut the wait short, or -EINVAL (len 0 or too large, an unknown flag),
- * -EFAULT (buf not writable), -EBADF (not a channel).  Blocking on an empty
- * channel is the default -- the driver's main loop lives here. */
-static inline long kdipc_recv(int fd, void *buf, size_t len, long flags)
-{ return sys_call6(SYS_dipc_recv, fd, (long)buf, (long)len, flags, 0, 0); }
-
-/* dipc_send(55): the driver's answer -- `len` bytes (1..1024) handed to the
- * sink this channel was created with, which is kernel code.  Returns what
- * the sink returned, or -EINVAL (len 0 or too large, a flag, or a channel
- * with no sink), -EFAULT, -EBADF.  Flags must be 0. */
-static inline long kdipc_send(int fd, const void *buf, size_t len, long flags)
-{ return sys_call6(SYS_dipc_send, fd, (long)buf, (long)len, flags, 0, 0); }
-
-/* PS/2 bus broker (60..65, S4.3): the ring3 keyboard/mouse drivers own
- * their device's reset/probe/protocol; these calls are the only way they
- * touch the i8042.  `role` is LNXRM_PS2_KBD or LNXRM_PS2_MOUSE.
- *
- * claim masks that role's IRQ (so init replies are not eaten) and may
- * answer -EAGAIN while the other role is still initializing -- retry a
- * few times with ksleep_ms().  read answers one reply byte, -EAGAIN when
- * the port is empty (poll), or -EACCES when this task does not own the
- * role.  write sends one byte to 0x60 (mouse gets the 0xD4 prefix);
- * cmd writes 0x64.  irq(role, 1) ends init and unmasks the IRQ; release
- * restores the kernel fallback and is also implied by process exit. */
-static inline long kps2_claim(int role)
-{ return syscall1(SYS_ps2_claim, role); }
-static inline long kps2_release(int role)
-{ return syscall1(SYS_ps2_release, role); }
-static inline long kps2_cmd(int role, int val)
-{ return syscall2(SYS_ps2_cmd, role, val); }
-static inline long kps2_write(int role, int val)
-{ return syscall2(SYS_ps2_write, role, val); }
-static inline long kps2_read(int role)
-{ return syscall1(SYS_ps2_read, role); }
-static inline long kps2_irq(int role, int on)
-{ return syscall2(SYS_ps2_irq, role, on); }
-
-/* arch_prctl(56): the TLS door (S3.4).  `code` is one of the LNXRM_ARCH_* * values from lnxrm_abi.h -- Linux's own numbering -- and `addr` is the
+/* arch_prctl(39): the TLS door (S3.4).  `code` is one of the LNXRM_ARCH_* * values from lnxrm_abi.h -- Linux's own numbering -- and `addr` is the
  * segment base to install (SET_*) or a user buffer that receives the
  * current one (GET_*), which is exactly Linux arch_prctl's shape.
  *
@@ -320,38 +265,6 @@ static inline long kps2_irq(int role, int on)
 static inline long karch_prctl(int code, u64 addr)
 { return syscall2(SYS_arch_prctl, code, (long)addr); }
 
-/* keyboard 34-36: get drains one buffered key (EAGAIN when empty),
- * inject types bytes on the console's behalf -- both CAP_SYS_ADMIN;
- * info is the open counter reader (32-byte struct, see lnxrm_abi.h) */
-static inline long kkbd_get(void)
-{ return syscall1(SYS_kbd_get, 0); }
-static inline long kkbd_inject(const char *s, u32 len)
-{ return syscall2(SYS_kbd_inject, (long)s, (long)len); }
-static inline long kkbd_info(struct lnxrm_kbd_info *k)
-{ return syscall1(SYS_kbd_info, (long)k); }
-
-static inline long kmouse_get(struct lnxrm_mouse_state *m)
-{ return syscall1(SYS_mouse_get, (long)m); }
-
-static inline long kmouse_info(struct lnxrm_mouse_info *m)
-{ return syscall1(SYS_mouse_info, (long)m); }
-
-/* unified input event queue 39-40: one stream over both input producers
- * (keyboard makes with their modifier flags, relative motion, button
- * changes, wheel) -- the compositor's read surface.  pop answers 1 and
- * fills the 24-byte event, EAGAIN when empty, EACCES without
- * CAP_SYS_ADMIN (raw keys ride inside); info is the open reader. */
-static inline long kinput_pop(struct lnxrm_input_event *e)
-{ return syscall1(SYS_input_pop, (long)e); }
-static inline long kinput_info(struct lnxrm_input_info *i)
-{ return syscall1(SYS_input_info, (long)i); }
-/* unified input event queue 41: blocking pop.  Returns 1 (event copied),
- * LNXRM_EAGAIN (ms==0, empty queue), LNXRM_EINTR (signal), 0 (timeout),
- * -EACCES (no CAP_SYS_ADMIN), -EFAULT (bad pointer).  ms is milliseconds;
- * (u64)-1 waits for an event or a signal only. */
-static inline long kinput_wait(struct lnxrm_input_event *e, u64 ms)
-{ return syscall2(SYS_input_wait, (long)e, (long)ms); }
-
 /* Drop (or, as root, set) this process's uid.  Root may name any uid;
  * naming a uid other than 0 clears the tier to user and every capability
  * with it -- irreversible from there, which is what makes the T-031
@@ -359,20 +272,33 @@ static inline long kinput_wait(struct lnxrm_input_event *e, u64 ms)
 static inline long ksetuid(u32 uid)
 { return syscall1(SYS_setuid, (long)uid); }
 
-/* framebuffer (colours are true-colour 0x00RRGGBB, see framebuffer.h) */
-static inline long kfb_info(struct lnxrm_fb_info *info)
-{ return syscall1(SYS_fb_info, (long)info); }
-static inline long kfb_clear(u32 color)
-{ return syscall1(SYS_fb_clear, (long)color); }
-static inline long kfb_fill(struct lnxrm_fb_rect *r)
-{ return syscall1(SYS_fb_fill, (long)r); }
-static inline long kfb_char(struct lnxrm_fb_char *c)
-{ return syscall1(SYS_fb_char, (long)c); }
-static inline long kfb_puts(struct lnxrm_fb_str *s)
-{ return syscall1(SYS_fb_puts, (long)s); }
+/* ---- ioctl(47) --------------------------------------------------------
+ * The dispatcher interprets neither scalar: a device owns its whole command
+ * space.  /dev/fb0 is the first device with requests, so the framebuffer
+ * helpers below all reach it through this one door. */
+static inline long kioctl(int fd, u64 req, u64 arg)
+{ return sys_call3(SYS_ioctl, fd, (long)req, (long)arg); }
+
+/* ---- framebuffer (colours are true-colour 0x00RRGGBB) ----------------
+ * CAP_FB is checked when /dev/fb0 is opened, so a program opens one
+ * descriptor with kfb_open() and draws through it.  `fd` is that
+ * descriptor (any descriptor naming the device works). */
+static inline long kfb_open(void)
+{ return kopen("/dev/fb0", 2); } /* 2 == O_RDWR */
+static inline long kfb_info(int fd, struct lnxrm_fb_info *info)
+{ return kioctl(fd, LNXRM_FBIO_INFO, (u64)info); }
+static inline long kfb_clear(int fd, u32 color)
+{ return kioctl(fd, LNXRM_FBIO_CLEAR, (u64)color); }
+static inline long kfb_fill(int fd, struct lnxrm_fb_rect *r)
+{ return kioctl(fd, LNXRM_FBIO_FILL, (u64)r); }
+static inline long kfb_char(int fd, struct lnxrm_fb_char *c)
+{ return kioctl(fd, LNXRM_FBIO_CHAR, (u64)c); }
+static inline long kfb_puts(int fd, struct lnxrm_fb_str *s)
+{ return kioctl(fd, LNXRM_FBIO_PUTS, (u64)s); }
 /* publish the back surface: draw a frame with the calls above, then flip
  * once so it lands as one frame (no-op cost-wise when nothing drew) */
-static inline long kfb_flip(void) { return syscall1(SYS_fb_flip, 0); }
+static inline long kfb_flip(int fd)
+{ return kioctl(fd, LNXRM_FBIO_FLIP, 0); }
 
 /* ---- mini libc ---- */
 size_t xstrlen(const char *);

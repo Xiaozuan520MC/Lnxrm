@@ -152,3 +152,10 @@
   - **测试**：`ktest/t_ext2.c` 新增 `test_ext2_hard_links` 与 `test_ext2_symlinks`，直接断言盘上 `i_links_count`、`i_mode`、fast/slow 的 `i_blocks`/`i_size`、目录项 `FT_SYMLINK`、`ELOOP/ENOTDIR/EACCES/EEXIST`，并在收尾核对 inode/block 计数回到 forge 初值。`smoke_test.py` 的 `SYSTEST_TAGS` 增加 M3 判据（硬/软链接、路径边界），shell 增加 `ln -s`/`ln`/`ls @`/`cat` 链接的步骤。
   - **已知边界**：绝对软链接目标在“所属卷根”解析，不跨 mount（当前 VFS 把整条路径交给 fs 解析）；`open(O_CREAT)` 落在悬空软链接上返回 `EEXIST`，不会创建目标；外部镜像里超过 255 字节的 target 解析时 `ENAMETOOLONG`；FAT32 无链接语义。
   - **实测**：`make smoke` **PASS 1506/1506**（默认档 + 伪造 ext2 + 矩阵；`kvm` 档本机 SKIP，QEMU 报 `failed to initialize kvm: Permission denied`）。较 M2 的 1259 基线新增 247 条：39 条 systest M3 判据 × 5 个档 + 10 条 shell 链接步骤 × 5 个档 + 2 条 `/bin/ln` 产物检查。定向 QEMU 与各档串口日志中 `m3.*` 全部符合预期（`hard.nlink=2`、`sym.loop=-40`、`sym.file.trailing=-20` 等）。全部启动结束后 `e2fsck -n build/disk.img` 仍干净（50/16384 文件，1101/16384 块）。
+
+- **2026-12-06 `/dev` 抽象（Step1–5）**：把字符设备从私有 syscall 搬到 `/dev`，并一次性压紧编号。
+  - **devfs**：新增 `struct dev`/`struct dev_ops`（`include/sys/dev.h`）与 `kernel/fs/devfs.c`；`struct vnode` 增加 `dev` 指针；`/dev` 作为内置挂载点；`console` 迁移到 `/dev/console`。
+  - **ioctl(47)**：Linux 形状 `ioctl(fd, req, arg)`，内核不解释请求，原样转给设备的 `ioctl`；无请求门的设备与普通 fd 回 `-ENOTTY`。
+  - **设备节点**：`/dev/fb0`（`FBIO_INFO/CLEAR/FILL/CHAR/PUTS/FLIP`）、`/dev/kbd0`、`/dev/mouse0`、`/dev/input0`（`read` 取事件/字节，`ioctl` 取 info，`INPUTIO_WAIT` 阻塞读）、`/dev/ps2-kbd`、`/dev/ps2-mouse`（open=claim、close=release、`PS2IO_CMD/IRQ`）、`/dev/dipc-kbd`、`/dev/dipc-mouse`（backing file 复用通道的 read/write/mmap/close）。open 时做能力门：fb 需 `CAP_FB`，其余需 `CAP_SYS_ADMIN`。
+  - **编号**：删除 23 个私有号（fb 23-27/32、kbd 34-36、mouse 37-38、input 39-41、dipc 53-55、ps2 60-65），剩余 48 项压紧为 `0..47`，`ioctl=47`；`LNXRM_SYSCALL_LAST` 70→47。`ulib` 删除 `kkbd_*/kmouse_*/kinput_*/kdipc_*/kps2_*` 包装，`systest` 与 `ktest` 改为走 `/dev`（t_abi 硬钉 `SYS_rename=25`、`SYS_ioctl=47`）。
+  - **实测**：`make smoke` **PASS 1446/1446 checks**（默认档 + 伪造 ext2 + `mem128`/`mem2048`/`dual-disk`/`iso`；`kvm` 档本机 SKIP）；ktest **177 cases / 5668 checks，0 failed，2 skipped**；`e2fsck -n build/disk.img` 无问题。另修 `userland/Makefile` 的模块依赖文件路径（`usero/mod/*.d` → `usero/pic/mod/*.d`）：此前头文件改动不会触发 `.km` 重编译，镜像里的模块仍带旧号（`ioctl=70`），`PS2IO_IRQ` 失败后模块静默退出、角色无人持有。

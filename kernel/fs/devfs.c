@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/* The builtin /dev mount.  It owns no blocks and has no private mount data:
+ * a node there is a struct dev from the table below, and every door is the
+ * device's own.
+ *
+ * This replaced the old arrangement where /dev was resurrected by vfs_lookup
+ * whenever the on-disk filesystem answered "no such file".  A builtin mount
+ * makes /dev routable like any other prefix -- and, because it is routed, an
+ * ordinary root that happens to carry a /dev directory can no longer shadow
+ * the kernel's devices. */
+#include <sys/dev.h>
+#include <sys/vfs.h>
+#include <console.h>
+
+#define MAX_DEVS 16
+
+static struct dev devs[MAX_DEVS];
+static int dev_count;
+
+struct dev *dev_register(const char *name, const struct dev_ops *ops, void *priv)
+{
+    if (!name || !name[0] || !ops || dev_count >= MAX_DEVS) return NULL;
+    for (int i = 0; i < dev_count; i++)
+        if (!strcmp(devs[i].name, name)) return NULL;
+
+    struct dev *d = &devs[dev_count];
+    d->name = name;
+    d->ops = ops;
+    d->priv = priv;
+    d->ino = (u64)dev_count + 1;
+    dev_count++;
+    return d;
+}
+
+/* `path` is relative to the mount root, so /dev is "" and
+ * /dev/console is "console". */
+static int devfs_lookup(void *mnt, const char *path, struct vnode *vn)
+{
+    (void)mnt;
+    char p[32];
+    strncpy(p, path, sizeof(p) - 1);
+    p[sizeof(p) - 1] = 0;
+    size_t n = strlen(p);
+    while (n > 1 && p[n - 1] == '/') p[--n] = 0;
+    if (!p[0]) n = 0;
+
+    if (!n) {
+        vn->type = V_DIR;
+        vn->ops = &devfs_ops;
+        vn->ino = 0;
+        vn->ro = false;
+        vn->nlink = 1;
+        return 0;
+    }
+    for (int i = 0; i < dev_count; i++) {
+        if (strcmp(p, devs[i].name)) continue;
+        vn->type = V_CHR;
+        vn->devnode = &devs[i];
+        vn->ops = &devfs_ops;
+        vn->ino = devs[i].ino;
+        vn->ro = false;
+        vn->nlink = 1;
+        return 0;
+    }
+    return LNXRM_ENOENT;
+}
+
+static int devfs_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_out *d)
+{
+    (void)mnt;
+    (void)dirnode;
+    if (*cookie >= (u64)dev_count) return LNXRM_EFAIL; /* exhausted */
+    struct dev *dv = &devs[*cookie];
+    (*cookie)++;
+
+    memset(d, 0, sizeof(*d));
+    strncpy(d->name, dv->name, sizeof(d->name) - 1);
+    d->name[sizeof(d->name) - 1] = 0;
+    d->type = 3; /* DT_CHR */
+    d->ino = dv->ino;
+    return 0;
+}
+
+struct fs_ops devfs_ops = {
+    .lookup = devfs_lookup,
+    .getdent = devfs_getdent,
+};

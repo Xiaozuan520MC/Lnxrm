@@ -20,6 +20,10 @@
 static volatile int got_sig;
 static volatile int got_no;
 
+/* /dev/fb0 opened once by main (as root) and shared with the fb tests
+ * below; every fb call is an ioctl on this descriptor now. */
+static int fb_fd = -1;
+
 static void on_sigusr1(int sig)
 {
     got_sig = 1;
@@ -521,21 +525,21 @@ static void t_fb_owner(void)
     if (op == 0) {
         /* the holder: claim by drawing, then outlive a failed attempt */
         struct lnxrm_fb_rect mine = {0, 0, 8, 8, 0x002266cc};
-        say("fb.owner.grab", kfb_fill(&mine)); /* 0: nobody held it */
+        say("fb.owner.grab", kfb_fill(fb_fd, &mine)); /* 0: nobody held it */
 
         long dp = kfork();
         if (dp == 0) {
             struct lnxrm_fb_rect theirs = {0, 0, 8, 8, 0x00cc2222};
             /* root, so CAP_FB is not what turns this down: -13 here
              * is the owner gate, and the kernel logs which pids */
-            say("fb.owner.denied", kfb_fill(&theirs));
+            say("fb.owner.denied", kfb_fill(fb_fd, &theirs));
             kexit(0);
         }
         kwaitpid(dp, &st, 0); /* the refusal is on the console by now */
 
         /* the loser exiting released nothing: it was never the
          * holder, so the holder still draws on its own surface */
-        say("fb.owner.held", kfb_fill(&mine)); /* 0 */
+        say("fb.owner.held", kfb_fill(fb_fd, &mine)); /* 0 */
         kexit(0); /* ...and only now does it stop holding it */
     }
     kwaitpid(op, &st, 0); /* the holder is gone */
@@ -543,7 +547,7 @@ static void t_fb_owner(void)
     long rp = kfork();
     if (rp == 0) {
         struct lnxrm_fb_rect r = {0, 0, 8, 8, 0x00cc2222};
-        say("fb.owner.released", kfb_fill(&r)); /* 0: free for the next one */
+        say("fb.owner.released", kfb_fill(fb_fd, &r)); /* 0: free for the next one */
         kexit(0);
     }
     kwaitpid(rp, &st, 0);
@@ -557,7 +561,7 @@ static void t_fb_owner(void)
 static void t_fb_draw(void)
 {
     struct lnxrm_fb_info info = {0, 0, 0, 0};
-    say("fb.info.ret", kfb_info(&info));
+    say("fb.info.ret", kfb_info(fb_fd, &info));
     say("fb.info.w", info.width);
     say("fb.info.h", info.height);
     say("fb.info.bpp", info.bpp);
@@ -565,16 +569,16 @@ static void t_fb_draw(void)
     say("fb.info.sane", info.width == 0 || (info.height > 0 && info.pitch >= info.width));
 
     struct lnxrm_fb_rect r = {0, 0, 64, 16, 0x002266cc}; /* RGB blue block */
-    say("fb.fill", kfb_fill(&r));
+    say("fb.fill", kfb_fill(fb_fd, &r));
     struct lnxrm_fb_rect off = {info.width + 16, info.height + 16, 64, 64, 0x00cc2222};
-    say("fb.clipped", kfb_fill(&off)); /* outside the screen: 0, no write */
+    say("fb.clipped", kfb_fill(fb_fd, &off)); /* outside the screen: 0, no write */
 
     struct lnxrm_fb_char ch = {8, 8, 'X', 0x00ffffff, 0x00000000}; /* white X */
-    say("fb.char", kfb_char(&ch));
+    say("fb.char", kfb_char(fb_fd, &ch));
     struct lnxrm_fb_str str = {8, 32, 0x0033ff66, 0x00000000, "systest"};
-    say("fb.puts", kfb_puts(&str));
-    say("fb.clear", kfb_clear(0x00000000));
-    say("fb.badptr", kfb_info((struct lnxrm_fb_info *)0x10)); /* -14 EFAULT */
+    say("fb.puts", kfb_puts(fb_fd, &str));
+    say("fb.clear", kfb_clear(fb_fd, 0x00000000));
+    say("fb.badptr", kfb_info(fb_fd, (struct lnxrm_fb_info *)0x10)); /* -14 EFAULT */
 }
 
 /* ---- T-031 checkpoints: the capability gates, seen from below ----
@@ -607,17 +611,12 @@ static void t_cap_gates(void)
         struct disk_ent devs[4];
         say("user.diskinfo", kdiskinfo(devs, 4)); /* -13 CAP_SYS_ADMIN */
 
-        /* fb_info is deliberately the one that stays open: it reads
-         * geometry and draws nothing, so there is nothing to gate. */
-        struct lnxrm_fb_info info = {0, 0, 0, 0};
-        say("user.fb.info", kfb_info(&info)); /* 0 */
-        say("user.fb.clear", kfb_clear(0));   /* -13 CAP_FB */
-        struct lnxrm_fb_rect r = {0, 0, 1, 1, 0};
-        say("user.fb.fill", kfb_fill(&r)); /* -13 CAP_FB */
-        struct lnxrm_fb_char ch = {8, 8, 'X', 0x00ffffff, 0};
-        say("user.fb.char", kfb_char(&ch)); /* -13 CAP_FB */
-        struct lnxrm_fb_str str = {8, 8, 0x00ffffff, 0, "x"};
-        say("user.fb.puts", kfb_puts(&str)); /* -13 CAP_FB */
+        /* CAP_FB is checked when /dev/fb0 is opened, not per request.
+         * The child inherits the parent's descriptor, so it hands that
+         * back first: the fresh open is what the demoted tier is
+         * refused, and no descriptor means no surface. */
+        if (fb_fd >= 0) kclose(fb_fd);
+        say("user.fb.open", kopen("/dev/fb0", 2)); /* -13 CAP_FB */
 
         /* the kill gate reads the tier as well: a different uid with
          * no CAP_KILL puts the root parent out of reach, while a
@@ -629,28 +628,13 @@ static void t_cap_gates(void)
         say("user.kill.all", kkill(-1, SIGTERM)); /* -13 */
         say("user.kill.all.probe", kkill(-1, 0)); /* -13 */
 
-        /* kbd_get consumes the shared input stream and kbd_inject
-         * types on its behalf -- CAP_SYS_ADMIN for both; kbd_info is
-         * the open counter reader, so it must answer 0 even here. */
-        say("user.kbd.get", kkbd_get());             /* -13 */
-        say("user.kbd.inject", kkbd_inject("x", 1)); /* -13 */
-        struct lnxrm_kbd_info ku = {0};
-        say("user.kbd.info", kkbd_info(&ku));        /* 0 */
-
-        /* mouse_get pops single-shot pointer state (CAP_SYS_ADMIN
-         * for consuming it), mouse_info stays the open reader. */
-        say("user.mouse.get", kmouse_get(0));        /* -13 */
-        struct lnxrm_mouse_info mu = {0};
-        say("user.mouse.info", kmouse_info(&mu));    /* 0 */
-
-        /* unified queue 39-40: KEY events carry the raw decoded keys,
-         * so consuming them gates exactly like kbd_get/mouse_get; the
-         * counter reader stays open. */
-        struct lnxrm_input_event evu = {0};
-        say("user.input.pop", kinput_pop(&evu));  /* -13 */
-        struct lnxrm_input_info iu = {0};
-        say("user.input.info", kinput_info(&iu)); /* 0 */
-        say("user.input.wait", kinput_wait(&evu, 100)); /* -13: demoted tier refused */
+        /* The raw input devices are /dev character nodes now: the open
+         * itself is the CAP_SYS_ADMIN gate, so a demoted tier never gets a
+         * descriptor to read, write or ioctl. */
+        say("user.kbd.open", kopen("/dev/kbd0", 2));   /* -13 */
+        say("user.mouse.open", kopen("/dev/mouse0", 2)); /* -13 */
+        say("user.input.open", kopen("/dev/input0", 2)); /* -13 */
+        say("user.ps2.open", kopen("/dev/ps2-kbd", 2));  /* -13 */
 
         kexit(0);
     }
@@ -694,8 +678,8 @@ static void t_cap_gates(void)
         struct disk_ent rdevs[4];
         say("root.diskinfo", kdiskinfo(rdevs, 4) > 0);
         struct lnxrm_fb_info rinfo = {0, 0, 0, 0};
-        say("root.fb.info", kfb_info(&rinfo));
-        say("root.fb.clear", kfb_clear(0));
+        say("root.fb.info", kfb_info(fb_fd, &rinfo));
+        say("root.fb.clear", kfb_clear(fb_fd, 0));
         /* CAP_KILL on the broadcast: only the sig==0 probe, so the
          * control cannot terminate the shell sitting above us */
         say("root.kill.all.probe", kkill(-1, 0));
@@ -962,15 +946,19 @@ static void t_sync(void)
     kunlink("/st_27");
 }
 
-/* ---- kbd 34-36: the input stream, exercised from ring 3 ----
+/* ---- /dev/kbd0: the input stream, exercised from ring 3 ----
  * The harness types only between steps, so plain kbd info reports an
  * empty ring; the inject->get->EAGAIN roundtrip then runs against the
  * synthesized 'kbd0' (last-4 comparison, so stray console traffic
  * before the inject would distort counts instead of hiding). */
 static void t_kbd(void)
 {
+    long fd = kopen("/dev/kbd0", 2);
+    say("kbd.open", fd);
+    if (fd < 0) return;
+
     struct lnxrm_kbd_info ki = {0};
-    say("kbd.info.ret", kkbd_info(&ki));
+    say("kbd.info.ret", kioctl(fd, LNXRM_KBDIO_INFO, (u64)&ki));
     say("kbd.info.pending0", ki.pending);
     say("kbd.info.capacity", ki.capacity);
     say("kbd.info.sane", ki.pending <= ki.capacity && ki.dropped <= ki.pushed_total);
@@ -979,28 +967,31 @@ static void t_kbd(void)
         say("kbd.skip", 1); /* typed-ahead bytes: never drain the sh's */
     } else {
         static const char msg[] = "kbd0";
-        say("kbd.get.empty", kkbd_get()); /* -11: nothing pending */
-        say("kbd.inject", kkbd_inject(msg, 4));
+        char c;
+        say("kbd.get.empty", kread(fd, &c, 1)); /* -11: nothing pending */
+        say("kbd.inject", kwrite(fd, msg, 4));
         long last[4];
-        long n = 0, c;
+        long n = 0, err = 0;
         for (;;) {
-            c = kkbd_get();
-            if (c == LNXRM_EAGAIN) break;
+            long r = kread(fd, &c, 1);
+            if (r == LNXRM_EAGAIN) break;
+            if (r < 0) { err = r; break; }
             if (n > 4096) break;
-            last[n++ & 3] = c;
+            last[n++ & 3] = (unsigned char)c;
         }
         say("kbd.drain.n", n);
         int ok = (n >= 4);
         for (int i = 0; ok && i < 4; i++)
             if (last[i] != msg[i]) ok = 0;
         say("kbd.roundtrip", ok ? 1 : 0);
-        say("kbd.eagain.after", kkbd_get());
+        say("kbd.eagain.after", err ? err : kread(fd, &c, 1));
         say("kbd.info.pending1",
-            kkbd_info(&ki) == 0 ? (long)ki.pending : -1);
+            kioctl(fd, LNXRM_KBDIO_INFO, (u64)&ki) == 0 ? (long)ki.pending : -1);
     }
+    kclose(fd);
 }
 
-/* ---- mouse 37-38: the aux pointer's read-only surface ----
+/* ---- /dev/mouse0: the aux pointer's read-only surface ----
  * Headless boot: no aux bytes exist, so the ring stays empty; the
  * same typed-ahead tolerance as the kbd block (skip, never drain)
  * keeps real hardware honest too. */
@@ -1008,7 +999,11 @@ static void t_mouse(void)
 {
     struct lnxrm_mouse_info mi = {0};
     struct lnxrm_mouse_state ev = {0};
-    say("mouse.info.ret", kmouse_info(&mi));
+    long fd = kopen("/dev/mouse0", 2);
+    say("mouse.open", fd);
+    if (fd < 0) return;
+
+    say("mouse.info.ret", kioctl(fd, LNXRM_MOUSEIO_INFO, (u64)&mi));
     say("mouse.info.pending0", mi.pending);
     say("mouse.info.capacity", mi.capacity);
     say("mouse.info.sane",
@@ -1017,31 +1012,40 @@ static void t_mouse(void)
     if (mi.pending != 0) {
         say("mouse.skip", 1); /* a real pointer: leave its events alone */
     } else {
-        say("mouse.get.empty", kmouse_get(&ev)); /* -11: nothing pending */
+        say("mouse.get.empty", kread(fd, &ev, sizeof(ev))); /* -11: nothing pending */
         say("mouse.info.pending1",
-            kmouse_info(&mi) == 0 ? (long)mi.pending : -1);
+            kioctl(fd, LNXRM_MOUSEIO_INFO, (u64)&mi) == 0 ? (long)mi.pending : -1);
     }
     say("mouse.info.inited", mi.inited);
+    kclose(fd);
 }
 
-/* ---- input 39-40: the unified queue over both producers ----
+/* ---- /dev/input0: the unified queue over both producers ----
  * Headless boot still produces nothing for it (the harness types
- * console bytes with kbd_inject, which never enters this queue), so
+ * console bytes with kbd0 write, which never enters this queue), so
  * the same empty-and-tolerant shape as the kbd/mouse blocks: usable
  * size, per-type sum == pushed_total, an EAGAIN on the first pop. */
 static void t_input(void)
 {
     struct lnxrm_input_info ii = {0};
     struct lnxrm_input_event ev = {0};
-    say("input.info.ret", kinput_info(&ii));
+    long fd = kopen("/dev/input0", 2);
+    say("input.open", fd);
+    if (fd < 0) return;
+
+    say("input.info.ret", kioctl(fd, LNXRM_INPUTIO_INFO, (u64)&ii));
     say("input.info.capacity", ii.capacity);
     say("input.info.sane",
         ii.pending <= ii.capacity && ii.dropped <= ii.pushed_total);
     say("input.info.sum",
         (long)(ii.keys + ii.rel + ii.btn + ii.wheel) == (long)ii.pushed_total);
-    say("input.pop.empty", kinput_pop(&ev)); /* -11: nothing produced */
-    say("input.wait.zero", kinput_wait(&ev, 0));        /* -11: empty, ms==0 == nonblocking pop */
-    say("input.wait.timeout", kinput_wait(&ev, 20));    /* 0: 20 ms, nothing produced */
+    say("input.pop.empty", kread(fd, &ev, sizeof(ev))); /* -11: nothing produced */
+    struct lnxrm_input_wait w = {0};
+    w.ms = 0;
+    say("input.wait.zero", kioctl(fd, LNXRM_INPUTIO_WAIT, (u64)&w));   /* -11: empty, ms==0 */
+    w.ms = 20;
+    say("input.wait.timeout", kioctl(fd, LNXRM_INPUTIO_WAIT, (u64)&w)); /* 0: nothing produced */
+    kclose(fd);
 }
 
 /* ---- 42/43/44 + 32: the four mmap doors and the flip, from ring 3 ----
@@ -1052,26 +1056,36 @@ static void t_input(void)
  * same address protected afterwards must answer ENOMEM rather than
  * quietly succeed over nothing.  The flip is the owner gate's happy
  * path: this pid already holds the surface, so it must land. */
-/* ---- ps2 60-65: broker contract (S4.3) ----
+/* ---- /dev/ps2-kbd, /dev/ps2-mouse: broker contract (S4.3) ----
  *
- * Two environments, one test:
- *   - normal image: the two .km modules own both roles, so every positive
- *     call is refused.  Those refusals ARE the contract smoke checks.
+ * open() claims the role (masking its IRQ), close() releases it, read/write
+ * move one controller byte, and CMD/IRQ are ioctls.  Two environments, one
+ * test:
+ *   - normal image: the two .km modules own both roles, so every open is
+ *     refused with EBUSY.  Those refusals ARE the contract smoke checks.
  *   - no-module image: both roles are free, so the full positive path runs:
  *     claim/idempotence, 0xEE echo, controller config read, irq off/on, bad
  *     arguments, release, exit auto-release, and a forked conflict probe.
  * Tags are distinct per mode, so the same binary can be booted in either.
  */
-static void ps2_drain_kbd(void)
+static void ps2_drain_kbd(long fd)
 {
+    unsigned char b;
     for (int i = 0; i < 128; i++)
-        if (kps2_read(LNXRM_PS2_KBD) < 0) break;
+        if (kread(fd, &b, 1) < 0) break;
 }
 
-static long ps2_read_kbd(unsigned char want)
+static long ps2_read1(long fd)
+{
+    unsigned char b;
+    long r = kread(fd, &b, 1);
+    return r == 1 ? (long)b : r;
+}
+
+static long ps2_read_kbd(long fd, unsigned char want)
 {
     for (int i = 0; i < 500; i++) {
-        long v = kps2_read(LNXRM_PS2_KBD);
+        long v = ps2_read1(fd);
         if (v == (long)want) return v;
         if (v < 0 && v != LNXRM_EAGAIN) return v;
         if (v < 0) ksleep_ms(1, 0);
@@ -1079,74 +1093,77 @@ static long ps2_read_kbd(unsigned char want)
     return -1;
 }
 
+static long ps2_write1(long fd, unsigned char val)
+{
+    long r = kwrite(fd, &val, 1);
+    return r == 1 ? 0 : r; /* POSIX returns the byte count; report 0 */
+}
+
 static void t_ps2(void)
 {
-    long rc = kps2_claim(LNXRM_PS2_KBD);
-    say("ps2.claim.kbd", rc);
+    long fd = kopen("/dev/ps2-kbd", 2);
+    say("ps2.claim.kbd", fd >= 0 ? 0 : fd); /* -16 with the modules alive */
 
-    if (rc == 0) {
+    if (fd >= 0) {
         /* no /mod: the full positive contract */
-        say("ps2.claim.idem", kps2_claim(LNXRM_PS2_KBD));      /* 0 */
-        say("ps2.claim.badrole", kps2_claim(9));               /* -22 */
+        long fd2 = kopen("/dev/ps2-kbd", 2);
+        say("ps2.claim.idem", fd2 >= 0 ? 0 : fd2); /* 0: same owner */
+        /* fd2 stays open until the release below: close() releases the role
+         * for the WHOLE task (the broker keys ownership on current, not on
+         * a per-fd count), so closing the probe descriptor here would drop
+         * the claim fd is still using. */
 
-        ps2_drain_kbd();
-        say("ps2.read.empty", kps2_read(LNXRM_PS2_KBD));       /* -11 */
+        ps2_drain_kbd(fd);
+        say("ps2.read.empty", ps2_read1(fd));       /* -11 */
 
-        say("ps2.write.echo.ret", kps2_write(LNXRM_PS2_KBD, 0xEE)); /* 0 */
-        say("ps2.read.echo", ps2_read_kbd(0xEE));              /* 238 */
+        say("ps2.write.echo.ret", ps2_write1(fd, 0xEE)); /* 0 */
+        say("ps2.read.echo", ps2_read_kbd(fd, 0xEE));    /* 238 */
 
-        say("ps2.cmd.config.ret", kps2_cmd(LNXRM_PS2_KBD, 0x20)); /* 0 */
-        long cfg = kps2_read(LNXRM_PS2_KBD);
-        say("ps2.read.config.ok", cfg >= 0 && cfg <= 0xFF);    /* 1 */
+        say("ps2.cmd.config.ret", kioctl(fd, LNXRM_PS2IO_CMD, 0x20)); /* 0 */
+        long cfg = ps2_read1(fd);
+        say("ps2.read.config.ok", cfg >= 0 && cfg <= 0xFF);           /* 1 */
 
-        say("ps2.irq.off", kps2_irq(LNXRM_PS2_KBD, 0));        /* 0 */
-        say("ps2.irq.on", kps2_irq(LNXRM_PS2_KBD, 1));         /* 0 */
+        say("ps2.irq.off", kioctl(fd, LNXRM_PS2IO_IRQ, 0)); /* 0 */
+        say("ps2.irq.on", kioctl(fd, LNXRM_PS2IO_IRQ, 1));  /* 0 */
 
-        say("ps2.write.badval", kps2_write(LNXRM_PS2_KBD, 0x100)); /* -22 */
-        say("ps2.cmd.badrole", kps2_cmd(9, 0));                /* -22 */
-        say("ps2.read.badrole", kps2_read(9));                 /* -22 */
-        say("ps2.irq.badval", kps2_irq(LNXRM_PS2_KBD, 2));     /* -22 */
+        say("ps2.cmd.badval", kioctl(fd, LNXRM_PS2IO_CMD, 0x100)); /* -22 */
+        say("ps2.irq.badval", kioctl(fd, LNXRM_PS2IO_IRQ, 2));     /* -22 */
+        say("ps2.ioctl.badreq", kioctl(fd, 0x1234, 0));            /* -25 ENOTTY */
 
-        say("ps2.release.owner", kps2_release(LNXRM_PS2_KBD)); /* 0 */
-        say("ps2.release.again", kps2_release(LNXRM_PS2_KBD)); /* -13 */
-        say("ps2.cmd.after.release", kps2_cmd(LNXRM_PS2_KBD, 0x20)); /* -13 */
-        say("ps2.write.after.release",
-            kps2_write(LNXRM_PS2_KBD, 0xEE));                  /* -13 */
-        say("ps2.read.after.release", kps2_read(LNXRM_PS2_KBD)); /* -13 */
-        say("ps2.irq.after.release", kps2_irq(LNXRM_PS2_KBD, 1)); /* -13 */
+        say("ps2.release.owner", kclose(fd)); /* 0 */
+        say("ps2.release.again", kclose(fd)); /* -9 EBADF */
+        if (fd2 >= 0) kclose(fd2); /* second struct file; role already gone */
 
         /* exit auto-release: child owns MOUSE, exits, parent claims it. */
         int st = 0;
         long pid = kfork();
         if (pid == 0) {
-            say("ps2.child.claim", kps2_claim(LNXRM_PS2_MOUSE)); /* 0 */
+            long cfd = kopen("/dev/ps2-mouse", 2);
+            say("ps2.child.claim", cfd >= 0 ? 0 : cfd); /* 0 */
             kexit(0);
         }
         kwaitpid(pid, &st, 0);
-        say("ps2.exit.release", kps2_claim(LNXRM_PS2_MOUSE));  /* 0 */
+        long mfd = kopen("/dev/ps2-mouse", 2);
+        say("ps2.exit.release", mfd >= 0 ? 0 : mfd); /* 0 */
 
         /* claim conflict: parent owns MOUSE, child must get EBUSY. */
         pid = kfork();
         if (pid == 0) {
-            say("ps2.conflict.child", kps2_claim(LNXRM_PS2_MOUSE)); /* -16 */
+            long ofd = kopen("/dev/ps2-mouse", 2);
+            long v = ofd >= 0 ? 0 : ofd;
+            if (ofd >= 0) kclose(ofd);
+            say("ps2.conflict.child", v); /* -16 */
             kexit(0);
         }
         kwaitpid(pid, &st, 0);
-        say("ps2.release.mouse", kps2_release(LNXRM_PS2_MOUSE)); /* 0 */
+        say("ps2.release.mouse", mfd >= 0 ? kclose(mfd) : mfd); /* 0 */
         return;
     }
 
-    /* normal image: modules own both roles; the refusals are the contract */
-    say("ps2.claim.mouse", kps2_claim(LNXRM_PS2_MOUSE));       /* -16 */
-    say("ps2.claim.badrole", kps2_claim(9));                   /* -22 */
-    say("ps2.release.owner", kps2_release(LNXRM_PS2_KBD));     /* -13 */
-    say("ps2.cmd.owner", kps2_cmd(LNXRM_PS2_KBD, 0x20));       /* -13 */
-    say("ps2.write.owner", kps2_write(LNXRM_PS2_KBD, 0xEE));   /* -13 */
-    say("ps2.read.owner", kps2_read(LNXRM_PS2_KBD));           /* -13 */
-    say("ps2.irq.owner", kps2_irq(LNXRM_PS2_KBD, 1));          /* -13 */
-    say("ps2.cmd.badval", kps2_cmd(LNXRM_PS2_KBD, 0x100));     /* -22 */
-    say("ps2.write.badval", kps2_write(LNXRM_PS2_KBD, 0x100)); /* -22 */
-    say("ps2.irq.badval", kps2_irq(LNXRM_PS2_KBD, 2));         /* -22 */
+    /* normal image: modules own both roles; the open refusals are the contract */
+    long m = kopen("/dev/ps2-mouse", 2);
+    say("ps2.claim.mouse", m >= 0 ? 0 : m); /* -16 */
+    if (m >= 0) kclose(m);
 }
 
 static void t_mmap_surface(void)
@@ -1170,7 +1187,7 @@ static void t_mmap_surface(void)
         say("mmap.tail", kmunmap(base + 0x1000, 0x2000)); /* 0: leave no VMA */
     }
 
-    say("fb.flip", kfb_flip()); /* 32: this pid holds the surface -> 0 */
+    say("fb.flip", kfb_flip(fb_fd)); /* publish: this pid holds the surface -> 0 */
 }
 
 /* ---- 42 with a file behind it: private stays private, shared reaches the
@@ -1602,7 +1619,7 @@ static void t_fb_swatch(void)
         0x6699ff, 0x66ff66, 0x66ffff, 0xff6666, 0xff66ff, 0xffff00, 0xff8000, 0xffd700,
         0xff69b4, 0xfa8072, 0x87ceeb, 0xd2b48c, 0xfffff0, 0xdc143c, 0x228b22, 0x66ccff};
     struct lnxrm_fb_info info = {0, 0, 0, 0};
-    u32 width = kfb_info(&info) == 0 && info.width ? info.width : 1280;
+    u32 width = kfb_info(fb_fd, &info) == 0 && info.width ? info.width : 1280;
     for (int i = 0; i < 32; i++) {
         struct lnxrm_fb_rect s;
         s.x = (u32)i * (width / 32);
@@ -1610,7 +1627,7 @@ static void t_fb_swatch(void)
         s.w = width / 32;
         s.h = 64;
         s.color = sw[i];
-        kfb_fill(&s);
+        kfb_fill(fb_fd, &s);
     }
     for (u32 i = 0; i < 64; i++) { /* blue -> red ramp, any RGB works */
         struct lnxrm_fb_rect s;
@@ -1619,7 +1636,7 @@ static void t_fb_swatch(void)
         s.w = width / 64;
         s.h = 48;
         s.color = ((u32)(i * 255 / 63) << 16) | (255 - i * 255 / 63);
-        kfb_fill(&s);
+        kfb_fill(fb_fd, &s);
     }
 }
 
@@ -1634,6 +1651,9 @@ int main(int argc, char **argv)
         xputs("\n");
         kexit(0);
     }
+    /* The framebuffer is one device now: open it once, as root, and every
+     * fb call below is an ioctl on this descriptor. */
+    fb_fd = (int)kfb_open();
     t_uname();
     t_pids();
     t_hello();

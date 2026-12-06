@@ -4,7 +4,7 @@
 
 ## 10.1 ABI 与系统调用
 
-- **`include/abi/lnxrm_syscalls.def` 是编号唯一来源，只追加不重排。** 编号是 ABI；未知编号回 `-ENOSYS`。盯着：`lnxrm_abi.h` 的编译期断言。
+- **`include/abi/lnxrm_syscalls.def` 是编号唯一来源，只追加不重排。** 编号是 ABI；未知编号回 `-ENOSYS`。唯一例外是 `/dev` 抽象（2026-12-06）退役 23 个私有号后的一次性压紧：现为 `0..47`（`ioctl=47`），之后恢复只追加。盯着：`lnxrm_abi.h` 的编译期断言。
 - **参数是 Linux 六寄存器 `rdi/rsi/rdx/r10/r8/r9`。** `syscall` 门、`int 0x80` 门、用户态 stub、signal restorer 必须同改；第 4 参是 `r10`，不是 `rcx`。
 - **ABI 结构体改字段 = 用户态全量重编。** 每个结构体都有 `_Static_assert` 锁布局。
 - **门顺序：先能力门，后 `fb_owner_gate`。** 拒绝一律 `-EACCES` 且打印回执。

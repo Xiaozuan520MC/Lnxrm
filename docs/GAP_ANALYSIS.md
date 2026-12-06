@@ -30,7 +30,7 @@
 | 进程与信号 | 3 | `fork/execve/wait4/brk/kill` + 信号三件套，父链接存 `(pid, 世代)`；无 CPU 时间限制 |
 | 调度 | 3 | 每 CPU 队列、负载均衡、本地 tick；尾插 FIFO/RR（C62）、内核态不可抢占、无优先级 |
 | SMP | 3 | MADT 枚举、xAPIC/x2APIC 双路、AP 时钟标定；全局锁 + 轮询 I/O 使延迟敏感场景不可用 |
-| 系统调用 / ABI | 3 | 56 个全实现，指针一律 `copy_*_user` → `user_ptr_ok`（写侧先解 COW）；缺 `fstat`、单调钟 |
+| 系统调用 / ABI | 3 | 48 个全实现（`/dev` 抽象后压紧为 `0..47`），指针一律 `copy_*_user` → `user_ptr_ok`（写侧先解 COW）；缺 `fstat`、单调钟 |
 | 并发正确性 | 3 | 打印锁/任务表锁/fd 引用计数已就位；C62 已收口（2026-11-13）、**C7 已收口（2026-12-04）**：只读 `fs_ops` 回调不持 FS 锁、变更序列按设计持锁、tick 回写移出 IRQ；C4 与 C10 半修（C10 余合并/取消） |
 | 设备驱动 | 3 | PS/2 键鼠中断驱动、AHCI 中断 + DMA、多盘挂载分流（C49/C51）；**`ide.c` 已删、smoke 切 q35（2026-11-18）**，全仓只剩 AHCI 一条块设备栈；PCI 配置机制半修（C56） |
 | 文件系统 | 3 | **ext2 挂根（S2，完整读/写 + 目录/改名，`e2fsck -n` 为判据）** + **硬链接/软链接（M3，2026-12-05：`link/symlink/readlink/lstat`，fast/slow symlink、循环与悬空检测）** + FAT32（on-disk redo journal）+ 时间戳 LRU 块缓存 + 簇链步数预算；FAT 边界/挂载批次已收口（C28–C47，见 GAP_ANALYSIS_DONE.md）；ext2 无 journal（靠 `ext2_finish` 失败路径也 flush + 每轮 e2fsck 兜底）、不落 uid/gid |
@@ -73,7 +73,7 @@
 | 加固 | IST、KPTI | **`swapgs`+TLS 已落地（S3.4，2026-11-28）**；无故障栈（引导栈 16 KiB 无 guard）、用户页表带完整内核映射（KPTI 未做） | 80 行 / 先量代价 |
 | 抢占 | syscall 全程关中断、内核态不可抢占 | 慢盘 I/O 期间本核无时钟、无抢占（C7 收口后只读路径不再持 FS 锁，变更序列仍会按设计串行化）；长临界区拖住整核 | 1 天+审计 / 1–2 周 |
 | 可观测 | `/proc`、debug syscall、统计计数器 | panic 后已有崩溃环形缓冲 + backtrace 兜底（2026-11-15 收口），但运行期黑盒测试仍只能读串口 | 合计约 400 行 |
-| syscall | `fstat`（描述符侧元数据）、`clock_gettime`（单调钟）、`umask`、`fcntl`/`poll`/`select`（多路等待）、`chmod` | 路径侧 `stat`(45)、`gettimeofday`(46)、`pipe`(47) 与 `reboot`(48)、`chdir`(49)、`getcwd`(50)、`shm_open`(51)/`shm_unlink`(52)、`dipc_open`(53)/`dipc_recv`(54)/`dipc_send`(55)、`symlink`(66)/`link`(67)/`readlink`(68)/`lstat`(69) 已收口，以上仍缺 | 各半天–3 天 |
+| syscall | `fstat`（描述符侧元数据）、`clock_gettime`（单调钟）、`umask`、`fcntl`/`poll`/`select`（多路等待）、`chmod` | 路径侧 `stat`(31)、`gettimeofday`(32)、`pipe`(33) 与 `reboot`(34)、`chdir`(35)、`getcwd`(36)、`shm_open`(37)/`shm_unlink`(38)、`symlink`(43)/`link`(44)/`readlink`(45)/`lstat`(46)、`ioctl`(47) 已收口；驱动通道走 `/dev/dipc-*`，以上仍缺 | 各半天–3 天 |
 | syscall | 固定容量 `NR_TASKS 64`/`NR_FDS 16`/`MAX_MOUNTS 4`/缓存 64 槽 | 用满即失败且诊断有限 | 约 1 天 |
 | 存储 | 块请求合并/取消（队列已就位，见 C10 半修）、用户可见 umount | 同 LBA 的连续请求仍各发一趟；内核侧挂载 API 齐但无 syscall | 见 C10 / 约 1 天 |
 

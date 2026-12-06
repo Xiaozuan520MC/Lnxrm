@@ -65,7 +65,8 @@ static void test_syscall_table_contiguous(void)
     }
     K_EXPECT_EQ(tbl[n - 1].nr, LNXRM_SYSCALL_LAST);
     K_EXPECT_EQ(SYS_read, 0);
-    K_EXPECT_EQ(SYS_rename, 30);
+    K_EXPECT_EQ(SYS_rename, 25); /* compacted with the /dev retirement */
+    K_EXPECT_EQ(SYS_ioctl, 47);  /* the one device request door */
 }
 
 /* The e820 map is the only description of RAM the kernel ever gets: pmm picks

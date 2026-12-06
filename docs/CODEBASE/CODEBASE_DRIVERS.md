@@ -48,7 +48,7 @@
 ## 7.5 ring3 驱动模块
 
 - `userland/mod/ps2-keyboard.c`、`ps2-mouse.c` 是 `-pie` 的 ET_DYN，只因住在 `/mod` 才是模块；init 扫目录、`fork+execve` 各自拉起。
-- 模块通过 `dipc_open("kbd"/"mouse")` 取原始字节，跑与内核相同的解码器，再用 `dipc_send` 把结果发回 sink。
+- 模块通过 `/dev/dipc-kbd`、`/dev/dipc-mouse`（`open/read/write`，底层是同一对通道的 backing file）取原始字节，跑与内核相同的解码器，再把结果写回同一个描述符交给 sink。
 - 成功路径不打印；失败只在拿不到通道时打印。模块被 kill 不会留下半初始化的控制器（`sys_exit` 自动 release）。
 - 模块的发现规则：`/mod` 目录 + `.km` 后缀（大小写不敏感）；名字由链接期决定，安装原样搬运。
 

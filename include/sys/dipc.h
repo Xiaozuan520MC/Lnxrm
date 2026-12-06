@@ -102,6 +102,12 @@ u32 dipc_push(const char *name, const u8 *buf, u32 len);
  * thing that frees the entry) cannot run until that reference is gone. */
 struct dipc *dipc_from_fd(int fd);
 
+/* The /dev/dipc-* backing door: the channel `name`'s shared file with a new
+ * reference for the opener, or NULL with *err set.  This is what lets a
+ * device node hand out the same descriptor dipc_open(53) would, so the
+ * POSIX read/write/mmap doors and the legacy calls share one ring. */
+struct file *dipc_open_file(const char *name, long *err);
+
 /* ---- syscall bodies (kernel/core/syscall.c only copies the name) ---- */
 long sys_dipc_open(const char *name, u64 flags);
 long sys_dipc_recv(int fd, void *ubuf, u64 len, u64 flags);

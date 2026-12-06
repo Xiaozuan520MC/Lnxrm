@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* S1a: dipc_open(53) / dipc_recv(54) / dipc_send(55) -- driver
- * inter-process communication channels (kernel/ipc/dipc.c).
+/* S1a: dipc_open/recv/send -- driver inter-process communication channels
+ * (kernel/ipc/dipc.c).  The three private syscall numbers retired with the
+ * /dev work (2026-12-06); the /dev/dipc-kbd and /dev/dipc-mouse nodes are
+ * exercised by the ring3 modules in smoke, while these cases keep driving
+ * the SAME kernel entry points directly: name validation, the ring, the
+ * mapping, and the sink.
  *
  * NOTHING HERE MAY PARK (the LAPIC timer does not run at KTEST_LATE, so a
  * task that goes to sleep never comes back), which is why every recv below
@@ -20,8 +24,9 @@
  * The two cases that matter are test_dipc_data (the ring and the mapping a
  * driver gets are literally the same physical frame: push into the kernel
  * side, read the bytes back out of a MAP_SHARED mapping of the descriptor)
- * and test_dipc_gate (all three rows are CAP_SYS_ADMIN, checked by dropping
- * this task's cred to the user tier and putting it straight back).
+ * and test_dipc_gate (name validation and the refusals in front of the
+ * data path; the CAP_SYS_ADMIN gate now lives on the /dev open, tested by
+ * userland/systest).
  *
  * Names and payloads are written into user pages the way t_shm.c writes
  * them: map one, fault it in, then store through the frame's high-half
@@ -106,6 +111,25 @@ static bool got_bytes(u64 va, const void *expect, size_t n)
     return p && memcmp(p, expect, n) == 0;
 }
 
+/* dipc_open used to copy the name out of user space in its dispatcher row;
+ * with the row retired, these cases do that one copy themselves and hand
+ * the kernel-side entry point the same NUL-terminated string. */
+static long d_open(u64 va, u64 flags)
+{
+    /* A bad pointer is one of the answers under test here, so this must
+     * NOT go through uat(): that helper asserts "mapped", and d_open is
+     * handed 0xdeadbeef on purpose.  Translate once, refuse like the
+     * retired dispatcher's copy_from_user did. */
+    u64 pa = vmm_translate_in(current->pml4, va);
+    if (!pa) return LNXRM_EFAULT;
+    const char *p = (const char *)PHYS_TO_VIRT(pa);
+    char name[64];
+    size_t i = 0;
+    for (; i < sizeof(name) - 1 && p[i]; i++) name[i] = p[i];
+    name[i] = 0;
+    return sys_dipc_open(name, flags);
+}
+
 /* ---- the sink one channel is created with ---- */
 static u8 sink_buf[64];
 static u32 sink_len;
@@ -133,68 +157,55 @@ static void test_dipc_gate(void)
         return;
     }
 
-    /* ---- all three rows are CAP_SYS_ADMIN ----
-     * Drop this task to the user tier with no capabilities, ask, and put it
-     * straight back: the gate runs in syscall_do BEFORE any wrapper, so the
-     * answer is -EACCES whether or not a channel of that name exists. */
-    struct cred saved_cred = current->cred;
-    current->cred.kind = CRED_USER;
-    current->cred.caps = 0;
+    /* ---- the CAP_SYS_ADMIN gate moved to the /dev open with the /dev
+     * work (devf_admin_gate); userland/systest owns that answer.  What is
+     * still kernel-side here is the name contract below. ---- */
 
     set_bytes(name_va, "dipc_gate", 10);
-    K_EXPECT_EQ(syscall_probe(SYS_dipc_open, name_va, 0, 0), LNXRM_EACCES);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, 1, buf_va, 4, LNXRM_DIPC_NONBLOCK, 0, 0),
-                LNXRM_EACCES);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, 1, buf_va, 4, 0, 0, 0), LNXRM_EACCES);
-
-    current->cred = saved_cred;
-    K_EXPECT_EQ((u64)current->cred.kind, (u64)saved_cred.kind); /* put back */
-    K_EXPECT_EQ(current->cred.caps, saved_cred.caps);
-    K_EXPECT_EQ(dipc_live_objects(), live0);
 
     /* ---- a pointer ring 3 could not have named ---- */
-    K_EXPECT_EQ(syscall_probe(SYS_dipc_open, 0xdeadbeef, 0, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(d_open(0xdeadbeef, 0), LNXRM_EFAULT);
     K_EXPECT_EQ(dipc_live_objects(), live0);
 
     /* ---- names that are not names (each costs nothing) ---- */
     set_bytes(name_va, "", 1);
-    K_EXPECT_EQ(syscall_probe(SYS_dipc_open, name_va, 0, 0), LNXRM_EINVAL);
+    K_EXPECT_EQ(d_open(name_va, 0), LNXRM_EINVAL);
     set_bytes(name_va, "////", 5);
-    K_EXPECT_EQ(syscall_probe(SYS_dipc_open, name_va, 0, 0), LNXRM_EINVAL);
+    K_EXPECT_EQ(d_open(name_va, 0), LNXRM_EINVAL);
     set_bytes(name_va, "a/b", 4); /* an interior slash: this is not a path */
-    K_EXPECT_EQ(syscall_probe(SYS_dipc_open, name_va, 0, 0), LNXRM_EINVAL);
+    K_EXPECT_EQ(d_open(name_va, 0), LNXRM_EINVAL);
     set_bytes(name_va, "01234567890123456789012345678901", 33); /* 32 + NUL */
-    K_EXPECT_EQ(syscall_probe(SYS_dipc_open, name_va, 0, 0), LNXRM_ENAMETOOLONG);
+    K_EXPECT_EQ(d_open(name_va, 0), LNXRM_ENAMETOOLONG);
     K_EXPECT_EQ(dipc_live_objects(), live0);
 
     /* ---- a flag, on a name that does not exist: the flag is refused
      * before the lookup, so the answer is EINVAL either way ---- */
     set_bytes(name_va, "dipc_fl", 8);
-    K_EXPECT_EQ(syscall_probe(SYS_dipc_open, name_va, 1, 0), LNXRM_EINVAL);
+    K_EXPECT_EQ(d_open(name_va, 1), LNXRM_EINVAL);
     K_EXPECT_EQ(dipc_live_objects(), live0);
 
     /* ---- a channel nobody created ---- */
     set_bytes(name_va, "dipc_none", 10);
-    K_EXPECT_EQ(syscall_probe(SYS_dipc_open, name_va, 0, 0), LNXRM_ENOENT);
+    K_EXPECT_EQ(d_open(name_va, 0), LNXRM_ENOENT);
     K_EXPECT_EQ(dipc_live_objects(), live0);
 
     /* ---- recv's bounds, in the order it checks them ---- */
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)-1, buf_va, 0, 0, 0, 0), LNXRM_EINVAL);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)-1, buf_va, LNXRM_DIPC_RECV_MAX + 1, 0, 0, 0),
+    K_EXPECT_EQ(sys_dipc_recv(-1, (void *)buf_va, 0, 0), LNXRM_EINVAL);
+    K_EXPECT_EQ(sys_dipc_recv(-1, (void *)buf_va, LNXRM_DIPC_RECV_MAX + 1, 0),
                 LNXRM_EINVAL);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)-1, buf_va, 4, 0x100, 0, 0), LNXRM_EINVAL);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)-1, (u64)0, 4, 0, 0, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_dipc_recv(-1, (void *)buf_va, 4, 0x100), LNXRM_EINVAL);
+    K_EXPECT_EQ(sys_dipc_recv(-1, (void *)0, 4, 0), LNXRM_EFAULT);
     /* ... then "is that a channel at all" */
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)-1, buf_va, 4, 0, 0, 0), LNXRM_EBADF);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, NR_FDS, buf_va, 4, 0, 0, 0), LNXRM_EBADF);
+    K_EXPECT_EQ(sys_dipc_recv(-1, (void *)buf_va, 4, 0), LNXRM_EBADF);
+    K_EXPECT_EQ(sys_dipc_recv(NR_FDS, (void *)buf_va, 4, 0), LNXRM_EBADF);
 
     /* ---- and send's ---- */
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)-1, buf_va, 4, 1, 0, 0), LNXRM_EINVAL);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)-1, buf_va, 0, 0, 0, 0), LNXRM_EINVAL);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)-1, buf_va, LNXRM_DIPC_SEND_MAX + 1, 0, 0, 0),
+    K_EXPECT_EQ(sys_dipc_send(-1, (void *)buf_va, 4, 1), LNXRM_EINVAL);
+    K_EXPECT_EQ(sys_dipc_send(-1, (void *)buf_va, 0, 0), LNXRM_EINVAL);
+    K_EXPECT_EQ(sys_dipc_send(-1, (void *)buf_va, LNXRM_DIPC_SEND_MAX + 1, 0),
                 LNXRM_EINVAL);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)-1, buf_va, 4, 0, 0, 0), LNXRM_EBADF);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, NR_FDS, buf_va, 4, 0, 0, 0), LNXRM_EBADF);
+    K_EXPECT_EQ(sys_dipc_send(-1, (void *)buf_va, 4, 0), LNXRM_EBADF);
+    K_EXPECT_EQ(sys_dipc_send(NR_FDS, (void *)buf_va, 4, 0), LNXRM_EBADF);
 
     pages_done();
     K_EXPECT(current->vmas == NULL);
@@ -238,9 +249,9 @@ static void test_dipc_lifecycle(void)
     /* ---- two INDEPENDENT opens share one struct file, which is the whole
      * reason two mappings cannot end up on two frames ---- */
     set_bytes(name_va, "/dipc_lc", 9);
-    long fd1 = syscall_probe(SYS_dipc_open, name_va, 0, 0);
+    long fd1 = d_open(name_va, 0);
     K_EXPECT(fd1 >= 0);
-    long fd2 = fd1 >= 0 ? syscall_probe(SYS_dipc_open, name_va, 0, 0) : -1;
+    long fd2 = fd1 >= 0 ? d_open(name_va, 0) : -1;
     K_EXPECT(fd2 >= 0);
 
     long m1 = -1, m2 = -1;
@@ -280,7 +291,7 @@ static void test_dipc_lifecycle(void)
     K_EXPECT_EQ(dipc_destroy("dipc_lc"), 0);
     K_EXPECT_EQ(dipc_live_objects(), live0);
     K_EXPECT_EQ(dipc_destroy("dipc_lc"), LNXRM_ENOENT);
-    K_EXPECT_EQ(syscall_probe(SYS_dipc_open, name_va, 0, 0), LNXRM_ENOENT);
+    K_EXPECT_EQ(d_open(name_va, 0), LNXRM_ENOENT);
 
     pages_done();
     K_EXPECT_EQ(filepage_resident(), fp0);
@@ -310,7 +321,7 @@ static void test_dipc_data(void)
     sink_len = 0;
     K_EXPECT_EQ(dipc_create("dipc_dt", t_sink), 0);
     set_bytes(name_va, "dipc_dt", 8);
-    long fd = syscall_probe(SYS_dipc_open, name_va, 0, 0);
+    long fd = d_open(name_va, 0);
     K_EXPECT(fd >= 0);
     if (fd < 0) {
         K_EXPECT_EQ(dipc_destroy("dipc_dt"), 0);
@@ -320,14 +331,14 @@ static void test_dipc_data(void)
 
     /* ---- an empty channel answers EAGAIN rather than parking ---- */
     K_EXPECT_EQ(dipc_pending("dipc_dt"), 0);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)fd, buf_va, 64, LNXRM_DIPC_NONBLOCK, 0, 0),
+    K_EXPECT_EQ(sys_dipc_recv((int)fd, (void *)buf_va, 64, LNXRM_DIPC_NONBLOCK),
                 LNXRM_EAGAIN);
 
     /* ---- round trip: push on the kernel side, read on the descriptor ---- */
     static const u8 hi[] = {'H', 'i'};
     K_EXPECT_EQ(dipc_push("dipc_dt", hi, 2), 2);
     K_EXPECT_EQ(dipc_pending("dipc_dt"), 2);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)fd, buf_va, 64, LNXRM_DIPC_NONBLOCK, 0, 0), 2);
+    K_EXPECT_EQ(sys_dipc_recv((int)fd, (void *)buf_va, 64, LNXRM_DIPC_NONBLOCK), 2);
     K_EXPECT(got_bytes(buf_va, "Hi", 2));
     K_EXPECT_EQ(dipc_pending("dipc_dt"), 0);
 
@@ -357,18 +368,18 @@ static void test_dipc_data(void)
         }
         K_EXPECT_EQ(syscall_probe(SYS_munmap, (u64)m1, PAGE_SIZE, 0), 0);
     }
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)fd, buf_va, 64, LNXRM_DIPC_NONBLOCK, 0, 0), 2);
+    K_EXPECT_EQ(sys_dipc_recv((int)fd, (void *)buf_va, 64, LNXRM_DIPC_NONBLOCK), 2);
     K_EXPECT(got_bytes(buf_va, "AB", 2));
 
     /* ---- a bad destination costs the caller nothing ---- */
     K_EXPECT_EQ(dipc_push("dipc_dt", hi, 2), 2);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)fd, 0xdeadbeef, 64, LNXRM_DIPC_NONBLOCK, 0, 0),
+    K_EXPECT_EQ(sys_dipc_recv((int)fd, (void *)0xdeadbeef, 64, LNXRM_DIPC_NONBLOCK),
                 LNXRM_EFAULT);
     K_EXPECT_EQ(dipc_pending("dipc_dt"), 2); /* rd did not move */
 
     /* ... and now that stream is drained, so the flood below starts from an
      * empty ring and its drop count is the flood's and nothing else's. */
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)fd, buf_va, 64, LNXRM_DIPC_NONBLOCK, 0, 0), 2);
+    K_EXPECT_EQ(sys_dipc_recv((int)fd, (void *)buf_va, 64, LNXRM_DIPC_NONBLOCK), 2);
     K_EXPECT_EQ(dipc_pending("dipc_dt"), 0);
     K_EXPECT_EQ(dipc_dropped("dipc_dt"), 0);
 
@@ -383,26 +394,25 @@ static void test_dipc_data(void)
     K_EXPECT_EQ(dipc_push("dipc_dt", flood, 1), 0); /* full: stored nothing */
     K_EXPECT_EQ(dipc_dropped("dipc_dt"), sizeof(flood) - (u64)cap + 1);
     K_EXPECT_EQ(dipc_pending("dipc_dt"), cap);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)fd, buf_va, LNXRM_DIPC_RECV_MAX,
-                               LNXRM_DIPC_NONBLOCK, 0, 0),
+    K_EXPECT_EQ(sys_dipc_recv((int)fd, (void *)buf_va, LNXRM_DIPC_RECV_MAX, LNXRM_DIPC_NONBLOCK),
                 (long)cap);
     K_EXPECT_EQ(dipc_pending("dipc_dt"), 0);
     K_EXPECT_EQ(dipc_dropped("dipc_dt"), sizeof(flood) - (u64)cap + 1); /* kept */
 
     /* ---- send: straight through to the sink, return value included ---- */
     set_bytes(buf_va, "KEY!", 5);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)fd, buf_va, 4, 0, 0, 0), 4);
+    K_EXPECT_EQ(sys_dipc_send((int)fd, (void *)buf_va, 4, 0), 4);
     K_EXPECT_EQ(sink_calls, 1);
     K_EXPECT_EQ(sink_len, 4);
     K_EXPECT_EQ(memcmp(sink_buf, "KEY!", 4), 0);
 
     /* ---- and every refusal in front of it, none of which reaches the
      * sink -- the call counter is the proof ---- */
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)fd, buf_va, 0, 0, 0, 0), LNXRM_EINVAL);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)fd, buf_va, LNXRM_DIPC_SEND_MAX + 1, 0, 0, 0),
+    K_EXPECT_EQ(sys_dipc_send((int)fd, (void *)buf_va, 0, 0), LNXRM_EINVAL);
+    K_EXPECT_EQ(sys_dipc_send((int)fd, (void *)buf_va, LNXRM_DIPC_SEND_MAX + 1, 0),
                 LNXRM_EINVAL);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)fd, buf_va, 4, 0x100, 0, 0), LNXRM_EINVAL);
-    K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)fd, 0xdeadbeef, 4, 0, 0, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_dipc_send((int)fd, (void *)buf_va, 4, 0x100), LNXRM_EINVAL);
+    K_EXPECT_EQ(sys_dipc_send((int)fd, (void *)0xdeadbeef, 4, 0), LNXRM_EFAULT);
     K_EXPECT_EQ(sink_calls, 1);
 
     /* ---- a descriptor that is NOT a channel: shm's file has the same V_REG
@@ -411,10 +421,9 @@ static void test_dipc_data(void)
     long shmfd = syscall_probe(SYS_shm_open, name_va, LNXRM_O_CREAT | LNXRM_O_EXCL, PAGE_SIZE);
     K_EXPECT(shmfd >= 0);
     if (shmfd >= 0) {
-        K_EXPECT_EQ(syscall_probe6(SYS_dipc_recv, (u64)shmfd, buf_va, 4,
-                                   LNXRM_DIPC_NONBLOCK, 0, 0),
+        K_EXPECT_EQ(sys_dipc_recv((int)shmfd, (void *)buf_va, 4, LNXRM_DIPC_NONBLOCK),
                     LNXRM_EBADF);
-        K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)shmfd, buf_va, 4, 0, 0, 0), LNXRM_EBADF);
+        K_EXPECT_EQ(sys_dipc_send((int)shmfd, (void *)buf_va, 4, 0), LNXRM_EBADF);
         K_EXPECT_EQ(syscall_probe(SYS_close, (u64)shmfd, 0, 0), 0);
         K_EXPECT_EQ(syscall_probe(SYS_shm_unlink, name_va, 0, 0), 0);
     }
@@ -422,10 +431,10 @@ static void test_dipc_data(void)
     /* ---- a channel with no sink: accepted, and refused at send time ---- */
     K_EXPECT_EQ(dipc_create("dipc_ns", NULL), 0);
     set_bytes(name_va, "dipc_ns", 8);
-    long fd2 = syscall_probe(SYS_dipc_open, name_va, 0, 0);
+    long fd2 = d_open(name_va, 0);
     K_EXPECT(fd2 >= 0);
     if (fd2 >= 0) {
-        K_EXPECT_EQ(syscall_probe6(SYS_dipc_send, (u64)fd2, buf_va, 4, 0, 0, 0), LNXRM_EINVAL);
+        K_EXPECT_EQ(sys_dipc_send((int)fd2, (void *)buf_va, 4, 0), LNXRM_EINVAL);
         K_EXPECT_EQ(syscall_probe(SYS_close, (u64)fd2, 0, 0), 0);
     }
     K_EXPECT_EQ(dipc_destroy("dipc_ns"), 0);

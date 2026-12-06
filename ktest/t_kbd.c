@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* kbd 34-36 surface: the input stream driven through the real dispatch
- * (syscall_probe = gates + pointer checks + error codes).  KTEST_LATE
+/* /dev/kbd0 surface: the input stream driven through a real descriptor
+ * (open gate + read/write/ioctl pointer checks + error codes).  KTEST_LATE
  * runs before userland exists and the harness types nothing, so the ring
  * starts empty -- asserted loudly, because a byte there would mean
  * something fed the console before any reader ever existed.  This case
@@ -11,7 +11,7 @@
  * Deliberately NOT probed here: the demoted tier's -13 (setuid mutates
  * the caller's identity, which t_syscall refuses on principle -- the
  * user-tier gate answers are userland/systest's); the PS/2 scancode counter
- * (hardwareIRQ1 -- only monotonicity holds). (2026-10-25) */
+ * (hardwareIRQ1 -- only monotonicity holds). (2026-10-25, /dev 2026-12-06) */
 #include <sys/ktest.h>
 #include <console.h>
 #include <mm/mm.h>
@@ -39,6 +39,14 @@ static void uget(void *dst, u64 va, size_t n)
     smap_leave(ac);
 }
 
+static long kbd_read1(long fd)
+{
+    if (sys_read((int)fd, (void *)KBD_VA, 1) != 1) return LNXRM_EAGAIN;
+    u8 c;
+    uget(&c, KBD_VA, 1);
+    return (long)c;
+}
+
 static void test_kbd_syscall_surface(void)
 {
     struct lnxrm_kbd_info s0 = {0};
@@ -50,57 +58,60 @@ static void test_kbd_syscall_surface(void)
     kbd_stats(&s0);
     K_ASSERT_EQ(kbd_pending(), 0);
 
+    long fd = sys_open("/dev/kbd0", O_RDWR);
+    K_ASSERT(fd >= 0);
+
     /* the ABI struct: counters, zero tail, and the EFAULTs the copy takes
      * (validation-then-copy, the W^X mechanism t_usercopy proves; NULL
-     * is refused by the call itself) */
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_info, KINFO_VA, 0, 0), 0);
+     * is refused by the copy itself) */
+    K_EXPECT_EQ(sys_ioctl((int)fd, LNXRM_KBDIO_INFO, KINFO_VA), 0);
     struct lnxrm_kbd_info ki = {0};
     uget(&ki, KINFO_VA, sizeof(ki));
     K_EXPECT_EQ((long)ki.capacity, 255);
     K_EXPECT(ki.pending <= ki.capacity);
     K_EXPECT(ki.dropped <= ki.pushed_total);
     K_EXPECT_EQ(ki.reserved[0] | ki.reserved[1] | ki.reserved[2], 0);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_info, 0, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_info, 0x8000000000000000ULL, 0, 0),
+    K_EXPECT_EQ(sys_ioctl((int)fd, LNXRM_KBDIO_INFO, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fd, LNXRM_KBDIO_INFO, 0x8000000000000000ULL),
                 LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_info, (u64)page, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_info, BAD_VA, 0, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fd, LNXRM_KBDIO_INFO, (u64)page), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fd, LNXRM_KBDIO_INFO, BAD_VA), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)fd, 0x1234, KINFO_VA), LNXRM_ENOTTY);
 
-    /* kbd_get on an empty ring: EAGAIN, never a fake byte */
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), LNXRM_EAGAIN);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0xdeadbeef, 7, 7), LNXRM_EAGAIN);
+    /* read on an empty ring: EAGAIN, never a fake byte */
+    K_EXPECT_EQ(sys_read((int)fd, (void *)KBD_VA, 1), LNXRM_EAGAIN);
+    K_EXPECT_EQ(sys_read((int)fd, (void *)KBD_VA, 0), LNXRM_EINVAL);
 
-    /* inject: pointer validation first (len==0 is a legal pointer-free
-     * no-op, exactly 0..256 keys, and a page-boundary straddle is EFAULT) */
+    /* write: pointer validation first (len==0 is a legal pointer-free
+     * no-op, and a page-boundary straddle is EFAULT) */
     uput(INJ_VA, (u8[]){'Q', 'w', 'e'}, 3);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_inject, 0, 3, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_inject, KBD_VA + 0xFFF, 2, 0),
-                LNXRM_EFAULT); /* second page not mapped */
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_inject, INJ_VA, 300, 0), LNXRM_EINVAL);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_inject, 0, 0, 0), 0); /* 0 keys: no-op */
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_inject, INJ_VA, 3, 0), 3);
+    K_EXPECT_EQ(sys_write((int)fd, (void *)0, 3), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_write((int)fd, (void *)(KBD_VA + 0xFFF), 2), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_write((int)fd, (void *)INJ_VA, 0), 0); /* 0 keys: no-op */
+    K_EXPECT_EQ(sys_write((int)fd, (void *)INJ_VA, 3), 3);
 
     /* exactly those three keys, FIFO, then the ring is empty again */
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), 'Q');
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), 'w');
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), 'e');
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), LNXRM_EAGAIN);
+    K_EXPECT_EQ(kbd_read1(fd), 'Q');
+    K_EXPECT_EQ(kbd_read1(fd), 'w');
+    K_EXPECT_EQ(kbd_read1(fd), 'e');
+    K_EXPECT_EQ(sys_read((int)fd, (void *)KBD_VA, 1), LNXRM_EAGAIN);
 
     /* byte 0xff must come back as 255, not as the errno side of the line */
     uput(INJ_VA, (u8[]){0x12, 0xff, 0x00}, 3);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_inject, INJ_VA, 3, 0), 3);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), 0x12);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), 255);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), 0);
-    K_EXPECT_EQ(syscall_probe(SYS_kbd_get, 0, 0, 0), LNXRM_EAGAIN);
+    K_EXPECT_EQ(sys_write((int)fd, (void *)INJ_VA, 3), 3);
+    K_EXPECT_EQ(kbd_read1(fd), 0x12);
+    K_EXPECT_EQ(kbd_read1(fd), 255);
+    K_EXPECT_EQ(kbd_read1(fd), 0);
+    K_EXPECT_EQ(sys_read((int)fd, (void *)KBD_VA, 1), LNXRM_EAGAIN);
 
-    /* accounting: three accepted injections, one EFAULT sweep that moved
-     * nothing, and the counters monotonic */
+    /* accounting: two accepted injections and the counters monotonic */
     struct lnxrm_kbd_info s1;
     kbd_stats(&s1);
     K_EXPECT_EQ((long)s1.pushed_total, (long)s0.pushed_total + 6);
     K_EXPECT_EQ((long)s1.dropped, (long)s0.dropped);
     K_EXPECT(s1.ps2_scans >= s0.ps2_scans);
+
+    K_EXPECT_EQ(sys_close((int)fd), 0);
 
     /* teardown: exactly the frame we mapped, and no phantom key left */
     K_EXPECT_EQ(vmm_unmap_user(current->pml4, KBD_VA), swpa);

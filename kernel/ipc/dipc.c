@@ -142,6 +142,23 @@ static long ring_take(struct dipc *d, struct dipc_hdr *h, void *ubuf, u32 n)
     return 0;
 }
 
+/* Kernel-buffer sibling of ring_take: sys_read() has already copied the
+ * user half into its stack kbuf, so the bytes are moved straight there and
+ * no copy_to_user is involved.  Same wrap rule, same "advance only once
+ * both halves land".  Caller holds dipc_lock. */
+static long ring_take_k(struct dipc *d, struct dipc_hdr *h, void *kbuf, u32 n)
+{
+    u8 *pay = d->ring + LNXRM_DIPC_HDR_SIZE;
+    u32 rd = h->rd;
+    u32 first = LNXRM_DIPC_PAY_SIZE - rd;
+    if (first > n) first = n;
+
+    memcpy(kbuf, pay + rd, first);
+    if (first < n) memcpy((u8 *)kbuf + first, pay, n - first);
+    h->rd = ring_adv(rd, n);
+    return 0;
+}
+
 /* ---- the descriptor's two sets of doors ---- */
 
 /* Declared before the tables that name them, in the order the VFS reaches
@@ -150,6 +167,8 @@ static int dipc_node_read(void *mnt, void *node, u64 off, void *buf, size_t n);
 static int dipc_node_write(void *mnt, void *node, u64 off, const void *buf, size_t n);
 static u64 dipc_size(void *mnt, void *node);
 static void dipc_close_node(void *mnt, void *node);
+static long dipc_f_read(struct file *f, void *buf, size_t n);
+static long dipc_f_write(struct file *f, const void *buf, size_t n);
 
 /* fs_ops: only the four a synthesised node needs.  All twelve fields are
  * spelled out -- clang's -Wmissing-field-initializers (under -Wextra) flags
@@ -170,8 +189,8 @@ static struct fs_ops dipc_fs_ops = {
 };
 
 static struct file_ops dipc_fops = {
-    .read = NULL,
-    .write = NULL,
+    .read = dipc_f_read,
+    .write = dipc_f_write,
     .getdent = NULL,
     .close = reg_close,
 };
@@ -413,6 +432,135 @@ struct dipc *dipc_from_fd(int fd)
     return (struct dipc *)((struct vnode *)f->priv)->fs_data;
 }
 
+/* The same fd->channel walk for a file the VFS already handed out
+ * (/dev/dipc-* returns d->file straight through the backing hook). */
+static struct dipc *dipc_from_file(struct file *f)
+{
+    if (!f || f->ops != &dipc_fops || !f->priv) return NULL;
+    return (struct dipc *)((struct vnode *)f->priv)->fs_data;
+}
+
+/* Shared body of the blocking recv: sys_dipc_recv() passes the user pointer
+ * (to_user), the POSIX read door passes the kernel buffer sys_read() filled. */
+static long dipc_recv_core(struct dipc *d, void *buf, u32 len, bool nonblock,
+                           bool to_user)
+{
+    for (;;) {
+        u64 iflags;
+
+        /* ---- fast path: something is already there ---- */
+        spin_lock_irqsave(&dipc_lock, &iflags);
+        struct dipc_hdr *h = (struct dipc_hdr *)d->ring;
+        ring_check(h);
+        u32 have = ring_count(h);
+        if (have) {
+            u32 n = have > len ? len : have;
+            long rc = to_user ? ring_take(d, h, buf, n)
+                              : ring_take_k(d, h, buf, n);
+            spin_unlock_irqrestore(&dipc_lock, iflags);
+            if (rc < 0) return rc;
+            return (long)n;
+        }
+        if (nonblock) {
+            spin_unlock_irqrestore(&dipc_lock, iflags);
+            return LNXRM_EAGAIN;
+        }
+        spin_unlock_irqrestore(&dipc_lock, iflags);
+
+        /* ---- an actionable signal (not pending-but-ignored) cuts it ---- */
+        {
+            u64 ready = current->signal_pending & ~current->sig_blocked;
+            for (int s = 1; ready && s < _NSIG; s++) {
+                if ((ready & (1ULL << s)) && !signal_ignored(current, s))
+                    return LNXRM_EINTR;
+            }
+        }
+
+        /* ---- park ---- */
+        spin_lock_irqsave(&dipc_lock, &iflags);
+        /* Recheck under the lock: a producer may have arrived between the
+         * unlocked checks above and this one. */
+        h = (struct dipc_hdr *)d->ring;
+        ring_check(h);
+        have = ring_count(h);
+        if (have) {
+            u32 n = have > len ? len : have;
+            long rc = to_user ? ring_take(d, h, buf, n)
+                              : ring_take_k(d, h, buf, n);
+            spin_unlock_irqrestore(&dipc_lock, iflags);
+            if (rc < 0) return rc;
+            return (long)n;
+        }
+        current->wait_next = d->waiters;
+        d->waiters = current;
+        current->sleep_until = ~0ULL; /* no deadline: a producer or a signal */
+        current->state = T_SLEEPING;
+        runqueue_remove(current); /* safe no-op: current is not on a runq */
+        spin_unlock_irqrestore(&dipc_lock, iflags);
+        schedule();
+
+        /* Woken (producer or signal).  Unlink ourselves so a later producer
+         * never evicts a no-longer-sleeping task and starve a real waiter
+         * behind it -- idempotent: dipc_push already detached the list. */
+        spin_lock_irqsave(&dipc_lock, &iflags);
+        {
+            struct task **p = &d->waiters;
+            while (*p && *p != current) p = &(*p)->wait_next;
+            if (*p == current) *p = current->wait_next;
+            current->wait_next = NULL;
+        }
+        current->state = T_RUNNING;
+        spin_unlock_irqrestore(&dipc_lock, iflags);
+    }
+}
+
+/* POSIX read() on a /dev/dipc-* descriptor: the same stream, but through
+ * the file the device node backs.  Always blocking -- this kernel's open()
+ * has no O_NONBLOCK bit to consult -- and sys_read() supplies a kernel
+ * buffer, so dipc_recv_core() memcpys instead of copying to user. */
+static long dipc_f_read(struct file *f, void *buf, size_t n)
+{
+    struct dipc *d = dipc_from_file(f);
+    if (!d) return LNXRM_EBADF;
+    if (n == 0) return 0;
+    if (n > LNXRM_DIPC_RECV_MAX) return LNXRM_EINVAL;
+    return dipc_recv_core(d, buf, (u32)n, false, false);
+}
+
+/* POSIX write() on the same descriptor: the channel's sink, with the bytes
+ * already copied to a kernel buffer by sys_write(). */
+static long dipc_f_write(struct file *f, const void *buf, size_t n)
+{
+    struct dipc *d = dipc_from_file(f);
+    if (!d) return LNXRM_EBADF;
+    if (n == 0 || n > LNXRM_DIPC_SEND_MAX) return LNXRM_EINVAL;
+    if (!d->sink) return LNXRM_EINVAL;
+    long rc = d->sink(buf, (u32)n);
+    return rc < 0 ? rc : (long)n; /* POSIX write returns the byte count */
+}
+
+/* The /dev/dipc-* backing door: THE channel file with a new reference for
+ * the opener, or NULL with *err set.  The descriptor this hands out is the
+ * very one dipc_open(53) would, so read/write/mmap/close all agree. */
+struct file *dipc_open_file(const char *name, long *err)
+{
+    char key[LNXRM_DIPC_NAME_MAX];
+    int rc = dipc_norm(name, key);
+    if (rc < 0) {
+        if (err) *err = rc;
+        return NULL;
+    }
+
+    u64 iflags;
+    spin_lock_irqsave(&dipc_lock, &iflags);
+    struct dipc *d = dipc_find(key);
+    struct file *f = d ? d->file : NULL;
+    if (f) __sync_fetch_and_add(&f->refcnt, 1);
+    spin_unlock_irqrestore(&dipc_lock, iflags);
+    if (!f && err) *err = LNXRM_ENOENT;
+    return f;
+}
+
 /* ---- the three calls ---- */
 
 /* dipc_open(name, flags) -> descriptor.  Flags must be 0: a channel has no
@@ -472,77 +620,8 @@ long sys_dipc_recv(int fd, void *ubuf, u64 len, u64 flags)
 
     struct dipc *d = dipc_from_fd(fd);
     if (!d) return LNXRM_EBADF;
-    const bool nonblock = (flags & LNXRM_DIPC_NONBLOCK) != 0;
-
-    for (;;) {
-        u64 iflags;
-
-        /* ---- fast path: something is already there ---- */
-        spin_lock_irqsave(&dipc_lock, &iflags);
-        struct dipc_hdr *h = (struct dipc_hdr *)d->ring;
-        ring_check(h);
-        u32 have = ring_count(h);
-        if (have) {
-            u32 n = have > (u32)len ? (u32)len : have;
-            long rc = ring_take(d, h, ubuf, n);
-            spin_unlock_irqrestore(&dipc_lock, iflags);
-            if (rc < 0) return rc;
-            return (long)n;
-        }
-        if (nonblock) {
-            spin_unlock_irqrestore(&dipc_lock, iflags);
-            return LNXRM_EAGAIN;
-        }
-        spin_unlock_irqrestore(&dipc_lock, iflags);
-
-        /* ---- an actionable signal (not pending-but-ignored) cuts it ---- */
-        {
-            u64 ready = current->signal_pending & ~current->sig_blocked;
-            for (int s = 1; ready && s < _NSIG; s++) {
-                if ((ready & (1ULL << s)) && !signal_ignored(current, s))
-                    return LNXRM_EINTR;
-            }
-        }
-
-        /* ---- park ---- */
-        spin_lock_irqsave(&dipc_lock, &iflags);
-        /* Recheck under the lock: a producer may have arrived between the
-         * unlocked checks above and this one. */
-        h = (struct dipc_hdr *)d->ring;
-        ring_check(h);
-        have = ring_count(h);
-        if (have) {
-            u32 n = have > (u32)len ? (u32)len : have;
-            long rc = ring_take(d, h, ubuf, n);
-            spin_unlock_irqrestore(&dipc_lock, iflags);
-            if (rc < 0) return rc;
-            return (long)n;
-        }
-        current->wait_next = d->waiters;
-        d->waiters = current;
-        current->sleep_until = ~0ULL; /* no deadline: a producer or a signal */
-        current->state = T_SLEEPING;
-        runqueue_remove(current); /* safe no-op: current is not on a runq */
-        spin_unlock_irqrestore(&dipc_lock, iflags);
-        schedule();
-
-        /* Woken (producer or signal).  Unlink ourselves so a later producer
-         * never evicts a no-longer-sleeping task and starve a real waiter
-         * behind it -- idempotent: dipc_push already detached the list, in
-         * which case this walk finds nothing and only clears wait_next.
-         * The T_RUNNING restore mirrors pipe: schedule() can hand the CPU
-         * back without a switch, and a task running as T_RUNNABLE with no
-         * runqueue entry is one schedule() away from being lost. */
-        spin_lock_irqsave(&dipc_lock, &iflags);
-        {
-            struct task **p = &d->waiters;
-            while (*p && *p != current) p = &(*p)->wait_next;
-            if (*p == current) *p = current->wait_next;
-            current->wait_next = NULL;
-        }
-        current->state = T_RUNNING;
-        spin_unlock_irqrestore(&dipc_lock, iflags);
-    }
+    return dipc_recv_core(d, ubuf, (u32)len,
+                          (flags & LNXRM_DIPC_NONBLOCK) != 0, true);
 }
 
 /* dipc_send(fd, buf, len, flags): the reverse path.  Flags must be 0 (a

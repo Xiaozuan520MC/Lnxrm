@@ -244,4 +244,4 @@ clean:
          $(USER_OBJDIR)/pic/dl1lib.d \
          $(USER_OBJDIR)/pic/ldso/ldso.d \
          $(patsubst lib/%.c,$(USER_OBJDIR)/pic/%.d,$(wildcard lib/m2*.c)) \
-         $(MOD_ALL_C:mod/%.c=$(USER_OBJDIR)/mod/%.d)
+         $(MOD_ALL_C:mod/%.c=$(USER_OBJDIR)/pic/mod/%.d)

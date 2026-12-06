@@ -420,11 +420,12 @@ SYSTEST_TAGS = [
     ("read.after.seek = 15", br"read\.after\.seek=15"),
     ("read.at.end = tail only", br"read\.at\.end=[1-9]\d*"),
     ("ps.count > 0", br"ps\.count=[1-9]\d*"),
-    # kbd 34-36: the input stream from ring 3.  The harness types only
+    # /dev/kbd0: the input stream from ring 3.  The harness types only
     # between steps, so systest's snapshot must show an empty ring, the
     # inject->get roundtrip must move exactly 4 synthesized keys, and a
-    # demoted user must see both consuming calls refused (-13) while the
-    # counter reader stays open.
+    # demoted user must be refused the open itself (-13) -- the capability
+    # gate now sits on /dev/fb0's sibling, not on each read/write.
+    ("kbd open returns fd", br"kbd\.open=\d+"),
     ("kbd info returns 0", br"kbd\.info\.ret=0"),
     ("kbd ring empty at systest", br"kbd\.info\.pending0=0"),
     ("kbd capacity > 0", br"kbd\.info\.capacity=[1-9]\d*"),
@@ -435,12 +436,11 @@ SYSTEST_TAGS = [
     ("kbd roundtrip 'kbd0'", br"kbd\.roundtrip=1"),
     ("kbd.eagain after drain", br"kbd\.eagain\.after=-11"),
     ("kbd ring empty after roundtrip", br"kbd\.info\.pending1=0"),
-    ("user kbd_get refused", br"user\.kbd\.get=-13"),
-    ("user kbd_inject refused", br"user\.kbd\.inject=-13"),
-    ("user kbd_info open", br"user\.kbd\.info=0"),
-    # mouse 37-38: the aux pointer's read-only surface.  Headless boot,
-    # so the ring must still be empty; like the kbd block above this is
-    # only refused-as-user / answered-as-root, no inject exists.
+    ("user kbd open refused", br"user\.kbd\.open=-13"),
+    # /dev/mouse0: the aux pointer's read-only surface.  Headless boot,
+    # so the ring must still be empty; only the open refusal is a
+    # demoted-tier fact (a descriptor is never handed out).
+    ("mouse open returns fd", br"mouse\.open=\d+"),
     ("mouse info returns 0", br"mouse\.info\.ret=0"),
     ("mouse ring empty at systest", br"mouse\.info\.pending0=0"),
     ("mouse capacity > 0", br"mouse\.info\.capacity=[1-9]\d*"),
@@ -448,29 +448,21 @@ SYSTEST_TAGS = [
     ("mouse.get on empty ring = -EAGAIN", br"mouse\.get\.empty=-11"),
     ("mouse ring empty after get", br"mouse\.info\.pending1=0"),
     ("mouse aux reset acked", br"mouse\.info\.inited=1"),
-    ("user mouse_get refused", br"user\.mouse\.get=-13"),
-    ("user mouse_info open", br"user\.mouse\.info=0"),
-    # ps2 60-65 (S4.3): on the normal image both .km modules own the roles,
-    # so claim is EBUSY and every device call is refused away from its owner.
-    # The positive half (0xEE echo, 0x20 config, exit auto-release, forked
-    # conflict) runs only on a no-module image; smoke boots the normal image.
+    ("user mouse open refused", br"user\.mouse\.open=-13"),
+    # /dev/ps2-kbd and /dev/ps2-mouse (S4.3): on the normal image both .km
+    # modules own the roles, so open (the claim) is EBUSY.  The positive
+    # half (0xEE echo, 0x20 config, exit auto-release, forked conflict)
+    # runs only on a no-module image; smoke boots the normal image.
     ("ps2 claim kbd = EBUSY", br"ps2\.claim\.kbd=-16\b"),
     ("ps2 claim mouse = EBUSY", br"ps2\.claim\.mouse=-16\b"),
-    ("ps2 claim bad role = -EINVAL", br"ps2\.claim\.badrole=-22\b"),
-    ("ps2 release non-owner = -EACCES", br"ps2\.release\.owner=-13\b"),
-    ("ps2 cmd non-owner = -EACCES", br"ps2\.cmd\.owner=-13\b"),
-    ("ps2 write non-owner = -EACCES", br"ps2\.write\.owner=-13\b"),
-    ("ps2 read non-owner = -EACCES", br"ps2\.read\.owner=-13\b"),
-    ("ps2 irq non-owner = -EACCES", br"ps2\.irq\.owner=-13\b"),
-    ("ps2 cmd bad value = -EINVAL", br"ps2\.cmd\.badval=-22\b"),
-    ("ps2 write bad value = -EINVAL", br"ps2\.write\.badval=-22\b"),
-    ("ps2 irq bad value = -EINVAL", br"ps2\.irq\.badval=-22\b"),
-    # unified input queue 39-40-41: headless boot has no real input producer,
-    # so 41 is only testable through the timeout/nonblocking/refusal paths;
-    # a real wakeup needs a key/mouse interrupt or ktest injection.
+    # /dev/input0: headless boot has no real input producer, so the blocking
+    # door is only testable through its timeout/nonblocking paths; a real
+    # wakeup needs a key/mouse interrupt or a device write.
+    ("input open returns fd", br"input\.open=\d+"),
     ("input.wait.zero = -11", br"input\.wait\.zero=-11"),
     ("input.wait.timeout = 0", br"input\.wait\.timeout=0"),
-    ("user input.wait refused", br"user\.input\.wait=-13"),
+    ("user input open refused", br"user\.input\.open=-13"),
+    ("user ps2 open refused", br"user\.ps2\.open=-13"),
     # T-030: cred tiers visible through ps (idle=kxld=2, init=root=1)
     ("ps idle kind = kxld", br"ps\.kind\.idle=2"),
     ("ps init kind = root", br"ps\.kind\.init=1"),
@@ -494,11 +486,9 @@ SYSTEST_TAGS = [
     ("setuid is idempotent", br"setuid\.again=0"),
     ("user ps refused", br"user\.ps=-13"),
     ("user diskinfo refused", br"user\.diskinfo=-13"),
-    ("user fb_info still allowed", br"user\.fb\.info=0"),
-    ("user fb_clear refused", br"user\.fb\.clear=-13"),
-    ("user fb_fill refused", br"user\.fb\.fill=-13"),
-    ("user fb_char refused", br"user\.fb\.char=-13"),
-    ("user fb_puts refused", br"user\.fb\.puts=-13"),
+    # CAP_FB is checked when /dev/fb0 is opened: the demoted child gives
+    # the inherited descriptor back and the fresh open is what is refused.
+    ("user fb open refused", br"user\.fb\.open=-13"),
     ("user kill root refused", br"user\.kill\.parent=-13"),
     ("user self probe allowed", br"user\.kill\.self=0"),
     ("user kill -1 refused", br"user\.kill\.all=-13"),

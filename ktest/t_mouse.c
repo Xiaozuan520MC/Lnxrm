@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* mouse 37-38 surface: the aux ring driven through the real dispatch
- * (syscall_probe = gates + pointer checks + error codes).  KTEST_LATE
+/* /dev/mouse0 surface: the aux ring driven through a real descriptor
+ * (open gate + read/ioctl pointer checks + error codes).  KTEST_LATE
  * runs after ps2_mouse_init() but headless boots deliver no aux bytes,
  * so the ring starts empty -- asserted loudly.  ms_feed_byte() is then
  * the sole producer, exercising the exact path the ISR rides: 9-bit
@@ -17,7 +17,7 @@
  * the caller's identity, which t_syscall refuses on principle -- the
  * user-tier gate answers are userland/systest's); the inited flag (a real
  * reset probe decides it, and only monotonicity-style facts hold).
- * (2026-10-26) */
+ * (2026-10-26, /dev 2026-12-06) */
 #include <sys/ktest.h>
 #include <console.h>
 #include <mm/mm.h>
@@ -55,9 +55,23 @@ static void ms_packet(u8 flags, u8 dx, u8 dy, u8 wheel)
     if (ms_bytes_per_packet() == 4) ms_feed_byte(wheel);
 }
 
+static long g_msfd = -1;
+
+/* read one 16-byte state into MST_VA; success is normalised to 0 so the
+ * assertions below read the same as the old mouse_get row did */
+static long ms_read(struct lnxrm_mouse_state *st)
+{
+    long r = sys_read((int)g_msfd, (void *)MST_VA, sizeof(*st));
+    if (r == (long)sizeof(*st)) {
+        uget(st, MST_VA, sizeof(*st));
+        return 0;
+    }
+    return r;
+}
+
 static void inspect_info(struct lnxrm_mouse_info *m, u64 va)
 {
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_info, va, 0, 0), 0);
+    K_EXPECT_EQ(sys_ioctl((int)g_msfd, LNXRM_MOUSEIO_INFO, va), 0);
     uget(m, va, sizeof(*m));
 }
 
@@ -73,29 +87,35 @@ static void test_mouse_syscall_surface(void)
     ms_stats(&s0);
     K_ASSERT_EQ(ms_pending(), 0);
 
+    g_msfd = sys_open("/dev/mouse0", O_RDWR);
+    K_ASSERT(g_msfd >= 0);
+
     /* the ABI struct: counters and the EFAULTs the copy
      * takes (validation-then-copy before any event moves; NULL is refused
-     * by the call itself, and mouse_get refuses a bad receiver even when
+     * by the copy itself, and read refuses a bad receiver even when
      * empty) */
     inspect_info(&s0, MINFO_VA);
     K_EXPECT_EQ((long)s0.capacity, 63);
     K_EXPECT(s0.pending <= s0.capacity);
     K_EXPECT(s0.moved_total <= s0.packets_total);
     K_EXPECT(s0.dropped <= s0.packets_total);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_info, 0, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_info, 0x8000000000000000ULL, 0, 0),
+    K_EXPECT_EQ(sys_ioctl((int)g_msfd, LNXRM_MOUSEIO_INFO, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)g_msfd, LNXRM_MOUSEIO_INFO,
+                          0x8000000000000000ULL), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)g_msfd, LNXRM_MOUSEIO_INFO, (u64)page),
                 LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_info, (u64)page, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_info, BAD_VA, 0, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)g_msfd, LNXRM_MOUSEIO_INFO, BAD_VA),
+                LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_ioctl((int)g_msfd, 0x1234, MINFO_VA), LNXRM_ENOTTY);
 
     struct lnxrm_mouse_state st = {0};
     uput(MST_VA, &st, sizeof(st));
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, MST_VA, 0, 0), LNXRM_EAGAIN);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, (u64)page, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, MST_VA + 0xFFF, 0, 0),
+    K_EXPECT_EQ(sys_read((int)g_msfd, (void *)MST_VA, sizeof(st)), LNXRM_EAGAIN);
+    K_EXPECT_EQ(sys_read((int)g_msfd, (void *)page, sizeof(st)), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_read((int)g_msfd, (void *)(MST_VA + 0xFFF), sizeof(st)),
                 LNXRM_EFAULT); /* second page not mapped */
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, BAD_VA, 0, 0), LNXRM_EFAULT);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, 0, 0, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_read((int)g_msfd, (void *)BAD_VA, sizeof(st)), LNXRM_EFAULT);
+    K_EXPECT_EQ(sys_read((int)g_msfd, (void *)0, sizeof(st)), LNXRM_EFAULT);
 
     /* ---- 3-byte framing ---- */
     ms_set_packet_bytes(3);
@@ -105,27 +125,25 @@ static void test_mouse_syscall_surface(void)
      * screen-space value +2 (down) -- flags 0x29 carry the 0x08 sanity
      * bit, the Y sign, and the button bit */
     ms_packet(0x29, 0x03, 0xFE, 0);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, MST_VA, 0, 0), 0);
-    uget(&st, MST_VA, sizeof(st));
+    K_EXPECT_EQ(ms_read(&st), 0);
     K_EXPECT_EQ(st.dx, 3);
     K_EXPECT_EQ(st.dy, 2);
     K_EXPECT_EQ(st.buttons, 1u);
     K_EXPECT_EQ(st.wheel, 0); /* the 3-byte stream has no wheel byte */
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, MST_VA, 0, 0), LNXRM_EAGAIN);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, 0xdeadbeef, 0, 0), LNXRM_EFAULT);
+    K_EXPECT_EQ(ms_read(&st), LNXRM_EAGAIN);
+    K_EXPECT_EQ(sys_read((int)g_msfd, (void *)0xdeadbeef, sizeof(st)),
+                LNXRM_EFAULT);
 
     /* no buttons, dx=-1 (9-bit sign, 0xFF low byte), dy=0 */
     ms_packet(0x18, 0xFF, 0x00, 0);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, MST_VA, 0, 0), 0);
-    uget(&st, MST_VA, sizeof(st));
+    K_EXPECT_EQ(ms_read(&st), 0);
     K_EXPECT_EQ(st.dx, -1);
     K_EXPECT_EQ(st.dy, 0);
     K_EXPECT_EQ(st.buttons, 0u);
 
     /* overflow: deltas forced to 0, never garbage */
     ms_packet(0xC8, 0x7F, 0x81, 0); /* Xov | Yov */
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, MST_VA, 0, 0), 0);
-    uget(&st, MST_VA, sizeof(st));
+    K_EXPECT_EQ(ms_read(&st), 0);
     K_EXPECT_EQ(st.dx, 0);
     K_EXPECT_EQ(st.dy, 0);
     K_EXPECT_EQ(st.buttons, 0u);
@@ -133,8 +151,7 @@ static void test_mouse_syscall_surface(void)
     /* a flags byte without the sanity bit is a dropped stream byte */
     ms_feed_byte(0x05);
     ms_packet(0x08, 0x02, 0x00, 0); /* the next packet re-syncs normally */
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, MST_VA, 0, 0), 0);
-    uget(&st, MST_VA, sizeof(st));
+    K_EXPECT_EQ(ms_read(&st), 0);
     K_EXPECT_EQ(st.dx, 2);
     K_EXPECT_EQ(st.dy, 0);
 
@@ -143,8 +160,7 @@ static void test_mouse_syscall_surface(void)
 
     /* dx=+5, wheel=+1: the 4th byte joins the event */
     ms_packet(0x08, 0x05, 0x00, 0x01);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, MST_VA, 0, 0), 0);
-    uget(&st, MST_VA, sizeof(st));
+    K_EXPECT_EQ(ms_read(&st), 0);
     K_EXPECT_EQ(st.dx, 5);
     K_EXPECT_EQ(st.dy, 0);
     K_EXPECT_EQ(st.wheel, 1);
@@ -152,16 +168,14 @@ static void test_mouse_syscall_surface(void)
 
     /* wheel=-1: 0x0F is a 4-bit two's-complement -8..7 */
     ms_packet(0x08, 0x00, 0x00, 0x0F);
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, MST_VA, 0, 0), 0);
-    uget(&st, MST_VA, sizeof(st));
+    K_EXPECT_EQ(ms_read(&st), 0);
     K_EXPECT_EQ(st.dx, 0);
     K_EXPECT_EQ(st.dy, 0);
     K_EXPECT_EQ(st.wheel, -1);
 
     /* overflow-with-wheel: deltas still 0, wheel byte still honoured */
     ms_packet(0xE8, 0x7F, 0x81, 0x00); /* Xov | Yov, no sign bits */
-    K_EXPECT_EQ(syscall_probe(SYS_mouse_get, MST_VA, 0, 0), 0);
-    uget(&st, MST_VA, sizeof(st));
+    K_EXPECT_EQ(ms_read(&st), 0);
     K_EXPECT_EQ(st.dx, 0);
     K_EXPECT_EQ(st.dy, 0);
     K_EXPECT_EQ(st.wheel, 0);
@@ -178,8 +192,10 @@ static void test_mouse_syscall_surface(void)
     K_EXPECT_EQ((long)s1.dropped, (long)s0.dropped);
     K_EXPECT_EQ((long)s1.pending, 0);
 
-    /* teardown: exactly the frame we mapped, back to the live framing,
-     * and no phantom event left */
+    /* teardown: close the node, exactly the frame we mapped, back to the
+     * live framing, and no phantom event left */
+    K_EXPECT_EQ(sys_close((int)g_msfd), 0);
+    g_msfd = -1;
     ms_set_packet_bytes(native);
     K_EXPECT_EQ(vmm_unmap_user(current->pml4, MS_VA), swpa);
     pmm_free(swpa);

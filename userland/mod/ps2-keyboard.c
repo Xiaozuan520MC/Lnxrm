@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* ps2-keyboard.km -- the ring3 PS/2 keyboard driver (S4.3).
+/* ps2-keyboard.km -- the ring3 PS/2 keyboard driver (S4.3, Step4 POSIX).
  *
  * An ordinary ET_DYN ELF in /mod: init spawns it as root, and nothing in
  * the kernel links against or waits for it.
@@ -10,75 +10,85 @@
  * caps/num/scroll.  The Set-1 state machine is the same
  * lnxrm_kbd_decode_ex() the kernel fallback compiles.
  *
- * ps2_claim(LNXRM_PS2_KBD) masks IRQ1 and makes this process the owner;
- * ps2_read polls the init ACKs, ps2_write sends 0x60 bytes, and ps2_irq(1)
- * unmasks IRQ1 and starts the raw-byte channel.  The module then blocks in
- * kdipc_recv(LNXRM_KBD_CHANNEL), decodes every byte, and sends one 4-byte
- * lnxrm_kbd_report per produced key back through the sink -- exactly where
- * the kernel's own decode would have put it.
+ * The doors are now plain device files.  open("/dev/ps2-kbd") claims the
+ * role (masking IRQ1); read() polls the init ACKs and later the raw byte
+ * channel, write() sends 0x60 bytes, and ioctl(PS2IO_IRQ, 1) starts the
+ * byte channel.  The raw bytes arrive on /dev/dipc-kbd, whose read() blocks
+ * exactly like the old kdipc_recv(); each decoded key goes back through
+ * write() to the same channel's sink -- exactly where the kernel's own
+ * decode would have put it.
  *
- * Every init step is bounded: on failure the process releases the role
- * (the broker restores defaults) and exits; the keyboard keeps working
- * through the kernel fallback. */
+ * Every init step is bounded: on failure the process closes both files
+ * (close on the role releases it and the broker restores defaults) and
+ * exits; the keyboard keeps working through the kernel fallback. */
 #include "ulib.h"
 #include <abi/ps2-keyboard.h>
 
-#define ROLE LNXRM_PS2_KBD
+#define O_RDWR 2
+#define ROLE_PATH "/dev/ps2-kbd"
+#define CHAN_PATH "/dev/dipc-kbd"
 
-static long read_byte(int budget_ms)
+static long read_byte(int pfd, int budget_ms)
 {
     for (int ms = 0; ms < budget_ms; ms++) {
         for (int i = 0; i < 8; i++) {
-            long v = kps2_read(ROLE);
-            if (v >= 0) return v;
-            if (v != LNXRM_EAGAIN) return v;
+            unsigned char c;
+            long r = kread(pfd, &c, 1);
+            if (r == 1) return c;
+            if (r != LNXRM_EAGAIN) return r;
         }
         ksleep_ms(1, 0);
     }
     return -1;
 }
 
-static int cmd_ack(unsigned char cmd, int budget_ms)
+static int cmd_ack(int pfd, unsigned char cmd, int budget_ms)
 {
-    if (kps2_write(ROLE, cmd) < 0) return -1;
-    return read_byte(budget_ms) == 0xFA ? 0 : -1;
+    if (kwrite(pfd, &cmd, 1) != 1) return -1;
+    return read_byte(pfd, budget_ms) == 0xFA ? 0 : -1;
 }
 
-static void drain(void)
+static void drain(int pfd)
 {
-    for (int i = 0; i < 128; i++)
-        if (kps2_read(ROLE) < 0) break;
+    for (int i = 0; i < 128; i++) {
+        unsigned char c;
+        if (kread(pfd, &c, 1) != 1) break;
+    }
 }
 
 /* 0xED takes the LED byte (bit0 scroll, bit1 num, bit2 caps), built by the
  * shared lnxrm_kbd_led_byte() so this file never spells the bit order.
  * Best effort: a failed write only costs the LED, never the keyboard. */
-static void led_sync(int led)
+static void led_sync(int pfd, int led)
 {
-    (void)kps2_write(ROLE, 0xED);
-    (void)kps2_write(ROLE, led);
+    unsigned char cmd = 0xED;
+    unsigned char val = (unsigned char)led;
+    (void)kwrite(pfd, &cmd, 1);
+    (void)kwrite(pfd, &val, 1);
 }
 
-static int keyboard_init(void)
+static int keyboard_init(int pfd)
 {
-    drain();
-    if (cmd_ack(0xF6, 500)) return -1; /* defaults */
-    if (cmd_ack(0xF3, 200)) return -1; /* typematic: next byte is the param */
-    if (cmd_ack(0x00, 200)) return -1; /* 30 cps, 250 ms delay */
-    if (cmd_ack(0xF4, 500)) return -1; /* streaming on */
+    drain(pfd);
+    if (cmd_ack(pfd, 0xF6, 500)) return -1; /* defaults */
+    if (cmd_ack(pfd, 0xF3, 200)) return -1; /* typematic: next byte is the param */
+    if (cmd_ack(pfd, 0x00, 200)) return -1; /* 30 cps, 250 ms delay */
+    if (cmd_ack(pfd, 0xF4, 500)) return -1; /* streaming on */
     /* F6 turned every LED off; put the decoder's (all zero, fresh claim)
      * state back.  Best effort: the ACKs arrive in the byte stream after
      * irq(on) and decode to nothing. */
-    led_sync(0);
+    led_sync(pfd, 0);
     return 0;
 }
 
-static int claim_retry(void)
+/* open() claims the role, so the broker's -EAGAIN (the other role is still
+ * resetting) is retried here just as the old explicit claim loop did. */
+static long open_role_retry(void)
 {
     for (int i = 0; i < 300; i++) {
-        long rc = kps2_claim(ROLE);
-        if (rc == 0) return 0;
-        if (rc != LNXRM_EAGAIN) return (int)rc;
+        long fd = kopen(ROLE_PATH, O_RDWR);
+        if (fd >= 0) return fd;
+        if (fd != LNXRM_EAGAIN) return fd;
         ksleep_ms(10, 0);
     }
     return LNXRM_EBUSY;
@@ -89,23 +99,23 @@ int main(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    long fd = kdipc_open(LNXRM_KBD_CHANNEL, 0);
-    if (fd < 0) {
-        xputs("ps2-keyboard.km: no dipc channel \"" LNXRM_KBD_CHANNEL "\"\n");
+    long dfd = kopen(CHAN_PATH, O_RDWR);
+    if (dfd < 0) {
+        xputs("ps2-keyboard.km: no device " CHAN_PATH "\n");
         return 1;
     }
 
-    int rc = claim_retry();
-    if (rc != 0) {
+    long pfd = open_role_retry();
+    if (pfd < 0) {
         xputs("ps2-keyboard.km: cannot claim the keyboard port\n");
-        kclose((int)fd);
+        kclose((int)dfd);
         return 1;
     }
 
-    if (keyboard_init() < 0) {
+    if (keyboard_init((int)pfd) < 0) {
         xputs("ps2-keyboard.km: init failed, kernel fallback kept\n");
-        kps2_release(ROLE);
-        kclose((int)fd);
+        kclose((int)pfd); /* releases the role */
+        kclose((int)dfd);
         return 1;
     }
 
@@ -123,16 +133,16 @@ int main(int argc, char **argv)
     st.last_key = 0;
     int led_prev = 0; /* the LED byte keyboard_init() just sent */
 
-    if (kps2_irq(ROLE, 1) < 0) {
-        kps2_release(ROLE);
-        kclose((int)fd);
+    if (kioctl((int)pfd, LNXRM_PS2IO_IRQ, 1) < 0) {
+        kclose((int)pfd);
+        kclose((int)dfd);
         return 1;
     }
 
     char buf[64];
     char out[256]; /* one 4-byte lnxrm_kbd_report per input byte */
     for (;;) {
-        long n = kdipc_recv(fd, buf, sizeof(buf), 0);
+        long n = kread((int)dfd, buf, sizeof(buf));
         if (n < 0) {
             if (n == LNXRM_EINTR) continue;
             break;
@@ -156,13 +166,14 @@ int main(int argc, char **argv)
         int led = (int)lnxrm_kbd_led_byte(&st);
         if (led != led_prev) {
             led_prev = led;
-            led_sync(led_prev);
+            led_sync((int)pfd, led_prev);
         }
 
         if (on == 0) continue;
-        if (kdipc_send((int)fd, out, (size_t)on, 0) < 0) break;
+        if (kwrite((int)dfd, out, (size_t)on) < 0) break;
     }
 
-    kclose((int)fd);
+    kclose((int)pfd); /* releases the role */
+    kclose((int)dfd);
     return 0;
 }

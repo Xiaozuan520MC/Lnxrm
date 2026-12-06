@@ -135,6 +135,28 @@
  * NUL-terminate and answers EINVAL on a non-link; lstat is stat(45) with
  * the final component not followed.  None of the four carries a gate:
  * they create or inspect names, exactly like create/unlink/stat.
+ *
+ * ioctl took 70 (2026-12-06, /dev): the one request door a character device
+ * needs, in the Linux shape ioctl(fd, req, arg) -- fd in rdi, request in
+ * rsi, argument in rdx, the ordinary three-register row.  The kernel itself
+ * interprets no request: it forwards both scalars to the opened device's own
+ * ioctl (struct dev_ops in sys/dev.h), so a device with no request door, and
+ * any fd that names no character device, answer -ENOTTY.
+ *
+ * RETIREMENT + RENUMBERING (2026-12-06, /dev): the device work that began
+ * with devfs ended here.  Twenty-three private calls -- fb_info/clear/fill/
+ * char/puts/flip (23-27, 32), kbd_get/inject/info (34-36), mouse_get/info
+ * (37-38), input_pop/info/wait (39-41), dipc_open/recv/send (53-55) and
+ * ps2_claim/release/cmd/write/read/irq (60-65) -- are GONE.  Every one of
+ * them named a character device that now lives at /dev (fb0, kbd0, mouse0,
+ * input0, ps2-kbd, ps2-mouse, dipc-kbd, dipc-mouse): open/read/write/ioctl/
+ * close is the whole surface, and ioctl (47) carries the per-device
+ * requests that used to be separate numbers.  Deleting them left holes, so
+ * this one time the surviving 48 entries were compacted to 0..47: the
+ * historical numbers quoted in the paragraphs above are the pre-retirement
+ * numbering and no longer name anything.  From here on the "append only"
+ * rule resumes in full -- user binaries are rebuilt with the kernel, so
+ * this compaction was atomic, and nothing below may move again.
  */
 LNXRM_SYS(read, 0)
 LNXRM_SYS(write, 1)
@@ -159,50 +181,28 @@ LNXRM_SYS(ps, 19)
 LNXRM_SYS(sigreturn, 20)
 LNXRM_SYS(diskinfo, 21)
 LNXRM_SYS(mkdir, 22)
-LNXRM_SYS(fb_info, 23)
-LNXRM_SYS(fb_clear, 24)
-LNXRM_SYS(fb_fill, 25)
-LNXRM_SYS(fb_char, 26)
-LNXRM_SYS(fb_puts, 27)
-LNXRM_SYS(unlink, 28)
-LNXRM_SYS(rmdir, 29)
-LNXRM_SYS(rename, 30)
-LNXRM_SYS(setuid, 31)
-LNXRM_SYS(fb_flip, 32)
-LNXRM_SYS(sync, 33)
-LNXRM_SYS(kbd_get, 34)
-LNXRM_SYS(kbd_inject, 35)
-LNXRM_SYS(kbd_info, 36)
-LNXRM_SYS(mouse_get, 37)
-LNXRM_SYS(mouse_info, 38)
-LNXRM_SYS(input_pop, 39)
-LNXRM_SYS(input_info, 40)
-LNXRM_SYS(input_wait, 41)
-LNXRM_SYS(mmap, 42)
-LNXRM_SYS(munmap, 43)
-LNXRM_SYS(mprotect, 44)
-LNXRM_SYS(stat, 45)
-LNXRM_SYS(gettimeofday, 46)
-LNXRM_SYS(pipe, 47)
-LNXRM_SYS(reboot, 48)
-LNXRM_SYS(chdir, 49)
-LNXRM_SYS(getcwd, 50)
-LNXRM_SYS(shm_open, 51)
-LNXRM_SYS(shm_unlink, 52)
-LNXRM_SYS(dipc_open, 53)
-LNXRM_SYS(dipc_recv, 54)
-LNXRM_SYS(dipc_send, 55)
-LNXRM_SYS(arch_prctl, 56)
-LNXRM_SYS(shutdown, 57)
-LNXRM_SYS(mount, 58)
-LNXRM_SYS(umount, 59)
-LNXRM_SYS(ps2_claim, 60)
-LNXRM_SYS(ps2_release, 61)
-LNXRM_SYS(ps2_cmd, 62)
-LNXRM_SYS(ps2_write, 63)
-LNXRM_SYS(ps2_read, 64)
-LNXRM_SYS(ps2_irq, 65)
-LNXRM_SYS(symlink, 66)
-LNXRM_SYS(link, 67)
-LNXRM_SYS(readlink, 68)
-LNXRM_SYS(lstat, 69)
+LNXRM_SYS(unlink, 23)
+LNXRM_SYS(rmdir, 24)
+LNXRM_SYS(rename, 25)
+LNXRM_SYS(setuid, 26)
+LNXRM_SYS(sync, 27)
+LNXRM_SYS(mmap, 28)
+LNXRM_SYS(munmap, 29)
+LNXRM_SYS(mprotect, 30)
+LNXRM_SYS(stat, 31)
+LNXRM_SYS(gettimeofday, 32)
+LNXRM_SYS(pipe, 33)
+LNXRM_SYS(reboot, 34)
+LNXRM_SYS(chdir, 35)
+LNXRM_SYS(getcwd, 36)
+LNXRM_SYS(shm_open, 37)
+LNXRM_SYS(shm_unlink, 38)
+LNXRM_SYS(arch_prctl, 39)
+LNXRM_SYS(shutdown, 40)
+LNXRM_SYS(mount, 41)
+LNXRM_SYS(umount, 42)
+LNXRM_SYS(symlink, 43)
+LNXRM_SYS(link, 44)
+LNXRM_SYS(readlink, 45)
+LNXRM_SYS(lstat, 46)
+LNXRM_SYS(ioctl, 47)

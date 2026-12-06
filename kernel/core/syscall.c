@@ -9,11 +9,8 @@
 #include <sys/vfs.h>
 #include <sys/pipe.h>
 #include <sys/shm.h>
-#include <sys/dipc.h>
-#include <sys/ps2.h>
 #include <sys/sched.h>
 #include <sys/cpu.h>
-#include <sys/input.h>
 #include <sys/protect.h>
 #include <sys/rtc.h>
 #include <console.h>
@@ -21,7 +18,6 @@
 #include <sys/acpi.h> /* acpi_pm1a_cnt() — ACPI S5 power-off */
 #include <mm/mm.h>
 #include <mm/vma.h>
-#include <framebuffer.h>
 
 long sys_getdent(int fd, void *ubuf, size_t len);
 long sys_lseek(int fd, long off, int whence);
@@ -450,32 +446,6 @@ static long cap_gate(u64 cap, const char *capname, const char *what)
     return LNXRM_EACCES;
 }
 
-/* ---- the owner gate (T-033) ----
- * cap_gate answers "may this process draw at all".  Two processes can
- * both answer yes and still not both be talking to the same screen;
- * this gate answers that second question -- the first drawing call
- * claims the surface for its pid, every later drawer is turned away
- * until the holder exits (kernel/sched/task.c -> fb_disown).
- *
- * Order is fixed by the caller and has to stay capability-first: a
- * plain user must keep seeing -13 for "you have no CAP_FB", which is
- * the whole explanation for its refusal, instead of being told it is
- * not the owner of something it was never allowed to touch in the
- * first place.  sys_fb_info is deliberately gated by neither: it reads
- * geometry and draws nothing, and a process that cannot learn the
- * screen size has no way to decide where it may draw once it can.
- *
- * A refusal never takes the surface.  Otherwise the process that was
- * merely turned away would end up holding it, and the one actually
- * drawing would be the one refused on its very next call. */
-static long fb_owner_gate(const char *what)
-{
-    if (fb_claim(current->pid)) return 0;
-    kprintf("[fb] denied %s: pid %u holds the surface, pid %u draws\n", what,
-            (unsigned)fb_owner_get(), (unsigned)current->pid);
-    return LNXRM_EACCES;
-}
-
 /* ---- setuid(uid): the drop that makes the gates above testable ----
  * Every task starts life root (kernel_spawn, then fork inheritance), so
  * without a way down there would be no process on the system any of
@@ -594,186 +564,6 @@ long sys_gettimeofday(struct lnxrm_timeval *tv, struct lnxrm_timezone *tz)
     return 0;
 }
 
-/* ---- framebuffer syscalls (23-27, plus fb_flip 32) ----
- * Colour fields are true-colour 0x00RRGGBB (see lnxrm_abi.h), never
- * palette indices.  Every primitive clips to the visible area, so a bad
- * rectangle from user space can at worst draw nothing.  The drawing calls
- * land in the offscreen back surface; fb_flip (32) publishes it.
- *
- * T-031: the five surface calls need CAP_FB -- without it any process
- * could repaint the console the shell is writing to.  fb_info stays
- * open: it reads geometry (width/height/pitch) and draws nothing, and a
- * program that cannot even learn the screen size has no way to decide
- * where it may draw once it does hold CAP_FB. */
-static long sys_fb_info(struct lnxrm_fb_info *uinfo)
-{
-    struct lnxrm_fb_info info;
-    info.width = fb_width;
-    info.height = fb_height;
-    info.bpp = fb_bpp;
-    info.pitch = fb_pitch;
-    if (copy_to_user(uinfo, &info, sizeof(info)) < 0) return LNXRM_EFAULT;
-    return 0;
-}
-
-/* The four drawing calls below run under console_out_lock: they write the
- * back surface, and the present copies it under the same lock (fb_flip),
- * so a frame being drawn on one CPU cannot land half-way into a present
- * on the other.  The unlock doubles as a batch end: before the first tick
- * the frame shows immediately, after it the tick presents (gate closed). */
-static long sys_fb_clear(u32 color)
-{
-    u64 fl;
-    console_out_lock(&fl);
-    fb_clear(color);
-    console_out_unlock(fl);
-    return 0;
-}
-
-static long sys_fb_fill(struct lnxrm_fb_rect *urect)
-{
-    struct lnxrm_fb_rect r;
-    if (!user_ptr_ok((u64)urect, sizeof(r))) return LNXRM_EFAULT;
-    copy_from_user(&r, urect, sizeof(r));
-    u64 fl;
-    console_out_lock(&fl);
-    fb_fill_rect(r.x, r.y, r.w, r.h, r.color);
-    console_out_unlock(fl);
-    return 0;
-}
-
-static long sys_fb_char(struct lnxrm_fb_char *uch)
-{
-    struct lnxrm_fb_char c;
-    if (!user_ptr_ok((u64)uch, sizeof(c))) return LNXRM_EFAULT;
-    copy_from_user(&c, uch, sizeof(c));
-    u64 fl;
-    console_out_lock(&fl);
-    fb_draw_char(c.x, c.y, (char)c.ch, c.fg, c.bg);
-    console_out_unlock(fl);
-    return 0;
-}
-
-static long sys_fb_puts(struct lnxrm_fb_str *ustr)
-{
-    struct lnxrm_fb_str s;
-    if (!user_ptr_ok((u64)ustr, sizeof(s))) return LNXRM_EFAULT;
-    copy_from_user(&s, ustr, sizeof(s));
-    char kbuf[256];
-    if (copy_user_str(kbuf, (u64)s.str, sizeof(kbuf)) < 0) return LNXRM_EFAULT;
-    u64 fl;
-    console_out_lock(&fl);
-    fb_puts(s.x, s.y, kbuf, s.fg, s.bg);
-    console_out_unlock(fl);
-    return 0;
-}
-
-/* fb_flip: publish everything drawn since the last flip, as one frame.
- * The drawing calls above put pixels into the offscreen back surface; this
- * is the call that puts them on the screen, so it carries the same two
- * gates as they do -- it touches the surface just as directly, it only
- * does it in the other direction.  A program draws a whole frame through
- * 24-27 and then flips once, instead of watching each call land. */
-static long sys_fb_flip(void)
-{
-    fb_flip();
-    return 0;
-}
-
-/* ---- keyboard syscalls (34-36) ----
- * kbd_get pops one buffered key and kbd_inject types on the console's
- * behalf; both race the shell for the shared input stream, so both are
- * CAP_SYS_ADMIN (ps/diskinfo's gate).  kbd_info is the open reader: it
- * answers counters and touches nothing, exactly fb_info's position. */
-static long sys_kbd_inject(const char *ubuf, u32 len)
-{
-    if (!len) return 0; /* zero keys: a legal no-op, pointer unchecked */
-    if (!user_ptr_ok((u64)ubuf, len)) return LNXRM_EFAULT;
-    if (len > 256) return LNXRM_EINVAL;
-    char kbuf[256];
-    if (copy_from_user(kbuf, ubuf, len) < 0) return LNXRM_EFAULT;
-    return kbd_inject_bytes(kbuf, len);
-}
-
-static long sys_kbd_info(struct lnxrm_kbd_info *uinfo)
-{
-    struct lnxrm_kbd_info info;
-    if (!uinfo) return LNXRM_EFAULT;
-    kbd_stats(&info);
-    if (copy_to_user(uinfo, &info, sizeof(info)) < 0) return LNXRM_EFAULT;
-    return 0;
-}
-
-/* ---- mouse syscalls (37-38) ----
- * mouse_get pops one decoded PS/2 packet; like kbd_get the events are
- * single-shot state, so it rides CAP_SYS_ADMIN.  Validate the 16-byte
- * receiver first (EFAULT on NULL/bad -- even with an empty ring, per the
- * EFAULT-on-bad-pointer rule), then pop, then copy.
- * mouse_info is the open counter reader, exactly kbd_info. */
-static long sys_mouse_get(struct lnxrm_mouse_state *um)
-{
-    if (!um) return LNXRM_EFAULT;
-    if (!user_ptr_ok((u64)um, sizeof(*um))) return LNXRM_EFAULT;
-    struct lnxrm_mouse_state m;
-    if (mouse_pop(&m) != 0) return LNXRM_EAGAIN;
-    if (copy_to_user(um, &m, sizeof(m)) < 0) return LNXRM_EFAULT;
-    return 0;
-}
-
-static long sys_mouse_info(struct lnxrm_mouse_info *uinfo)
-{
-    struct lnxrm_mouse_info info;
-    if (!uinfo) return LNXRM_EFAULT;
-    ms_stats(&info);
-    if (copy_to_user(uinfo, &info, sizeof(info)) < 0) return LNXRM_EFAULT;
-    return 0;
-}
-
-/* ---- unified input event queue syscalls (39-40) ----
- * input_pop reads the one stream a compositor wants -- keyboard makes,
- * mouse deltas, button transitions, wheel -- over both existing producers
- * at once (see include/sys/input.h and kernel/drivers/input_event.c).  The raw
- * keys inside are exactly what kbd_get 34 refused to hand a plain user,
- * so the same CAP_SYS_ADMIN gate rides along, in the same order: gate
- * first, then the 24-byte receiver check (EFAULT on a bad pointer even
- * with an empty queue), then pop, then copy.  Success answers 1 -- one
- * event -- like a read() answers a byte count; an empty queue is EAGAIN.
- * input_info is the open counter reader, exactly kbd_info/mouse_info. */
-static long sys_input_pop(struct lnxrm_input_event *ue)
-{
-    if (!ue) return LNXRM_EFAULT;
-    if (!user_ptr_ok((u64)ue, sizeof(*ue))) return LNXRM_EFAULT;
-    struct lnxrm_input_event e;
-    if (input_event_pop(&e) != 0) return LNXRM_EAGAIN;
-    if (copy_to_user(ue, &e, sizeof(e)) < 0) return LNXRM_EFAULT;
-    return 1;
-}
-
-static long sys_input_info(struct lnxrm_input_info *uinfo)
-{
-    struct lnxrm_input_info info;
-    if (!uinfo) return LNXRM_EFAULT;
-    input_event_stats(&info);
-    if (copy_to_user(uinfo, &info, sizeof(info)) < 0) return LNXRM_EFAULT;
-    return 0;
-}
-
-/* input_wait (41): blocking read of the unified input event queue.
- * Gate: CAP_SYS_ADMIN first (same order as input_pop).  Then validate the
- * receiver pointer (EFAULT even on an empty queue).  Then block on the
- * queue's wait list until an event arrives, an actionable signal lands
- * (-> LNXRM_EINTR), or ms passes (-> 0).  ms==0 answers like input_pop
- * (1 event / EAGAIN); ms==(u64)-1 waits for an event or a signal only.
- *
- * Returns: 1 (one event copied to *ue), -EACCES (gate), -EFAULT (bad
- * pointer), -EINTR (signal), 0 (timeout). */
-static long sys_input_wait(struct lnxrm_input_event *ue, u64 ms)
-{
-    if (!ue) return LNXRM_EFAULT;
-    if (!user_ptr_ok((u64)ue, sizeof(*ue))) return LNXRM_EFAULT;
-    return input_event_wait(ue, ms);
-}
-
 /* Copy a NUL-terminated path out of user space and run a path syscall on it. */
 static long path_syscall(u64 upath, long (*fn)(const char *))
 
@@ -806,16 +596,10 @@ typedef long (*sys_fn)(struct intr_frame *f, u64 a3);
 
 enum {
     /* T-031: the process table and the block-device list enumerate
-     * everyone else's state, and so do the raw key/mouse bytes and the
-     * unified event queue -- one CAP_SYS_ADMIN receipt each, printed by
+     * everyone else's state, and so does every raw device surface that
+     * names a kernel object -- one CAP_SYS_ADMIN receipt each, printed by
      * cap_gate naming the row that said no. */
     GATE_ADMIN = 1u << 0,
-    /* T-033: both gates, in this order, on all five surface calls --
-     * capability (may you draw at all) then ownership (are you the one
-     * on the screen).  fb_flip is the fifth: it publishes rather than
-     * draws, but it touches the surface just as directly.  fb_info has
-     * neither: it draws nothing. */
-    GATE_FB = 1u << 1,
 };
 
 struct sysent {
@@ -832,6 +616,13 @@ static long h_read(struct intr_frame *f, u64 a3)
 static long h_write(struct intr_frame *f, u64 a3)
 {
     return sys_write((int)f->rdi, (const void *)f->rsi, a3);
+}
+/* ioctl is the ordinary three-register row: fd in rdi, the request in rsi
+ * and its argument in rdx.  Neither scalar is interpreted here -- the
+ * opened device owns its whole command space (dev_ops.ioctl). */
+static long h_ioctl(struct intr_frame *f, u64 a3)
+{
+    return sys_ioctl((int)f->rdi, f->rsi, a3);
 }
 static long h_open(struct intr_frame *f, u64 a3)
 {
@@ -912,24 +703,6 @@ static long h_diskinfo(struct intr_frame *f, u64 a3)
     return blk_list_all((void *)f->rdi, (int)f->rsi);
 }
 static long h_mkdir(struct intr_frame *f, u64 a3) { return path_syscall(f->rdi, sys_mkdir); }
-static long h_fb_info(struct intr_frame *f, u64 a3)
-{
-    return sys_fb_info((struct lnxrm_fb_info *)f->rdi);
-}
-static long h_fb_clear(struct intr_frame *f, u64 a3) { return sys_fb_clear((u32)f->rdi); }
-static long h_fb_fill(struct intr_frame *f, u64 a3)
-{
-    return sys_fb_fill((struct lnxrm_fb_rect *)f->rdi);
-}
-static long h_fb_char(struct intr_frame *f, u64 a3)
-{
-    return sys_fb_char((struct lnxrm_fb_char *)f->rdi);
-}
-static long h_fb_puts(struct intr_frame *f, u64 a3)
-{
-    return sys_fb_puts((struct lnxrm_fb_str *)f->rdi);
-}
-static long h_fb_flip(struct intr_frame *f, u64 a3) { return sys_fb_flip(); }
 static long h_unlink(struct intr_frame *f, u64 a3) { return path_syscall(f->rdi, sys_unlink); }
 static long h_rmdir(struct intr_frame *f, u64 a3) { return path_syscall(f->rdi, sys_rmdir); }
 static long h_rename(struct intr_frame *f, u64 a3)
@@ -980,37 +753,8 @@ static long h_lstat(struct intr_frame *f, u64 a3)
 static long h_setuid(struct intr_frame *f, u64 a3) { return sys_setuid((u32)f->rdi); }
 /* C27: flush staged bytes to every device */
 static long h_sync(struct intr_frame *f, u64 a3) { return sys_sync(); }
-static long h_kbd_get(struct intr_frame *f, u64 a3) { return kbd_get_byte(); }
-static long h_kbd_inject(struct intr_frame *f, u64 a3)
-{
-    return sys_kbd_inject((const char *)f->rdi, (u32)f->rsi);
-}
-static long h_kbd_info(struct intr_frame *f, u64 a3)
-{
-    return sys_kbd_info((struct lnxrm_kbd_info *)f->rdi);
-}
-static long h_mouse_get(struct intr_frame *f, u64 a3)
-{
-    return sys_mouse_get((struct lnxrm_mouse_state *)f->rdi);
-}
-static long h_mouse_info(struct intr_frame *f, u64 a3)
-{
-    return sys_mouse_info((struct lnxrm_mouse_info *)f->rdi);
-}
-static long h_input_pop(struct intr_frame *f, u64 a3)
-{
-    return sys_input_pop((struct lnxrm_input_event *)f->rdi);
-}
-static long h_input_info(struct intr_frame *f, u64 a3)
-{
-    return sys_input_info((struct lnxrm_input_info *)f->rdi);
-}
-static long h_input_wait(struct intr_frame *f, u64 a3)
-{
-    return sys_input_wait((struct lnxrm_input_event *)f->rdi, (u64)f->rsi);
-}
 
-/* ---- shutdown(57): halt / power off / reset the machine ----
+/* ---- shutdown(40): halt / power off / reset the machine ----
  *
  * One call, three commands (values match Linux's RB_*):
  *   LNXRM_RB_HALT      (0):  cli; hlt forever -- stop, do not reset
@@ -1123,20 +867,7 @@ static long h_umount(struct intr_frame *f, u64 a3)
     return vfs_umount(dir);
 }
 
-/* ps2_claim/release/cmd/write/read/irq (60..65): the ring3 driver's whole
- * privileged surface on the i8042.  The table rows own the CAP_SYS_ADMIN
- * gate; these wrappers only unpack rdi/rsi. */
-static long h_ps2_claim(struct intr_frame *f, u64 a3) { return sys_ps2_claim(f->rdi); }
-static long h_ps2_release(struct intr_frame *f, u64 a3) { return sys_ps2_release(f->rdi); }
-static long h_ps2_cmd(struct intr_frame *f, u64 a3)
-{ return sys_ps2_cmd(f->rdi, f->rsi); }
-static long h_ps2_write(struct intr_frame *f, u64 a3)
-{ return sys_ps2_write(f->rdi, f->rsi); }
-static long h_ps2_read(struct intr_frame *f, u64 a3) { return sys_ps2_read(f->rdi); }
-static long h_ps2_irq(struct intr_frame *f, u64 a3)
-{ return sys_ps2_irq(f->rdi, f->rsi); }
-
-/* shm_open(51) / shm_unlink(52): the name arrives as a USER address, so it
+/* shm_open(37) / shm_unlink(38): the name arrives as a USER address, so it
  * is copied out here exactly as open(2)/unlink(2) copy theirs -- copy_user_str
  * answers EFAULT for a pointer ring 3 could not have named, and truncates a
  * too-long one rather than failing it, which sys_shm_open's own bound then
@@ -1150,32 +881,7 @@ static long h_shm_open(struct intr_frame *f, u64 a3)
 }
 static long h_shm_unlink(struct intr_frame *f, u64 a3) { return path_syscall(f->rdi, sys_shm_unlink); }
 
-/* dipc_open(53) / dipc_recv(54) / dipc_send(55): driver channels (S1a).
- * The name arrives as a USER address and is copied out exactly as
- * shm_open's is (copy_user_str answers EFAULT for a pointer ring 3 could
- * not have named, truncates a too-long one, and sys_dipc_open's own bound
- * then answers ENAMETOOLONG for -- 31 usable bytes, far inside this 64).
- *
- * The two four-argument shapes take their first three arguments the way
- * every call takes them (rdi, rsi, a3 = rdx) and read the FOURTH out of
- * r10 -- the same register mmap's fourth argument reads out of the frame,
- * so the dispatcher needs nothing new.  They are the only rows that do. */
-static long h_dipc_open(struct intr_frame *f, u64 a3)
-{
-    char name[64];
-    if (copy_user_str(name, f->rdi, sizeof(name)) != 0) return LNXRM_EFAULT;
-    return sys_dipc_open(name, f->rsi);
-}
-static long h_dipc_recv(struct intr_frame *f, u64 a3)
-{
-    return sys_dipc_recv((int)f->rdi, (void *)f->rsi, a3, f->r10);
-}
-static long h_dipc_send(struct intr_frame *f, u64 a3)
-{
-    return sys_dipc_send((int)f->rdi, (const void *)f->rsi, a3, f->r10);
-}
-
-/* arch_prctl(56) -- S3.4, the TLS door.  The S3.2 register layout puts
+/* arch_prctl(39) -- S3.4, the TLS door.  The S3.2 register layout puts
  * `code` in rdi and `addr` in rsi, so this row reads the frame directly and
  * takes no third argument.
  *
@@ -1270,25 +976,11 @@ static const struct sysent sysents[LNXRM_SYSCALL_LAST + 1] = {
     [SYS_sigreturn] = { h_sigreturn, 0, NULL },
     [SYS_diskinfo]  = { h_diskinfo, GATE_ADMIN, "diskinfo" },
     [SYS_mkdir]     = { h_mkdir, 0, NULL },
-    [SYS_fb_info]   = { h_fb_info, 0, NULL },
-    [SYS_fb_clear]  = { h_fb_clear, GATE_FB, "fb_clear" },
-    [SYS_fb_fill]   = { h_fb_fill, GATE_FB, "fb_fill" },
-    [SYS_fb_char]   = { h_fb_char, GATE_FB, "fb_char" },
-    [SYS_fb_puts]   = { h_fb_puts, GATE_FB, "fb_puts" },
     [SYS_unlink]    = { h_unlink, 0, NULL },
     [SYS_rmdir]     = { h_rmdir, 0, NULL },
     [SYS_rename]    = { h_rename, 0, NULL },
     [SYS_setuid]    = { h_setuid, 0, NULL },
-    [SYS_fb_flip]   = { h_fb_flip, GATE_FB, "fb_flip" },
     [SYS_sync]      = { h_sync, 0, NULL },
-    [SYS_kbd_get]   = { h_kbd_get, GATE_ADMIN, "kbd_get" },
-    [SYS_kbd_inject] = { h_kbd_inject, GATE_ADMIN, "kbd_inject" },
-    [SYS_kbd_info]  = { h_kbd_info, 0, NULL },
-    [SYS_mouse_get] = { h_mouse_get, GATE_ADMIN, "mouse_get" },
-    [SYS_mouse_info] = { h_mouse_info, 0, NULL },
-    [SYS_input_pop] = { h_input_pop, GATE_ADMIN, "input_pop" },
-    [SYS_input_info] = { h_input_info, 0, NULL },
-    [SYS_input_wait] = { h_input_wait, GATE_ADMIN, "input_wait" },
     [SYS_mmap]      = { h_mmap, 0, NULL },
     [SYS_munmap]    = { h_munmap, 0, NULL },
     [SYS_mprotect]  = { h_mprotect, 0, NULL },
@@ -1298,50 +990,35 @@ static const struct sysent sysents[LNXRM_SYSCALL_LAST + 1] = {
     [SYS_reboot]    = { h_reboot, GATE_ADMIN, "reboot" },
     [SYS_chdir]     = { h_chdir, 0, NULL },
     [SYS_getcwd]    = { h_getcwd, 0, NULL },
-    /* 51/52: no gate.  Sharing memory is not a privileged act, and unlike
+    /* 37/38: no gate.  Sharing memory is not a privileged act, and unlike
      * open/unlink these never name anything on a volume -- the table they
      * look in is their own (kernel/fs/shm.c), so there is no path a caller
      * could aim at /etc to worry about. */
     [SYS_shm_open]  = { h_shm_open, 0, NULL },
     [SYS_shm_unlink] = { h_shm_unlink, 0, NULL },
-    /* 53/54/55: GATE_ADMIN, same receipt as kbd_get/input_pop/ps.  A
-     * channel's name is a kernel object and its ring holds the raw bytes
-     * of somebody's keyboard, so "enumerate the drivers" and "read what
-     * they see" are administrative acts -- root (init, and anything it
-     * forks, which is where a .km driver comes from) passes, a plain user
-     * answers -EACCES. */
-    [SYS_dipc_open] = { h_dipc_open, GATE_ADMIN, "dipc_open" },
-    [SYS_dipc_recv] = { h_dipc_recv, GATE_ADMIN, "dipc_recv" },
-    [SYS_dipc_send] = { h_dipc_send, GATE_ADMIN, "dipc_send" },
-    /* 56: no gate.  arch_prctl names nothing but the CALLER's own segment
+    /* 39: no gate.  arch_prctl names nothing but the CALLER's own segment
      * bases, every address it accepts is confined to ring 3 by
      * USER_MAX_VMA, and there is no object here another process could aim
      * at -- so the only thing a "capability" would be gating is a program
      * editing its own TLS. */
     [SYS_arch_prctl] = { h_arch_prctl, 0, NULL },
-    /* 57: GATE_ADMIN.  Halting, powering off or resetting the machine is an
+    /* 40: GATE_ADMIN.  Halting, powering off or resetting the machine is an
      * administrative act -- root passes, a plain user answers -EACCES. */
     [SYS_shutdown]   = { h_shutdown,   GATE_ADMIN, "shutdown" },
-    /* 58/59: GATE_ADMIN.  A mount changes what every path in the system
+    /* 41/42: GATE_ADMIN.  A mount changes what every path in the system
      * resolves through (and umount takes a subtree away); the root volume
      * stays "/" -- neither call can detach it. */
     [SYS_mount]      = { h_mount,      GATE_ADMIN, "mount" },
     [SYS_umount]     = { h_umount,     GATE_ADMIN, "umount" },
-    /* 60..65: GATE_ADMIN.  Raw PS/2 controller access is the same
-     * administrative surface as kbd_get/input_pop: a process that can
-     * claim the keyboard can read every keystroke. */
-    [SYS_ps2_claim]   = { h_ps2_claim,   GATE_ADMIN, "ps2_claim" },
-    [SYS_ps2_release] = { h_ps2_release, GATE_ADMIN, "ps2_release" },
-    [SYS_ps2_cmd]     = { h_ps2_cmd,     GATE_ADMIN, "ps2_cmd" },
-    [SYS_ps2_write]   = { h_ps2_write,   GATE_ADMIN, "ps2_write" },
-    [SYS_ps2_read]    = { h_ps2_read,    GATE_ADMIN, "ps2_read" },
-    [SYS_ps2_irq]     = { h_ps2_irq,     GATE_ADMIN, "ps2_irq" },
-    /* 66..69: no gate.  Creating or inspecting a name is the same
+    /* 43..46: no gate.  Creating or inspecting a name is the same
      * administrative surface open/unlink/stat already expose. */
     [SYS_symlink]     = { h_symlink,     0, NULL },
     [SYS_link]        = { h_link,        0, NULL },
     [SYS_readlink]    = { h_readlink,    0, NULL },
     [SYS_lstat]       = { h_lstat,       0, NULL },
+    /* 47: no gate.  The device decides what a request means and whether it
+     * is allowed; the dispatcher hands it both scalars untouched. */
+    [SYS_ioctl]       = { h_ioctl,       0, NULL },
 };
 
 /* Look the row up, refuse what the gates refuse, then run it.  Register
@@ -1360,10 +1037,6 @@ static long syscall_do(struct intr_frame *f, u64 nr, u64 a3)
     long ret;
     if (e->gates & GATE_ADMIN) {
         if ((ret = cap_gate(CAP_SYS_ADMIN, "CAP_SYS_ADMIN", e->name)) != 0) return ret;
-    }
-    if (e->gates & GATE_FB) {
-        if ((ret = cap_gate(CAP_FB, "CAP_FB", e->name)) != 0) return ret;
-        if ((ret = fb_owner_gate(e->name)) != 0) return ret;
     }
     return e->fn(f, a3);
 }
@@ -1429,7 +1102,7 @@ long syscall_probe6(u64 nr, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
     f.rdi = a1;
     f.rsi = a2;
     f.rdx = a3;     /* third:  prot / len             */
-    f.r10 = a4;     /* fourth: mmap flags, dipc flags */
+    f.r10 = a4;     /* fourth: mmap flags              */
     f.r8 = a5;      /* fifth:  mmap fd                */
     f.r9 = a6;      /* sixth:  mmap offset            */
     return syscall_do(&f, nr, a3);
