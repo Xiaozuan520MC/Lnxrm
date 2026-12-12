@@ -56,7 +56,7 @@ void oom_frame_granted(void);         /* a frame went out: the next shortage may
  * Both boundaries are pinned by ktest/t_heap.c. */
 #define KHEAP_NBINS 9
 void kheap_init(void);
-/* NULL when the request cannot be satisfied (T-004): OOM is an error the
+/* NULL when the request cannot be satisfied: OOM is an error the
  * caller handles, not a reason to stop the machine. */
 void *kmalloc(size_t n);
 /* kmalloc(), panicking on failure -- only for bring-up paths with no error
@@ -76,7 +76,7 @@ u64 master_pml4_phys(void);
  * is a .cpp, which is how renaming kheap.c broke the link. */
 void vmm_heap_region(u64 *phys_out, u64 *size_out);
 u64 vmm_new_user_aspace(void); /* pml4 phys for a process; 0 if there is no
-                                * frame for the root (T-004) */
+                                * frame for the root */
 void vmm_destroy_user_aspace(u64 pml4);
 /* Map one user page.  `exec == false` marks it NX (PG_NX), so a stray jump
  * into user data faults instead of running.  If the page is already mapped
@@ -105,7 +105,7 @@ bool vmm_writable_in(u64 root, u64 va);
 void vmm_switch_to(u64 pml4);
 bool vmm_is_user_range(u64 lo, u64 hi);
 int dup_user_aspace(u64 src, u64 dst);
-/* T-032: user pages `root` actually maps right now.  It walks the leaf tables,
+/* user pages `root` actually maps right now. It walks the leaf tables,
  * so it is right for every path that maps a page without any of them having
  * to bump a counter (hand-maintained counters drift).  One scan per populated
  * table; the only callers do it once per exec, fork or brk. */

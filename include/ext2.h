@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Shared surface of the ext2 driver: on-disk structures, mount state and
- * the cross-file entry points of ext2.c / block/block.c / inode/inode.c.
- * The root volume is an ext2 superfloppy since S2 (2026-11-19), so this
- * header is the sibling of fat32.h -- both are consumed by vfs.c (mount
- * probing) and by the boot self-test (ktest/t_ext2.c).
- *
- * Scope: a plain ext2 (rev 0 or rev 1) with no journal -- ext2 by
- * definition, not ext3/4.  The incompat features we understand are FILETYPE
- * only; anything else (extents, 64-bit, MMP, ...) is refused at mount with
- * a printed reason rather than misread as data. */
+/* Shared surface of the ext2 driver (plain ext2, no journal): on-disk
+ * structures, mount state and the cross-file entry points consumed by
+ * vfs.c's mount probing and by ktest.  The superblock magic 0xEF53 sits at
+ * byte offset 1024, and only the FILETYPE incompat bit is understood -- any
+ * other incompat feature (extents, 64-bit, ...) is refused at mount. */
 #ifndef LNXRM_EXT2_H
 #define LNXRM_EXT2_H
 
@@ -202,7 +197,7 @@ struct ext2_mount {
  * directory editing and the inode table against each other.  Never taken
  * from IRQ context and never held across a schedule.
  *
- * C7 (2026-12-04): only the mutating fs_ops callbacks take it.  The
+ * only the mutating fs_ops callbacks take it. The
  * pure-read ones (lookup/getdent/read/size/freespace/close_node) run without
  * it -- they touch no shared RAM state it protects -- so their device I/O
  * happens with the lock free.  Also used by ktest helpers around the raw

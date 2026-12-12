@@ -7,8 +7,8 @@ int main(int argc, char **argv)
 {
     /* No operand means "here", not "/": cd moved the shell's cwd (chdir
      * 49) and fork copied it into this process, so ask the kernel (getcwd
-     * 50) where "here" is.  The old hard-coded "/" opened the root from
-     * every directory, which made a bare ls lie after a cd.  One 128-byte
+     * 50) where "here" is.  A hard-coded "/" would open the root from
+     * every directory, which makes a bare ls lie after a cd.  One 128-byte
      * buffer always holds the answer: chdir refuses to store a cwd longer
      * than 127 bytes, so getcwd cannot report ERANGE here and the "/"
      * below is a defensive fallback for a failed syscall, not a default. */

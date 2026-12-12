@@ -1,30 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* T-005: a block device that says "no" must be believed.
- *
- * The defect under test (GAP_ANALYSIS C15): the FAT32 layer called its
- * sector helpers and threw the results away.  A read that failed left
- * whatever the buffer held -- uninitialised stack on the first use -- and
- * the write that followed committed it, so kernel stack bytes could end up
- * on disk as a directory entry; a write that failed still returned success
- * to user space.  Every one of those call sites now has to answer for its
- * return value, and this file is what stops that from regressing.
- *
- * A disk that fails on demand does not exist, so the block layer grew
- * blk_inject_io(): arm one (dev, lba) and every transfer covering it answers
- * LNXRM_EIO exactly as a refusing driver would -- through blk_cache_* too, so
- * a cached sector cannot hide the fault.  Nothing is written anywhere.
- *
- * Each case arms the fault, drives the operation, and asserts two things:
- * the failure reached the caller as LNXRM_EIO (never 0, EOF or ENOENT), and
- * every sector the operation could have touched is byte for byte what it
- * was.  The disk snapshots are read through blk_io_read(), i.e. straight
- * from the device, so a change the cache is still holding cannot mask one.
- *
- * The boot self-test runs before any user process exists, so there is no
- * second filesystem user to race; the cases call the *_impl entry points
- * directly (the locked wrappers in fat32.c are for tasks).  Every case must
- * leave the fault disarmed -- a forgotten arm poisons unrelated I/O. */
+/* a block device that says "no" must be believed: FAT32's sector helpers must
+ * propagate the failure, not swallow it.  blk_inject_io() arms one (dev, lba)
+ * so transfers over it answer LNXRM_EIO even through the cache; each case
+ * asserts the caller saw exactly that (never 0, EOF or ENOENT) and every
+ * sector byte-identical (blk_io_read()); *_impl entries, always disarm. */
 #include <sys/ktest.h>
 #include <console.h>
 #include <disk.h>
@@ -75,7 +55,7 @@ static void test_injection_reaches_the_device(void)
     K_EXPECT_EQ(blk_io_read(m->dev, lba, 1, scratch), 0); /* disarmed = working */
 }
 
-/* C15 in its original form: fat_write_impl() reads a sector, merges the new
+/* in its original form: fat_write_impl() reads a sector, merges the new
  * bytes into it and writes it back.  If the read is refused the buffer holds
  * stack garbage, and committing it would publish that as file data. */
 static void test_write_refuses_an_unreadable_sector(void)
@@ -83,8 +63,8 @@ static void test_write_refuses_an_unreadable_sector(void)
     struct fat_mount *m = mnt_or_skip("write");
     if (!m) return;
 
-    /* The seed volume ships bare: since S2 mounts "/" as ext2, no file from
-     * the image ever lands here, so plant the one this case needs -- it
+    /* The seed volume ships bare: "/" is ext2, so no file from
+     * the image ever lands here -- plant the one this case needs; it
      * holds the bytes the read-back at the end compares against. */
     K_ASSERT_EQ(fat_create_impl(fat_priv, "/t005w"), 0);
 
@@ -133,7 +113,7 @@ static void test_write_refuses_an_unreadable_sector(void)
 
 /* parent_entry_add() scans the parent for a free slot and writes it: both
  * halves are checked, and neither may report success when it did not happen
- * (the old code returned 0 for "no entry was written"). */
+ * (zero for "no entry was written" is not success). */
 static void test_create_reports_the_failure(void)
 {
     struct fat_mount *m = mnt_or_skip("create");
@@ -206,7 +186,7 @@ static void test_lookup_reports_io_error_not_enoent(void)
     /* The same two answers one storey up, where user space sees them: open()
      * must return EIO rather than "no such file", and a readdir must fail
      * rather than report an empty directory.  They only exist while "/"
-     * itself is the volume under injection: with the ext2 root (S2) the
+     * itself is the volume under injection: with the ext2 root the
      * seed is registered nowhere in the VFS, no path reaches it, and the
      * contract is checked one storey down only (lk/un/rm/gd below). */
     bool vfs_half = vfs_root_is_fat();

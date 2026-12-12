@@ -1,30 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* S0 (GAP 5.x): shm_open(51) / shm_unlink(52) -- named shared-memory
- * objects.
- *
- * NOTHING HERE MAY PARK (the LAPIC timer does not run at KTEST_LATE), so
- * every path walked below is one that cannot block: a name lookup, an fd
- * slot, a page that faults in on the spot.
- *
- * The contract these cases make is the one t_mmap.c makes: they start on
- * `current->vmas == NULL` and restore it -- plus vmm_count_user_pages(),
- * pmm_free_bytes() and the filepage cache -- before their last check, so
- * the suite's order cannot matter.
- *
- * The case that matters is test_shm_shared_frame: it opens the SAME name
- * TWICE, through two independent shm_open calls, and asserts the two
- * descriptors are the same struct file and that both ranges resolve to one
- * physical frame.  That is the whole design of S0 in one check -- if the
- * second open had built its own file, mm/filepage.c (which keys its cache
- * on the file POINTER) would have filled a second frame and every
- * cross-process handshake built on this would have silently not worked.
- *
- * The name is written into a user page the way ring 3 would leave it there,
- * because the dispatcher reads it with copy_user_str() and refuses anything
- * ring 3 could not have named -- a string literal in this file's .rodata
- * included.  That page is mapped here, faulted in, and UNMAPPED before each
- * case's last check so it leaves no VMA behind. */
+/* shm_open(51) / shm_unlink(52) -- named shared-memory objects.  NOTHING HERE
+ * MAY PARK (no LAPIC timer at KTEST_LATE); cases start on vmas==NULL and
+ * restore it plus the page counters and filepage cache.  The load-bearing
+ * case opens the SAME name twice: one struct file, one physical frame.  The
+ * name goes in a user page (copy_user_str rejects .rodata) later unmapped. */
 #include <sys/ktest.h>
 #include <sys/shm.h>
 #include <sys/vfs.h>

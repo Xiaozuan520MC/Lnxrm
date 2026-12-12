@@ -1,23 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* /dev/mouse0 surface: the aux ring driven through a real descriptor
- * (open gate + read/ioctl pointer checks + error codes).  KTEST_LATE
- * runs after ps2_mouse_init() but headless boots deliver no aux bytes,
- * so the ring starts empty -- asserted loudly.  ms_feed_byte() is then
- * the sole producer, exercising the exact path the ISR rides: 9-bit
- * sign extension flipped to screen-space on the way out (PS/2 wires
- * positive y = up), overflow zeroing, header sanity, resync counting,
- * FIFO order and the 63-event capacity with honest drops.  Both packet
- * framings are driven explicitly: 3 bytes standard, 4 bytes wheel
- * (IntelliMouse) with the sign-extended 4th byte -- init's 0xF2 probe
- * picks the live one, and ms_set_packet_bytes() restores it on the way
- * out, so these cases are machine-independent.
- *
- * Deliberately NOT probed here: the demoted tier's -13 (setuid mutates
- * the caller's identity, which t_syscall refuses on principle -- the
- * user-tier gate answers are userland/systest's); the inited flag (a real
- * reset probe decides it, and only monotonicity-style facts hold).
- * (2026-10-26, /dev 2026-12-06) */
+/* /dev/mouse0: the aux ring through a real descriptor.  Headless KTEST_LATE
+ * feeds no aux bytes, so the ring starts empty; ms_feed_byte() is the only
+ * producer and rides the ISR's path -- 9-bit sign extension, y flipped to
+ * screen space, overflow zeroing, resync, FIFO, 63-event capacity -- and both
+ * 3- and 4-byte framings are driven with ms_set_packet_bytes() restored. */
 #include <sys/ktest.h>
 #include <console.h>
 #include <mm/mm.h>
@@ -58,7 +45,7 @@ static void ms_packet(u8 flags, u8 dx, u8 dy, u8 wheel)
 static long g_msfd = -1;
 
 /* read one 16-byte state into MST_VA; success is normalised to 0 so the
- * assertions below read the same as the old mouse_get row did */
+ * assertions below read the same way */
 static long ms_read(struct lnxrm_mouse_state *st)
 {
     long r = sys_read((int)g_msfd, (void *)MST_VA, sizeof(*st));

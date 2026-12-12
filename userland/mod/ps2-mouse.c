@@ -1,24 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* ps2-mouse.km -- the ring3 PS/2 aux driver (S4.3, Step4 POSIX).
- *
- * An ordinary ET_DYN ELF in /mod: init spawns it as root, and nothing in
- * the kernel links against or waits for it.
- *
- * It owns the device side: 0xFF reset, defaults, the IntelliMouse
- * rate-triple probe + 0xF2 identify, streaming enable, and the
- * authoritative 3/4-byte framing the probe negotiated.  The kernel keeps
- * only a plain 3-byte fallback.
- *
- * The doors are now plain device files.  open("/dev/ps2-mouse") claims the
- * role (masking IRQ12); read() polls reset/ACK replies and later the raw
- * byte channel, write() sends device bytes (the broker adds 0xD4), and
- * ioctl(PS2IO_IRQ, 1) starts the byte channel.  Bytes arrive on
- * /dev/dipc-mouse, whose read() blocks, and finished packets go back
- * through write() to the same channel's sink, landing in mouse_get 37 and
- * the unified queue like the kernel fallback.  Every init step is bounded:
- * on failure it closes the files (releasing the role) and exits, and the
- * mouse keeps working. */
+/* ps2-mouse.km -- the ring3 PS/2 aux driver: an ET_DYN ELF in /mod that init
+ * spawns as root and the kernel neither links against nor waits for.  The
+ * doors are plain device files: open on /dev/ps2-mouse claims the role (masks
+ * IRQ12), ioctl(PS2IO_IRQ, 1) starts streaming, /dev/dipc-mouse read() BLOCKS,
+ * finished packets return via write() to its sink; failure closes and exits. */
 #include "ulib.h"
 #include <abi/ps2-mouse.h>
 
@@ -102,7 +88,7 @@ static int mouse_init(int pfd)
 }
 
 /* open() claims the role, so the broker's -EAGAIN (the other device is
- * still resetting/probing) is retried here just as the old claim loop did. */
+ * still resetting/probing) is retried here with a bounded poll. */
 static long open_role_retry(void)
 {
     for (int i = 0; i < 300; i++) {

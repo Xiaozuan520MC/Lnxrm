@@ -34,7 +34,7 @@ static int parent_dir_init(struct fat_mount *m, const char *path, struct parent_
     } else {
         struct resolve rr;
         int rc = fat_resolve_path(m, parent, &rr);
-        if (rc < 0) return rc; /* T-005: unreadable parent, not "missing" */
+        if (rc < 0) return rc; /* unreadable parent, not "missing" */
         if (!rr.found || !(rr.de.attr & ATTR_DIR)) return LNXRM_EFAIL;
         pd->cluster = ((u32)rr.de.fstclushi << 16) | rr.de.fstcluslo;
     }
@@ -48,13 +48,13 @@ static int parent_dir_init(struct fat_mount *m, const char *path, struct parent_
     return 0;
 }
 
-/* C23: one claimable-slot rule for both writers.  A slot is free when its
+/* one claimable-slot rule for both writers. A slot is free when its
  * first byte is ENT_END (0x00, the never-used tail a claim shortens) or
  * ENT_E5 (deleted).  Everything else is a live record, including the 0x05
  * alias escape and the 0x05 first byte of long-name piece five. */
 
 /* Claim slot (lba, doff): read the owning sector, fill the record and
- * write it back.  Returns 0 or LNXRM_EIO when a step failed (T-005): the
+ * write it back. Returns 0 or LNXRM_EIO when a step failed: the
  * buffer handed to the writer must always be a sector that was really
  * read, or the entry written is whatever happened to be on this stack. */
 /* The final cluster of a directory chain: the very last slot of a
@@ -87,14 +87,14 @@ static int dirent_fill(struct fat_mount *m, u64 lba, u32 doff, const char *name,
     e->ntres = fat_short_ntres(name);
     e->attr = attr;
     e->crttime = 0x6000;
-    /* FAT date 0x5A21 = 2025-01-01: the old 0x5A00 encoded the
+    /* FAT date 0x5A21 = 2025-01-01: a 0x5A00 date encodes the
      * month and day as 0 (invalid), which mtools shows as
-     * "2025-00-00" on every file this kernel creates.  Time stays
+     * "" on every file this kernel creates. Time stays
      * 12:00:00 (0x6000). */
     e->crtdate = 0x5A21;
     e->wrttime = 0x6000;
     e->wrtdate = 0x5A21;
-    /* C21's identity stamp lives in crttenth: every record this
+    /* 's identity stamp lives in crttenth: every record this
      * kernel creates gets a different one, so a record that
      * replaced a deleted one (same name, same slot) is never
      * mistaken by an open file for the incarnation it holds. */
@@ -108,8 +108,8 @@ static int dirent_fill(struct fat_mount *m, u64 lba, u32 doff, const char *name,
     return rc;
 }
 
-/* Append one zeroed cluster to the directory chain (C23: a directory
- * that ran out of slots used to answer ENOSPC forever).  On any failure
+/* Append one zeroed cluster to the directory chain (a directory that runs
+ * out of slots grows instead of answering ENOSPC forever).  On any failure
  * the new cluster is unlinked again, so a refused growth can leak a
  * cluster at worst, never cross-link one.  *out gets the new cluster. */
 static int dir_chain_extend(struct fat_mount *m, u32 pdir, u32 *out)
@@ -148,7 +148,7 @@ static int dir_chain_extend(struct fat_mount *m, u32 pdir, u32 *out)
 
 /* Claim a free dirent slot in the parent chain and fill it in.
  * Returns 0, LNXRM_ENOSPC when the directory is full (including a
- * full volume, since C23 the chain is grown before giving up), or
+ * full volume, since the chain is grown before giving up), or
  * LNXRM_EIO when a sector could not be read or written. */
 static int parent_entry_add(struct fat_mount *m, u32 pdir, const char *name, u8 attr,
                             u32 first_clus)
@@ -204,8 +204,8 @@ struct dirent_loc {
 };
 
 /* Read-modify-write a single 32-byte directory record.
- * T-005: every step is checked and reported as LNXRM_EIO -- this is the
- * exact shape of the C15 defect (ignore the read, then commit the buffer),
+ * every step is checked and reported as LNXRM_EIO this is the
+ * exact shape of the defect (ignore the read, then commit the buffer),
  * so a failure here must stop the caller rather than publish the sector's
  * uninitialised twin. */
 static int dirent_write(struct fat_mount *m, struct dirent_pos p, const struct fat_dirent *de)
@@ -252,7 +252,7 @@ static int free_dirent_record(struct fat_mount *m, const struct dirent_loc *loc)
 
 /* Find the 8.3 record `sn` in `dirclus` and remember the LFN records in
  * front of it.  Returns 1 when found, 0 when the directory does not contain
- * it, or a negative LNXRM error.  T-005: an unreadable cluster must not be
+ * it, or a negative LNXRM error.: an unreadable cluster must not be
  * reported as "no such name" -- every caller turns that answer into a
  * destructive action (unlink/rmdir/rename) or into ENOENT for a file that
  * is still there. */
@@ -307,7 +307,7 @@ out:
     return found ? 1 : 0;
 }
 
-/* Claim `need` consecutive free records inside `dirclus`.  C23: the same
+/* Claim `need` consecutive free records inside `dirclus`.  The same
  * claimable rule parent_entry_add() uses -- 0x00 tail and 0xE5 deleted are
  * free, any live record ends every run.  The directory's very last slot is
  * protected (the 0x00 terminator stays), so a run that needs it grows the
@@ -330,7 +330,7 @@ static int dir_claim_run(struct fat_mount *m, u32 dirclus, int need, struct dire
             u32 c = ch.clus;
             u64 clba = cluster_lba(m, c);
             int rc = fat_read_cluster(m, clba, buf);
-            if (rc) { /* T-005: never claim slots out of an unread cluster */
+            if (rc) { /* never claim slots out of an unread cluster */
                 fat_warn_io(m, "read dir", clba);
                 kfree(buf);
                 return rc;
@@ -467,7 +467,7 @@ int fat_rmdir_impl(void *mnt, const char *path)
     struct fat_mount *m = mnt;
     struct resolve r;
     int rc = fat_resolve_path(m, path, &r);
-    if (rc < 0) return rc; /* T-005 */
+    if (rc < 0) return rc;
     if (!r.found) return LNXRM_ENOENT;
     if (!(r.de.attr & ATTR_DIR)) return LNXRM_ENOTDIR; /* ENOTDIR */
 
@@ -521,7 +521,7 @@ int fat_unlink_impl(void *mnt, const char *path)
     struct fat_mount *m = mnt;
     struct resolve r;
     int rc = fat_resolve_path(m, path, &r);
-    if (rc < 0) return rc; /* T-005: EIO, not "already gone" */
+    if (rc < 0) return rc; /* EIO, not "already gone" */
     if (!r.found) return LNXRM_ENOENT;
     if (r.de.attr & ATTR_DIR) return LNXRM_EFAIL;
 
@@ -612,7 +612,7 @@ static int rename_exists_cb(const char *name, const struct fat_dirent *e, u32 di
  * or 0 when the directory has none (the FAT32 root created by mkfs has no
  * dot entries) or when the parent *is* the root, which a ".." record
  * stores as cluster 0 (see dotdot_store).  Returns 0 or a negative LNXRM
- * error: T-005 -- an unreadable sector is *not* "this directory has no
+ * error: an unreadable sector is *not* "this directory has no
  * parent", because the caller uses that answer to decide whether a move
  * would put a directory inside its own subtree. */
 static int dir_dotdot(struct fat_mount *m, u32 clus, u32 *out)
@@ -737,7 +737,7 @@ int fat_rename_impl(void *mnt, const char *oldpath, const char *newpath)
     struct resolve ro;
     memset(&ro, 0, sizeof(ro));
     int res = fat_resolve_path(m, ob, &ro);
-    if (res < 0) return res; /* T-005: EIO, not "no such file" */
+    if (res < 0) return res; /* EIO, not "no such file" */
     if (!ro.found) return LNXRM_ENOENT;
     u32 old_dir = ro.dir_cluster;
     u32 old_clus = ((u32)ro.de.fstclushi << 16) | ro.de.fstcluslo;
@@ -767,7 +767,7 @@ int fat_rename_impl(void *mnt, const char *oldpath, const char *newpath)
         struct resolve rp;
         memset(&rp, 0, sizeof(rp));
         res = fat_resolve_path(m, pdir, &rp);
-        if (res < 0) return res; /* T-005 */
+        if (res < 0) return res;
         if (!rp.found) return LNXRM_ENOENT;
         if (!(rp.de.attr & ATTR_DIR)) return LNXRM_ENOTDIR;
         new_dir = ((u32)rp.de.fstclushi << 16) | rp.de.fstcluslo;
@@ -781,7 +781,7 @@ int fat_rename_impl(void *mnt, const char *oldpath, const char *newpath)
     struct rename_ctx rc = {.want = nname, .hit = false};
     if (old_dir == new_dir) rc.skip = ro.de.name;
     int scan = fat_scan_dir(m, new_dir, rename_exists_cb, &rc);
-    if (scan < 0) return scan; /* T-005: "the name is free" needs the read */
+    if (scan < 0) return scan; /* "the name is free" needs the read */
     if (rc.hit) return LNXRM_EEXIST;
 
     /* a directory may not be moved into itself or its own subtree */

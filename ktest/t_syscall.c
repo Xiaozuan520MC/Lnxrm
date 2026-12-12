@@ -1,28 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Dispatch-level pointer validation: syscall_do()'s gates are what stands
- * between a user pointer and a kernel dereference, and no other self-test
- * reaches them -- t_usercopy proves the copy primitives in isolation,
- * userland/systest exercises only the paths a shell happens to walk from ring
- * 3.  syscall_probe() runs the real dispatch table (gates, pointer
- * checks, per-syscall error codes) against caller-built arguments; the
- * only thing it skips is the ring-3 entry plumbing (`syscall` through
- * entry_SYSCALL_64, or `int 0x80` through isr128), which a kernel-side
- * case cannot raise on itself.
- *
- * Per call: a bad pointer -- NULL, kernel, non-canonical, unmapped user,
- * address-space wrap -- answers -14 (or the refusal documented as coming
- * first: EBADF for a bad fd, EINVAL for a bad SIGKILL action, ENOSYS past
- * the table), never a crash and never success-without-effect.  The read
- * and getdent position assertions fail against the pre-2026-10-20 code,
- * which consumed the file position / directory cookie before discovering
- * the destination was bad.
- *
- * Deliberately NOT probed here: nanosleep (it sleeps -- the LAPIC timer
- * does not run yet at KTEST_LATE, so jiffies never advances and the call
- * would hang the boot), fork/exit/sigreturn/setuid (they mutate the
- * caller's identity or task state, which the self-test must not do), and
- * the pure-scalar calls that take no pointer at all. (2026-10-20) */
+/* Dispatch-level pointer validation: syscall_probe() drives the real dispatch
+ * table (gates, pointer checks, per-syscall error codes) on caller-built
+ * arguments -- never a crash, never success-without-effect: a bad pointer
+ * answers -14 or the refusal that comes first (EBADF, EINVAL, ENOSYS).
+ * Do not probe nanosleep (no timer at KTEST_LATE) or fork/exit/setuid. */
 #include <sys/ktest.h>
 #include <console.h>
 #include <mm/mm.h>
@@ -185,10 +167,10 @@ static void test_syscall_pointer_sweep(void)
     K_EXPECT_EQ(syscall_probe(SYS_uname, 0, 0, 0), LNXRM_EFAULT);
     K_EXPECT_EQ(syscall_probe(SYS_uname, NONCANON, 0, 0), LNXRM_EFAULT);
 
-    /* /dev/fb0: info and drawing are ioctl requests now.  Opening the node
+    /* /dev/fb0: info and drawing are ioctl requests.  Opening the node
      * is the CAP_FB gate; the requests below only validate their pointers.
      * The request number picks the operation, the third argument is the
-     * same struct the retired fb_* rows used to take. */
+     * same struct the fb_* calls take. */
     long fbfd = sys_open("/dev/fb0", O_RDWR);
     K_ASSERT(fbfd >= 0);
     K_EXPECT_EQ(sys_ioctl((int)fbfd, LNXRM_FBIO_INFO, (u64)klocal), LNXRM_EFAULT);
@@ -221,8 +203,8 @@ static void test_syscall_pointer_sweep(void)
     K_EXPECT_EQ(syscall_probe(SYS_ps, 0, 0, 0), 0);
     K_EXPECT(syscall_probe(SYS_ps, p_ps, 2, 0) >= 0);
 
-    /* diskinfo: a bad buffer used to answer 0 ("no devices"), a negative
-     * count used to answer that negative number */
+    /* diskinfo: a bad buffer answers EFAULT, never 0 ("no devices"), and a
+     * negative count is EINVAL, not that negative number back */
     K_EXPECT_EQ(syscall_probe(SYS_diskinfo, (u64)klocal, 4, 0), LNXRM_EFAULT);
     K_EXPECT_EQ(syscall_probe(SYS_diskinfo, UNMAPPED, 4, 0), LNXRM_EFAULT);
     K_EXPECT_EQ(syscall_probe(SYS_diskinfo, 0, -1, 0), LNXRM_EINVAL);

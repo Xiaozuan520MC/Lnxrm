@@ -74,7 +74,7 @@ void kbd_process_sc(u8 sc)
         input_push_keycode((int)ev.keycode, ev.value, (u32)ev.mods);
 }
 
-/* The ring3 module's return path (S1c): one 4-byte lnxrm_kbd_report per
+/* The ring3 module's return path: one 4-byte lnxrm_kbd_report per
  * byte that produced anything, delivered with dipc_send(55).  The tail is
  * kbd_process_sc's own -- input_push into the console inbuf, then
  * input_push_key with the recipe, then input_push_keycode with the full

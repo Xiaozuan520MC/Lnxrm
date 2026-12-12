@@ -35,13 +35,13 @@ static long sys_brk(u64 newbrk)
         return LNXRM_ENOMEM;
     u64 old = ALIGN_UP((u64)current->brk_cur, PAGE_SIZE);
     u64 tgt = ALIGN_UP(newbrk, PAGE_SIZE);
-    /* T-032: what the process costs today, counted rather than assumed --
+    /* what the process costs today, counted rather than assumed --
      * the same walk ps uses, so the quota and the report cannot be two
      * different numbers.  Taken once, before the space changes, it also
      * gives the exact post-brk total (delta known, rest unchanged). */
     u64 have = vmm_count_user_pages(current->pml4);
     if (tgt > old) {
-        /* T-032: refuse BEFORE taking a frame.  A plain user may hold
+        /* refuse BEFORE taking a frame. A plain user may hold
          * CRED_USER_MEM_QUOTA_PAGES of address space in total -- image,
          * stack, restorer and heap -- and that ceiling is the only thing
          * standing between one process and a machine with no reclaim and
@@ -49,7 +49,7 @@ static long sys_brk(u64 newbrk)
         u64 quota = cred_mem_quota(&current->cred);
         if (quota && have + (tgt - old) / PAGE_SIZE > quota) return LNXRM_ENOMEM;
 
-        /* T-004: growth can run out of frames *or* out of the page tables
+        /* growth can run out of frames *or* out of the page tables
          * that reach `va`.  Either way brk_cur has not moved yet, so the
          * pages mapped so far would be invisible to a later shrink (which
          * only walks [brk_cur, old)) -- unmap them again before reporting
@@ -358,7 +358,7 @@ static long sys_mprotect(u64 addr, u64 len, u64 prot)
 }
 
 /* ---- kill(pid, sig) ---- */
-/* T-031: may `current` signal `t`?  Two gates, in order:
+/* may `current` signal `t`? Two gates, in order:
  *  1. kxld protection: pid 1 and kxld tasks are untouchable -- EACCES
  *     for everyone, root included;
  *  2. the regular gate: same uid, or CAP_KILL.
@@ -386,7 +386,7 @@ static long sys_kill(int pid, int sig)
 {
     if (sig < 0 || sig >= _NSIG) return LNXRM_EINVAL;
 
-    /* T-031: `kill(-1, ...)` is a broadcast, so it is a CAP_KILL
+    /* `kill(-1,...)` is a broadcast, so it is a CAP_KILL
      * operation in its own right.  Without this a plain user's broadcast
      * is either a silent no-op (every target refused) or a way to
      * enumerate who else it may signal; the sig==0 probe asks the same
@@ -405,9 +405,9 @@ static long sys_kill(int pid, int sig)
         if (pid > 0) {
             struct task *t = find_task(pid);
             if (!t) return LNXRM_ESRCH;
-            return kill_allowed(t); /* T-031: probe checks permission too */
+            return kill_allowed(t); /* probe checks permission too */
         }
-        if (pid == -1) return broadcast; /* T-031: broadcast probe gated too */
+        if (pid == -1) return broadcast; /* broadcast probe gated too */
         return LNXRM_EINVAL;
     }
 
@@ -420,7 +420,7 @@ static long sys_kill(int pid, int sig)
         send_signal(t, sig);
         return 0;
     } else if (pid == -1) {
-        if (broadcast) return broadcast; /* T-031: no CAP_KILL, no broadcast */
+        if (broadcast) return broadcast; /* no CAP_KILL, no broadcast */
         /* send to all processes we may signal: idles and half-built
          * forks drop out on pid==0, kxld/init targets on kill_allowed */
         int i = 0;
@@ -434,7 +434,7 @@ static long sys_kill(int pid, int sig)
     return LNXRM_EINVAL;
 }
 
-/* ---- capability gates (T-031) ----
+/* ---- capability gates ----
  * One receipt per refusal, in the shape sys_kill already prints: which
  * call said no, who asked, which capability was missing.  Silence here
  * would make "ps printed nothing" indistinguishable from "ps is broken". */
@@ -586,8 +586,8 @@ static long path2_syscall(u64 upath, u64 upath2, long (*fn)(const char *, const 
  *
  * One row per system call: the entry point, the gates that must answer
  * before it runs, and the name those gates print when they refuse.  The
- * h_* functions are only the frame-to-C translation each switch case
- * used to do -- one call wide, no dispatch logic of their own.
+ * h_* functions are only the frame-to-C translation -- one call wide, no
+ * dispatch logic of their own.
  *
  * Adding a call: a number in lnxrm_syscalls.def, one wrapper, one row
  * here.  LNXRM_SYSCALL_LAST is the table's bound, so every number above
@@ -595,7 +595,7 @@ static long path2_syscall(u64 upath, u64 upath2, long (*fn)(const char *, const 
 typedef long (*sys_fn)(struct intr_frame *f, u64 a3);
 
 enum {
-    /* T-031: the process table and the block-device list enumerate
+    /* the process table and the block-device list enumerate
      * everyone else's state, and so does every raw device surface that
      * names a kernel object -- one CAP_SYS_ADMIN receipt each, printed by
      * cap_gate naming the row that said no. */
@@ -666,9 +666,8 @@ static long h_execve(struct intr_frame *f, u64 a3)
 {
     return sys_execve((const char *)f->rdi, (char *const *)f->rsi, (char *const *)a3);
 }
-/* sys_exit is noreturn, so this row never comes back -- the old switch
- * fell out of `case SYS_exit` into `case SYS_wait4` for want of a break;
- * wait4 is now simply its own row. */
+/* sys_exit is noreturn, so this row never comes back -- wait4 is its own
+ * row rather than a fall-through target. */
 static long h_exit(struct intr_frame *f, u64 a3) { sys_exit((int)f->rdi); }
 static long h_wait4(struct intr_frame *f, u64 a3)
 {
@@ -688,7 +687,7 @@ static long h_sigprocmask(struct intr_frame *f, u64 a3)
 {
     return sys_sigprocmask((int)f->rdi, (const u64 *)f->rsi, (u64 *)a3);
 }
-/* T-050: the stored pid half of the link; 0 when there is no parent
+/* the stored pid half of the link; 0 when there is no parent
  * (init, or an orphan whose parent was reaped before reparenting). */
 static long h_getppid(struct intr_frame *f, u64 a3) { return (int32_t)current->parent_pid; }
 static long h_ps(struct intr_frame *f, u64 a3)
@@ -698,7 +697,7 @@ static long h_ps(struct intr_frame *f, u64 a3)
 static long h_sigreturn(struct intr_frame *f, u64 a3) { return sys_sigreturn(); }
 static long h_diskinfo(struct intr_frame *f, u64 a3)
 {
-    /* T-031: fdisk died with user/fdisk.c, and listing the block devices
+    /* fdisk died with user/fdisk.c, and listing the block devices
      * was all it ever did -- so its gate is this one. */
     return blk_list_all((void *)f->rdi, (int)f->rsi);
 }
@@ -751,7 +750,7 @@ static long h_lstat(struct intr_frame *f, u64 a3)
     return sys_lstat(path, (struct lnxrm_stat *)f->rsi);
 }
 static long h_setuid(struct intr_frame *f, u64 a3) { return sys_setuid((u32)f->rdi); }
-/* C27: flush staged bytes to every device */
+/* flush staged bytes to every device */
 static long h_sync(struct intr_frame *f, u64 a3) { return sys_sync(); }
 
 /* ---- shutdown(40): halt / power off / reset the machine ----
@@ -1048,7 +1047,7 @@ void syscall_entry(struct intr_frame *f)
      * below), while the iretq frame restores the user's flags later. */
     if (g_smap) __asm__ volatile("clac" ::: "memory");
 
-    /* T-030: kxld exists to protect the kernel and never acts as a
+    /* kxld exists to protect the kernel and never acts as a
      * user-side client; reaching the syscall path as kxld means a
      * privilege invariant broke. */
     BUG_ON(current && current->cred.kind == CRED_KXLD);
@@ -1077,7 +1076,7 @@ void syscall_entry(struct intr_frame *f)
  * gates, the pointer validation, the per-syscall error codes -- is what the
  * self-test wants, and this calls exactly that half: syscall_do() with a
  * zeroed frame.  Not reachable from user space (it is not a syscall of its
- * own) and built only when CONFIG_KTEST is defined. (2026-10-20) */
+ * own) and built only when CONFIG_KTEST is defined. */
 long syscall_probe(u64 nr, u64 a1, u64 a2, u64 a3)
 {
     /* The three-argument shape every existing call uses.  mmap is wider

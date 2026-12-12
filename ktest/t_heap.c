@@ -8,7 +8,7 @@
 #include <console.h>
 #include <mm/mm.h>
 
-/* T-011: the documented boundaries 1, 8, 16, 17, 4096, 4097. */
+/* the documented boundaries 1, 8, 16, 17, 4096, 4097. */
 static void test_bin_of(void)
 {
     /* bin 0 covers everything up to and including 16 bytes */
@@ -40,7 +40,7 @@ static void test_bin_of(void)
     K_EXPECT_EQ(bad, 0);
 }
 
-/* T-012: the accounting half of the allocator -- everything handed out is
+/* the accounting half of the allocator -- everything handed out is
  * handed back, and the small/large paths both settle to zero. */
 static void test_kheap_used_pairing(void)
 {

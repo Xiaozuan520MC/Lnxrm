@@ -34,14 +34,14 @@ static int part_write(struct blkdev *dev, u64 lba, u32 count, const void *buf)
     return blk_io_write(pd->parent, pd->start_lba + lba, count, buf);
 }
 
-/* C36: hard ceiling on the extended-partition chain walked at parse time.
+/* hard ceiling on the extended-partition chain walked at parse time.
  * A legal EBR chain always moves forward through the disk, so the bound is
  * about hostile tables, not real layouts. */
 #define EBR_CHAIN_MAX 32
 
 /* Record one validated entry in `out`.  `idx` is only for the log line.
  * Returns false (and prints why) when the entry lies off the disk or is
- * empty-sized -- C36: range violations die here, not at I/O time. */
+ * empty-sized: range violations die here, not at I/O time. */
 static bool mbr_take(struct blkdev *dev, struct mbr_info *out, u8 status, u8 type, u64 lba,
                      u32 count, const char *idx)
 {
@@ -124,7 +124,7 @@ int mbr_parse(struct blkdev *dev, struct mbr_info *out)
         if (mbr_is_ext(e->type) && !ext_lba) ext_lba = e->lba_first;
     }
 
-    /* C36: extended partitions hold a chain of EBRs, one logical
+    /* extended partitions hold a chain of EBRs, one logical
      * partition each in that EBR's entry 0 and a forward link in entry 1
      * relative to the EBR itself.  The old parser stopped at the primaries,
      * so every logical partition was silently invisible. */
@@ -208,7 +208,7 @@ int mbr_get_partition(struct mbr_info *mbr, int index, struct blkdev *out_dev,
     out_dev->read = part_read;
     out_dev->write = part_write;
     out_dev->drv = pd;
-    /* C10: the caller's storage may be fresh kmalloc (vfs.c's mount probe)
+    /* the caller's storage may be fresh kmalloc (vfs.c's mount probe)
      * -- never assume it is zero.  The per-device lock and queue are born
      * HERE, at the one place this object is built; blk_register() must not
      * reset them, it can be handed an object that is already in use. */

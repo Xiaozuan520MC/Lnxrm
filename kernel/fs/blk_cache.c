@@ -4,7 +4,7 @@
  *
  * All device traffic goes through blk_io_read()/blk_io_write() in <disk.h>
  * -- the single choke point where a transfer can be validated or made to
- * fail (T-005), and where it is QUEUED on the owning device's FIFO under
+ * fail, and where it is QUEUED on the owning device's FIFO under
  * dev->io_lock.
  *
  * cache_lock is a METADATA lock: it covers the array (valid/dirty/busy/
@@ -23,14 +23,14 @@
 static struct cache_entry cache[CACHE_ENTRIES];
 static spinlock_t cache_lock = SPINLOCK_INIT;
 
-/* ---- recency bookkeeping and counters (T-007) --------------------------
+/* ---- recency bookkeeping and counters --------------------------
  * `lru_seq` is bumped under cache_lock on every hit, fill and stage; the
  * entry with the smallest stamp is the least recently used one. */
 static u64 lru_seq;
 static struct blk_cache_stats stats;
 
 /* Atomics, not the lock: every counter moves from both sides of cache_lock
- * -- hits/misses under it, writebacks with it deliberately released (C7) --
+ * hits/misses under it, writebacks with it deliberately released
  * and blk_io_* has callers outside the cache entirely (mount, FAT writes).
  * Taking the lock here would self-deadlock on the first kind, so the
  * counter never asks. */
@@ -45,9 +45,9 @@ void blk_cache_stats_get(struct blk_cache_stats *out)
 void blk_cache_stats_reset(void)
 { memset(&stats, 0, sizeof(stats)); }
 
-/* ---- T-005 fault injection: the one place a transfer can be made to fail ----
- * The FAT32 layer used to ignore the result of most of its block I/O, and the
- * only way to prove otherwise is to make an I/O actually fail.  Arming this
+/* fault injection: the one place a transfer can be made to fail
+ * The only way to prove the FAT32 layer honours the result of its block I/O
+ * is to make an I/O actually fail.  Arming this
  * makes blk_io_read()/blk_io_write() answer LNXRM_EIO for one (dev, lba) --
  * the same code a driver returns when the hardware refuses -- without touching
  * the disk.  Test-only: no production path ever arms it. */
@@ -78,7 +78,7 @@ static int io_fault_hit(struct blkdev *dev, u64 lba, u32 count, int op)
     return lba <= io_fault.lba && io_fault.lba - lba < count;
 }
 
-/* ---- C10: per-device request queue ------------------------------------
+/* per-device request queue
  * Every transfer is a node on the owning device's queue, and the queue
  * moves under that device's io_lock in two phases:
  *
@@ -98,10 +98,10 @@ static int io_fault_hit(struct blkdev *dev, u64 lba, u32 count, int op)
  * dangling node is never walked again).
  *
  * io_lock is the ONLY lock around a transfer now -- the drivers' own
- * ide_lock/ahci_lock are gone with C10 (2026-11-13).  Merge/cancel still
+ * ide_lock/ahci_lock are gone with. Merge/cancel still
  * are not done: a merged request waits on somebody else's completion, and
  * no path here can sleep -- FS callers hold fat_fs_lock the whole way
- * down, and everything runs at IF=0 for the whole syscall anyway (C7 moved
+ * down, and everything runs at IF=0 for the whole syscall anyway moved
  * cache_lock out of the transfer, not the caller's own context). */
 static void blk_enqueue_locked(struct blkdev *dev, struct blk_req *r)
 {
@@ -182,7 +182,7 @@ int blk_io_write(struct blkdev *dev, u64 lba, u32 count, const void *buf)
 }
 
 #ifdef CONFIG_KTEST
-/* C10 test support (ktest/t_blk.c): park a request on `dev`'s queue
+/* test support (ktest/t_blk.c): park a request on `dev`'s queue
  * WITHOUT executing it, so the next blk_io_* on that device drains the
  * queue and runs this node first -- arrival order is then observable
  * (a read issued after a parked write must see what that write wrote).
@@ -243,12 +243,8 @@ static int cache_find(struct blkdev *dev, u64 lba)
 /* Pick the slot a new sector may occupy.
  * An empty slot is always the right answer -- nothing is lost by taking it.
  * Otherwise the victim is the *least recently used* resident sector: the one
- * with the smallest stamp.  The old code keyed eviction off a single `used`
- * bit that a hit set and nothing ever cleared per entry, so once all 64 slots
- * were "used" it cleared every bit and took slot 0 regardless of who had just
- * been touched: a working set larger than the cache hammered the same slots
- * forever (C24).
- * C7: a busy slot is never a candidate -- it is the one an in-flight
+ * with the smallest stamp.  A busy slot is never a candidate: it is the one
+ * an in-flight
  * transfer owns (see struct cache_entry), and handing it out would put a
  * second LBA's bytes under a driver still writing the first one's.  -1 only
  * if every slot is spoken for at once, which one transfer per CPU cannot
@@ -275,7 +271,7 @@ static void cache_note_eviction(int idx)
 }
 
 #ifdef CONFIG_KTEST
-/* C7 observability: fired at every "the device runs now and cache_lock is
+/* observability: fired at every "the device runs now and cache_lock is
  * NOT held" point below, so a case can assert blk_cache_lock_is_free()
  * there instead of merely believing the comment.  Installed by one test,
  * NULL everywhere else -- and NULL in any non-ktest build. */
@@ -362,14 +358,14 @@ static int cache_slot_take(u64 flags, int *idx_out)
         struct wb_job j;
         wb_take_idx_locked(&j, idx); /* dirty was checked above: it hits */
         spin_unlock_irqrestore(&cache_lock, flags);
-        ktest_io_probe(); /* C7: this transfer runs lock-free too */
+        ktest_io_probe(); /* this transfer runs lock-free too */
         bump(&stats.writebacks);
         int rc = blk_io_write(j.dev, j.lba, 1, j.bounce);
         spin_lock_irqsave(&cache_lock, &flags);
         wb_finish_locked(&j, rc);
         if (rc != 0) {
             /* Answer the miss with the writeback's own error: a victim we
-             * could not flush is not one we may overwrite (T-005). */
+             * could not flush is not one we may overwrite. */
             spin_unlock_irqrestore(&cache_lock, flags);
             return rc;
         }
@@ -401,7 +397,7 @@ static int cache_flush_dev(u64 flags, struct blkdev *dev)
         if (!wb_take_locked(&j, dev, tried)) break;
         int idx = j.idx;
         spin_unlock_irqrestore(&cache_lock, flags);
-        ktest_io_probe(); /* C7: prove the lock is really gone here */
+        ktest_io_probe(); /* prove the lock is really gone here */
         bump(&stats.writebacks);
         int rc = blk_io_write(j.dev, j.lba, 1, j.bounce);
         spin_lock_irqsave(&cache_lock, &flags);
@@ -453,7 +449,7 @@ int blk_cache_read(struct blkdev *dev, u64 lba, void *buf)
     cache[slot].busy = true;
     spin_unlock_irqrestore(&cache_lock, flags);
 
-    /* --- C7: the device runs with cache_lock NOT held --- */
+    /* the device runs with cache_lock NOT held */
     ktest_io_probe();
     int ret = blk_io_read(dev, lba, 1, cache[slot].data);
 
@@ -536,7 +532,7 @@ int blk_cache_flush(struct blkdev *dev)
     return cache_flush_dev(flags, dev); /* releases the lock on the way out */
 }
 
-/* C27: a staged dirty sector reached the device only at eviction or
+/* a staged dirty sector reached the device only at eviction or
  * explicit flush, so a crash could lose up to 32 KiB of file bytes the
  * caller may believe are theirs; the journal protects its own metadata
  * only.  Three doors now close that window -- the BSP tick asks about
@@ -569,19 +565,19 @@ int blk_cache_sync_all_try(void)
  * pin down, turning count assertions flaky.  panic() has its own door,
  * so a dying machine never queues a slower one.
  *
- * C7: the door KNOCKS, it does not wait.  This runs in interrupt context,
- * and the old blocking blk_cache_sync_all() here meant the BSP's timer
- * handler could spin with interrupts off against whoever was doing cache
+ * the door KNOCKS, it does not wait. This runs in interrupt context,
+ * so a blocking sync here would let the BSP's timer
+ * handler spin with interrupts off against whoever is doing cache
  * metadata right now -- the exact "a slow disk reaches the whole machine"
- * amplification this defect is.  A trylock that loses costs one delayed
+ * amplification to avoid.  A trylock that loses costs one delayed
  * second (the sectors stay dirty for SYS_sync, the file close, or the next
  * tick); a trylock that wins still spends only a memcpy under the lock,
  * because cache_flush_dev() drops it around every transfer.
  *
- * C7 余项 (2026-12-04): "knocks" now means it only ARMS the work.  The
+ * "knocks" means it only ARMS the work. The
  * transfer itself runs from blk_cache_kick() in the idle loop -- a task
- * context with interrupts on -- so no timer handler does device I/O any
- * more.  The tick may fire while the kick's ledger is being written (each
+ * context with interrupts on -- so no timer handler does device I/O.
+ * The tick may fire while the kick's ledger is being written (each
  * transfer still holds dev->io_lock with irqsave, as every block operation
  * must), but the IRQ itself is free to do its own work between sectors
  * instead of being the writeback thread. */
@@ -598,7 +594,7 @@ void blk_cache_tick(void)
     __sync_lock_test_and_set(&sync_armed, 1); /* IRQ side: arm only, no I/O */
 }
 
-/* C7: run the writeback the tick armed, from a context that is allowed to
+/* run the writeback the tick armed, from a context that is allowed to
  * touch the device (idle task, IF=1).  The flag is claimed before the flush,
  * so two CPUs cannot run the same pass and a pass that loses the cache
  * trylock simply waits for the next tick to re-arm it. */
@@ -636,7 +632,7 @@ int blk_cache_purge(struct blkdev *dev)
         int idx = -1;
         for (int i = 0; i < CACHE_ENTRIES; i++) {
             if (!cache[i].valid || (dev && cache[i].dev != dev)) continue;
-            if (cache[i].busy) continue;   /* C7: an in-flight transfer owns it */
+            if (cache[i].busy) continue; /* an in-flight transfer owns it */
             if (tried & (1ULL << i)) continue;
             idx = i;
             break;
@@ -647,7 +643,7 @@ int blk_cache_purge(struct blkdev *dev)
             struct wb_job j;
             wb_take_idx_locked(&j, idx);
             spin_unlock_irqrestore(&cache_lock, flags);
-            ktest_io_probe(); /* C7: the lock is gone for the transfer */
+            ktest_io_probe(); /* the lock is gone for the transfer */
             bump(&stats.writebacks);
             int rc = blk_io_write(j.dev, j.lba, 1, j.bounce);
             spin_lock_irqsave(&cache_lock, &flags);

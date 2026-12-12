@@ -92,8 +92,8 @@ void fb_fill_rect(u32 x, u32 y, u32 w, u32 h, u32 color);
 void fb_draw_char(u32 x, u32 y, char ch, u32 fg, u32 bg);
 void fb_puts(u32 x, u32 y, const char *s, u32 fg, u32 bg);
 
-/* ---- ownership (T-033): one surface, one owner ----
- * CAP_FB (T-031) answers "may this process draw at all".  It cannot
+/* ---- ownership: one surface, one owner ----
+ * CAP_FB answers "may this process draw at all". It cannot
  * answer "which of two privileged processes is talking to the screen",
  * which is what this record answers: the first drawing call claims the
  * surface, every later drawer is refused until the holder exits.

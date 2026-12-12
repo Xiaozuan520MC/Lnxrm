@@ -257,7 +257,7 @@ static void test_assert_macros(void)
     K_EXPECT_EQ(selftest_fail, f0);
 }
 
-/* T-002: panic() must not take print_lock, or panicking from a context that
+/* panic must not take print_lock, or panicking from a context that
  * already holds it deadlocks instead of halting.  panic() itself never
  * returns so it cannot be called here -- but its whole safety rests on the
  * unlocked path working while the lock is HELD.  Prove exactly that: grab

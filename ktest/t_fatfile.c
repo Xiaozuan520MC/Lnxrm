@@ -4,13 +4,15 @@
  * impl entry points like t_ioerr.c but without fault injection: the
  * subject here is the promise, not the refusal.
  *
- *   C19: O_TRUNC used to zero only the in-memory copy -- the on-disk
- *   record kept its old size and its still-allocated chain, so a re-open
- *   found the old content and fsck found clusters nobody counted.
- *   C20: a write whose directory record could not be rewritten reported
- *   success over data whose metadata never appeared.
- *   C21: write-back matched the record by the 11-byte 8.3 alias, which
- *   two files can share -- size and first cluster went to the wrong file.
+ * O_TRUNC must zero the on-disk copy too: zeroing only the in-memory copy
+ *   would leave the record with its old size and its still-allocated chain,
+ *   so a re-open would find the old content and fsck clusters nobody
+ *   counted.
+ * a write whose directory record could not be rewritten must fail rather
+ *   than report success over data whose metadata never appeared.
+ * write-back must match the record by more than the 11-byte 8.3 alias,
+ *   which two files can share -- size and first cluster would otherwise go
+ *   to the wrong file.
  *
  * The cases create their own files under "/" and remove them again, so a
  * failed run cannot poison the image for the cases behind it. */
@@ -47,7 +49,7 @@ static struct resolve *open_resolve(const char *path)
     return vn.fs_data;
 }
 
-/* C19: grow a fresh file to two clusters, truncate it, and inspect the
+/* grow a fresh file to two clusters, truncate it, and inspect the
  * image: the record reads empty and the chain is back in the free pool --
  * on disk, not just in the RAM copies. */
 static void test_truncate_publishes_and_frees(void)
@@ -97,7 +99,7 @@ static void test_truncate_publishes_and_frees(void)
     K_EXPECT_EQ(fat_unlink_impl(fat_priv, "/T19TRUNC.T"), 0);
 }
 
-/* C20+C21: a stale resolution under an open file must refuse to write.
+/* a stale resolution under an open file must refuse to write.
  * Delete the record mid-write and hand the freed slot to a same-named
  * re-create: position and name agree, the creation stamp does not, and
  * the first incarnation's write must go nowhere. */
@@ -165,7 +167,8 @@ static void grow_path(u32 i, char out[16])
     out[13] = 0;
 }
 
-/* C23: a directory that ran out of slots used to answer ENOSPC forever.
+/* a directory that runs out of slots must grow its chain, never answer
+ * ENOSPC forever.
  * The scenario runs inside a freshly created subdirectory, not the root:
  * the root's chain shape is whatever earlier runs left behind (grown
  * clusters keep deleted-record holes, so the 37 records just refill them
@@ -234,7 +237,7 @@ static void test_full_directory_grows_the_chain(void)
     K_ASSERT(open_resolve("/GRWD0") == NULL); /* rmdir released the grown chain */
 }
 
-/* C21: two LFN records colliding on the SAME 11-byte 8.3 alias.  Normal
+/* two LFN records colliding on the SAME 11-byte 8.3 alias. Normal
  * toolchains hand a second collision its own ~1/~2 tail, so no regular
  * traffic ever builds this -- it exists only when someone forges records,
  * which is precisely when a writeback that finds its target by scanning
@@ -366,7 +369,7 @@ static void test_alias_collision_writes_stay_their_own(void)
     K_ASSERT_EQ(fat_rmdir_impl(fat_priv, "/ALIASD0"), 0);
 }
 
-/* C16: the free clusters the in-RAM FAT copy sees. */
+/* the free clusters the in-RAM FAT copy sees. */
 static u32 fat_free_count(struct fat_mount *m)
 {
     u32 n = 0;
@@ -375,7 +378,7 @@ static u32 fat_free_count(struct fat_mount *m)
     return n;
 }
 
-/* C16: a demand reaching past the biggest chain this volume can legally
+/* a demand reaching past the biggest chain this volume can legally
  * hold is refused outright -- nothing allocated, nothing silently wrapped.
  * First unservable offset is the cap itself: a write there would end one
  * byte past it.  The boundary write that ends EXACTLY at the cap stays
@@ -405,8 +408,8 @@ static void test_write_demand_past_the_volume_is_refused(void)
     K_EXPECT_EQ(fat_unlink_impl(fat_priv, "/T16CAP.T"), 0);
 }
 
-/* C35: a zero-byte write to an empty file used to walk alloc_chain and
- * answer EIO -- "no clusters" mistaken for disk full. */
+/* a zero-byte write to an empty file must not walk alloc_chain and
+ * answer EIO -- "no clusters" is not "disk full". */
 static void test_zero_byte_write_is_not_a_fake_disk_full(void)
 {
     struct fat_mount *m = mnt_or_skip("zwrite");
@@ -428,7 +431,7 @@ static void test_zero_byte_write_is_not_a_fake_disk_full(void)
     K_EXPECT_EQ(fat_unlink_impl(fat_priv, "/T35ZERO.T"), 0);
 }
 
-/* ---- C30/C31/C32/C33/C34: boundaries, forged volumes, cursors ---------
+/* boundaries, forged volumes, cursors
  * The impl entry points are the subject, so the cases drive them exactly
  * like the cases above -- but the volumes they need (cursors across
  * cluster boundaries, a full-run LFN entry, a giant FAT, a one-sector
@@ -520,7 +523,7 @@ static void c30_set_check(u32 gotn, const char *names, u32 base)
     kfree(hit);
 }
 
-/* C30: one full readdir walk must cost one pass over the directory's
+/* one full readdir walk must cost one pass over the directory's
  * sectors, not one from-the-top rescan per entry.  The cursor also has
  * to defuse every malformed cookie and survive a mid-walk resume with
  * LFN names in the middle of the listing. */
@@ -596,8 +599,8 @@ static void test_getdent_cursor_walks_once(void)
 
     /* The measured second walk: total cache lookups must stay bounded by
      * the directory's own sectors, not by entry count.  Double-shaped
-     * bound: the old per-entry rescan of even two clusters would blow
-     * past it once the listing is longer than one cluster. */
+     * bound: a per-entry rescan of even two clusters would blow past it
+     * once the listing is longer than one cluster. */
     struct blk_cache_stats s0, s1;
     u32 nchain;
     chain_len(m, dc, &nchain);
@@ -609,7 +612,7 @@ static void test_getdent_cursor_walks_once(void)
     /* one pass over the directory's sectors plus one entry-delivery step
      * each: sector lookups re-enter the sector holding the delivered
      * entry, and a stop at the 0x00 terminator costs one more sector.
-     * The old per-entry rescan from the top of the chain blows past it
+     * The per-entry rescan from the top of the chain blows past it
      * once the listing spans clusters. */
     u64 bound = (u64)nchain * m->sectors_per_cluster + total + 4;
     kprintf("[t-fatfile][C30] dir %u clusters, one walk = %llu lookups "
@@ -656,7 +659,7 @@ static void test_getdent_cursor_walks_once(void)
     kfree(rd);
 }
 
-/* C34: resolve must zero the answer and move the whole component into it.
+/* resolve must zero the answer and move the whole component into it.
  * A 55-character name is exactly r->name's capacity minus one -- the old
  * strncpy left byte 55 holding caller-stack data.  The struct is poisoned
  * before the call so any surviving byte says out loud it was never ours. */
@@ -695,8 +698,8 @@ static void test_resolve_poisoned_name_terminates(void)
     K_EXPECT_EQ(fat_rmdir_impl(fat_priv, "/T34D"), 0);
 }
 
-/* C31: a full LFN run holds 20 pieces x 13 = 260 name bytes + terminator.
- * The old 256-byte piece buffer rejected the last piece of exactly such a
+/* a full LFN run holds 20 pieces x 13 = 260 name bytes + terminator.
+ * A 256-byte piece buffer would reject the last piece of exactly such a
  * run, dropping the whole long name and listing the 8.3 alias instead.
  * The record writer: one LFN record holds piece `seq` as UTF-16 --
  * full[(seq-1)*13 .. ] -- with all 13 slots fully used by a 260-byte name
@@ -845,7 +848,7 @@ static void test_lfn_full_run_survives(void)
     K_EXPECT_EQ(fat_rmdir_impl(fat_priv, "/T31LNGB"), 0);
 }
 
-/* C32/C33 mount a forged volume: the mount's answer fields (max_cluster
+/* mount a forged volume: the mount's answer fields max_cluster
  * and friends) become direct assertions, and fat_priv must be untouched
  * afterwards -- a failed or foreign mount never steals the active one. */
 static struct fat_mount *mount_forged_leave(struct kblk *k)
@@ -858,7 +861,7 @@ static struct fat_mount *mount_forged_leave(struct kblk *k)
     return m2;
 }
 
-/* C32: a BPB whose FAT cannot exist inside FAT32's encoding (2^28
+/* a BPB whose FAT cannot exist inside FAT32's encoding (2^28
  * entries is the format's own ceiling; this claim is 384 million) is
  * refused with a diagnosis, before the deep load could start -- the
  * device hands out exactly one sector, the BPB. */
@@ -878,10 +881,10 @@ static void test_fat_entries_beyond_the_cap_is_refused(void)
     kblk_free(k);
 }
 
-/* C33: the FAT-size bound is exclusive -- cluster N keeps its link in
+/* the FAT-size bound is exclusive -- cluster N keeps its link in
  * cell N, so the last cell (here 127 of 128) must be readable through
- * max_cluster.  With the old fat_entries - 1 clamp, cell 127 lay beyond
- * max_cluster and answered like an illegal index. */
+ * max_cluster.  A fat_entries - 1 clamp would put cell 127 beyond
+ * max_cluster and answer like an illegal index. */
 static void test_last_fat_cell_reachable(void)
 {
     mnt_or_skip("cell33");

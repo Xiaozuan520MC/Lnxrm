@@ -5,11 +5,9 @@
  * taken from interrupt context (handlers print, the tick calls the
  * scheduler), so a lock held with interrupts on would self-deadlock when
  * the same CPU re-enters it from an IRQ.  The one exception, and the reason
- * this API is no longer irqsave-only, is spin_lock_irqon() below (C7): a
- * lock no interrupt path can reach -- fat_fs_lock / ext2_fs_lock -- may be
- * acquired WITHOUT the lock deciding interrupt state at all.  The historical
- * non-irq spin_lock()/spin_unlock()/spin_init() trio had no callers left
- * after every call site migrated to irqsave and was removed (2026-10-01);
+ * spin_lock_irqon() below exists, is a
+ * lock no interrupt path can reach -- fat_fs_lock / ext2_fs_lock -- which may be
+ * acquired WITHOUT the lock deciding interrupt state at all.
  * static initialization goes through SPINLOCK_INIT. */
 #pragma once
 #include <types.h>
@@ -30,7 +28,7 @@ void spin_lock_irqsave(spinlock_t *l, u64 *flags);
 /* Restore old IF and release lock. */
 void spin_unlock_irqrestore(spinlock_t *l, u64 flags);
 
-/* C7: acquire WITHOUT touching interrupt state -- interrupts stay exactly
+/* acquire WITHOUT touching interrupt state -- interrupts stay exactly
  * as they were (clear: every caller today arrives through an interrupt
  * gate, so IF is already 0 when this runs).
  *
@@ -51,7 +49,7 @@ void spin_unlock_irqrestore(spinlock_t *l, u64 flags);
  * tasks, which is exactly what keeps a holder on its CPU). */
 void spin_lock_irqon(spinlock_t *l);
 void spin_unlock_irqon(spinlock_t *l);
-/* C27 panic path: acquire only when free, never wait.  Same irqsave
+/* panic path: acquire only when free, never wait. Same irqsave
  * contract; false denies without touching the lock. */
 bool spin_trylock_irqsave(spinlock_t *l, u64 *flags);
 

@@ -1,32 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Minimal ACPI: locate the RSDP, walk RSDT/XSDT to the MADT (APIC table),
- * and expose the two facts the rest of the kernel needs from it: which
- * local APIC IDs exist, and where the IOAPIC sits.
- *
- * Why this exists: enumerating APs by probing APIC IDs 1..N works on QEMU
- * (IDs are 0,1,2..) but real machines hand out topology-encoded IDs with
- * holes (0,4,...) — the probe's "2 consecutive failures -> stop" rule then
- * gives up before it ever tries the second core's real ID, and the machine
- * boots single-core.  The MADT is the architecturally correct list; every
- * general-purpose kernel reads it for exactly this reason.
- *
- * The RSDP is found in one of three places: boot_params.acpi_rsdp_addr
- * (protocol 2.15), the EFI configuration table reached through the EFI
- * system table, or the BIOS areas below 1 MiB.  The BIOS areas are read
- * directly through the identity map; the EFI-supplied addresses may sit
- * anywhere in RAM and go through the bounce window like the tables they
- * point at.  The tables are NOT low-memory
- * citizens: real firmware parks them at the top of low RAM — routinely
- * above the identity window, where a plain dereference either faults or
- * (past 2 GiB, through the linear alias) reads an unrelated frame.  That
- * mismatch is exactly what black-screened real machines >2 GiB while QEMU
- * (SeaBIOS keeps every table below 1 MiB) stayed green, so every table
- * read goes through the one-page bounce window at ACPI_SCRATCH_VA
- * (vmm_map_kernel_page exists: acpi_init() runs after vmm_init()).
- * Failure (no RSDP, no MADT, broken checksums, a table too big to copy —
- * old or exotic firmware) is never fatal; it only means the caller keeps
- * its probe fallback. */
+/* Minimal ACPI: locate the RSDP, walk RSDT/XSDT to the MADT, and expose the
+ * two facts the kernel needs -- which local APIC IDs exist and where the
+ * IOAPIC sits.  Tables may reside above the identity window, so every table
+ * read goes through the one-page bounce window at ACPI_SCRATCH_VA.  Any
+ * failure is never fatal: the caller keeps its AP probe fallback. */
 #include <sys/acpi.h>
 #include <sys/klog.h>
 #include <console.h>
@@ -269,8 +247,8 @@ static void acpi_copy(u64 pa, void *dst0, u32 len)
 static u8 s_dir[ACPI_MAX_DIR];   /* the RSDT or XSDT, as copied */
 static u8 s_madt[ACPI_MAX_MADT]; /* the MADT, as copied */
 
-/* Copy the table at `pa` into `dst` (capacity `cap`) and validate it the
- * way the old in-place sdt_ok() did: signature, sane length, checksum
+/* Copy the table at `pa` into `dst` (capacity `cap`) and validate it:
+ * signature, sane length, checksum
  * over exactly that many bytes.  Returns the validated length, or 0. */
 static u32 read_table(u64 pa, const char *want, u8 *dst, u32 cap)
 {

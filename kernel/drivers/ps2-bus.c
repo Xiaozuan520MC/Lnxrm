@@ -1,19 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* ps2-bus.c -- the ring0 half of the user-space PS/2 drivers (S4.3).
- *
- * The i8042 OBF holds one byte: if IRQ1/IRQ12 do not read it, the
- * controller stops delivering.  Ring0 therefore keeps the IRQs and the
- * 0x60/0x64 ports, and sends each byte to the role's dipc ring while a
- * ring3 owner exists -- otherwise to the kernel fallback decoder.
- *
- * The broker adds syscalls 60..65 (claim/read/cmd/write/irq/release).
- * ps2_init_role serializes command/reply sequences: the other role answers
- * -EAGAIN, and a release that cannot restore defers via ps2_dirty to the
- * next claim, so two command streams never interleave.  All 0x60 readers
- * share take_byte_locked() under ps2_lock, so OBF is read once and byte
- * order is the wire order; a held role's reply waits in its reply slot for
- * that module's ps2_read().  The full contract lives in include/sys/ps2.h. */
+/* ps2-bus.c -- ring0 half of the user-space PS/2 drivers.  The i8042 OBF
+ * holds one byte, so ring0 keeps IRQ1/IRQ12 and ports 0x60/0x64 and hands
+ * each byte to the owning role's dipc ring (else the kernel fallback).
+ * Broker syscalls 60..65; every 0x60 reader goes through take_byte_locked()
+ * under ps2_lock, and only one role at a time may run a command/reply. */
 #include <sys/ps2.h>
 #include <sys/spinlock.h>
 #include <sys/apic.h>

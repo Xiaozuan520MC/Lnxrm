@@ -1,19 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Local APIC + IOAPIC driver for SMP.
- *
- * Two register-access paths, chosen per core in apic_enable():
- *   - xAPIC  (MMIO): the historical one — the LAPIC page is mapped into
- *     the DEV_VMA window and registers are u32 accesses at reg offsets.
- *   - x2APIC (MSRs): used when IA32_APIC_BASE.EXTD is set — by firmware
- *     (native x2APIC machines: most hardware from the last decade) or by
- *     apic_enable() itself when the CPU advertises the feature.  In this
- *     mode the MMIO window is DEAD (accesses are discarded/return all
- *     ones): a driver that only knows MMIO sends its INIT/SIPI into the
- *     void on such a machine and the APs never start — exactly how this
- *     kernel used to come up single-core on real hardware.  Registers are
- *     reached at MSR 0x800 + (reg >> 4); the ICR is one 64-bit write
- *     (MSR 0x831, the xAPIC ICR_HIGH, is reserved and would #GP). */
+/* Local APIC + IOAPIC driver for SMP.  apic_enable() picks the register
+ * access path per core: xAPIC via the MMIO page at DEV_VMA, or x2APIC via
+ * MSRs 0x800 + (reg >> 4) when IA32_APIC_BASE.EXTD is set.  In x2APIC mode
+ * the MMIO window is dead and the ICR is one 64-bit write (MSR 0x831 is
+ * reserved); the mode is re-derived per core, never inherited across cores. */
 #include <sys/apic.h>
 #include <sys/acpi.h>
 #include <sys/cpu.h>

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* kxld protection layer (T-031): rules that nothing below kxld may
+/* kxld protection layer: rules that nothing below kxld may
  * break, enforced on the syscall paths that could damage the system.
  *
  * Everything here is a pure function of its arguments -- no `current`,

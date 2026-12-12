@@ -1,28 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* PP3 (GAP section 5.7): pipe(47) -- the ring, both doors, EOF/EPIPE and
- * the wait queue.
- *
- * NOTHING HERE MAY PARK.  The LAPIC timer does not run yet at KTEST_LATE,
- * so a reader blocked on an empty pipe (or a writer on a full one) would
- * never be woken and the boot would hang right here -- the same reason
- * t_syscall.c refuses to probe nanosleep.  Every path walked below is one
- * that cannot block: room for the whole write, bytes to read, EOF, or
- * EPIPE.  The blocking loops in pipe.c are therefore only ever entered by
- * a second live task, never by these checks.
- *
- * The queue case does not block either.  It drives pipe_wq directly with
- * two FAKE sleepers -- the pattern t_input.c uses for evq's list -- asserts
- * the push/unlink/detach shapes with the pipe lock held and the CHECKS
- * outside it (a failing check prints through kprintf, which must not run
- * under a spinlock), then lets the REAL close path wake them and checks
- * they came back T_RUNNABLE with their links cleared.
- *
- * User pages: three single pages, chosen because 0x9000 must stay
- * unmapped (t_syscall's EFAULT probe) and 0x2000/0x4000/0x5000/0x7000/
- * 0xA000/0xB000/0xC000/0xD000/0xE000/0xF000 all belong to other ktest
- * files.  The pages need not be contiguous -- every gate validates the
- * range page by page. */
+/* pipe(47) -- the ring, both doors, EOF/EPIPE and the wait queue.  NOTHING
+ * HERE MAY PARK (the LAPIC timer does not run at KTEST_LATE), so every path
+ * walked is non-blocking; the queue case drives pipe_wq with two FAKE sleepers
+ * and keeps its checks outside the lock.  Three single pages: 0x9000 must stay
+ * unmapped (t_syscall's EFAULT probe) and the rest belong to other files. */
 #include <sys/ktest.h>
 #include <sys/pipe.h>
 #include <sys/sched.h>

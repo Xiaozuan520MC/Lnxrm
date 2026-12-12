@@ -9,7 +9,7 @@
 #include <sys/ktest.h>
 #include <sys/sched.h>
 #include <sys/percpu.h>
-#include <sys/cpu.h>   /* console_waiter_arm/disarm, input_push/pop (T-054) */
+#include <sys/cpu.h> /* console_waiter_arm/disarm, input_push/pop */
 #include <mm/mm.h>     /* vmm_new_user_aspace: a fabricated zombie must own a real aspace */
 
 static void test_current_is_bsp_idle(void)
@@ -80,7 +80,7 @@ static void test_task_table_wellformed(void)
 }
 
 /* The scheduler's run queue is a FIFO: tail insertion, head pickup --
- * round-robin, not LIFO (C62 closed 2026-11-13).  This test pins the
+ * round-robin, not LIFO (closed ). This test pins the
  * contract documented in sched.c so a change to the placement policy has
  * to update the comment AND this test together. */
 static void test_runqueue_is_fifo_round_robin(void)
@@ -136,7 +136,7 @@ static void test_runqueue_is_fifo_round_robin(void)
     task_free_slot(b);
 }
 
-/* T-050: (pid, generation) names exactly one *incarnation*.  pid alone is
+/* (pid, generation) names exactly one *incarnation*. pid alone is
  * unique only while pid_counter has not wrapped; the generation is what makes
  * a stale reference miss instead of answering in a stranger's name. */
 static void test_generation_names_one_incarnation(void)
@@ -169,7 +169,7 @@ static void test_generation_names_one_incarnation(void)
     task_free_slot(b);
 }
 
-/* T-050/T-051: the parent link names an incarnation, never a slot.  Freeing
+/* the parent link names an incarnation, never a slot. Freeing
  * the parent must leave no child able to resolve it -- least of all to a later
  * occupant of the same slot wearing the same pid. */
 static void test_parent_link_dies_with_incarnation(void)
@@ -183,7 +183,7 @@ static void test_parent_link_dies_with_incarnation(void)
     c->parent_gen = p->generation;
     K_EXPECT_EQ(task_parent(c), p);
 
-    /* Free the parent.  The free-time sweep (T-051) must leave the child
+    /* Free the parent. The free-time sweep must leave the child
      * pointing at nothing.  (No pid-1 task exists yet at KTEST_LATE, so
      * "reparent to init" lands on the no-parent case.) */
     u32 dead_gen = p->generation;
@@ -206,7 +206,7 @@ static void test_parent_link_dies_with_incarnation(void)
     task_free_slot(c);
 }
 
-/* T-054: one input byte wakes *every* blocked console reader.  Under the old
+/* one input byte wakes *every* blocked console reader. Under the old
  * single slot the second arm() displaced the first, and a displaced waiter
  * could only recover on its 1-jiffy timeout -- so with two readers a keypress
  * reached one of them and left the other polling. */

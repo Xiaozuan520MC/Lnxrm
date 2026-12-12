@@ -2,161 +2,19 @@
 
 /* System call numbering (X-macro).
  *
- * Rules:
- *  - Numbers are compact and contiguous: entry i is exactly i, with no
- *    holes.  Anything the table does not name -- i.e. every number above
- *    LNXRM_SYSCALL_LAST -- falls into the dispatcher's `default` arm and
- *    answers LNXRM_ENOSYS (-38).
- *  - New calls take the next number: append at the end and bump
- *    LNXRM_SYSCALL_LAST in lnxrm_abi.h (the header rejects numbers past
- *    it at compile time).
- *  - Never renumber an existing entry from here on: user binaries are
- *    built from this table and must keep calling the same slot for the
- *    lifetime of the ABI.
+ * Rules: numbers are compact and contiguous -- entry i is exactly i, and a
+ * number the table does not name answers LNXRM_ENOSYS (-38) from the
+ * dispatcher's default arm.  New calls append at the end and bump
+ * LNXRM_SYSCALL_LAST in lnxrm_abi.h (the header rejects anything past it at
+ * compile time).  Never renumber an entry: user binaries are built from this
+ * table and must keep calling the same slot for the lifetime of the ABI.
  *
- * History: the table used to leave three holes for retired calls
- * (21 getcpu, 31 getkey, 33 move).  The 0..30 renumbering compacted them
- * away, so those old numbers now name the calls listed below -- only
- * pre-rebuild binaries from that era would notice.  setuid took 31 in the
- * T-031 round (the first number appended since the renumbering --
- * appended, never renumbered, exactly as the rule above says), fb_flip
- * took 32 for double buffering, sync took 33 (C27 persistence door),
- * kbd_get/inject/info took 34/35/36 for the keyboard I/O surface, and
- * mouse_get/info took 37/38 for the PS/2 aux pointer (2026-10-26).
- * input_pop/info took 39/40 for the unified input event queue over both
- * producers' decode paths (2026-10-30).
- * input_wait took 41 as the blocking variant: empty queue parks the caller on
- * an evq_lock-protected wait list, events wake one waiter, signals cut the
- * wait short (EINTR), ms deadline caps it (2026-10-31).
- * stat took 45 and gettimeofday 46 (2026-11-11): the first metadata door
- * that hands out no descriptor, and the first clock a program can read.
- * Both are two-argument calls -- stat(path, struct lnxrm_stat *) and
- * gettimeofday(struct lnxrm_timeval *, void *) -- so the entry plumbing
- * they use is the one every other call already had.
- * pipe took 47 (2026-11-15, PP3): a one-argument call whose single
- * argument is the USER address of an int[2] the kernel fills with the two
- * descriptors -- so the whole row is `h_pipe` reading rdi, and nothing
- * about the register contract changes.
- * reboot/chdir/getcwd took 48/49/50 (2026-11-15): three calls appended
- * together for /bin/reboot and the shell's cd/pwd builtins.  Arity is
- * zero (reboot), one (chdir(path)) and two (getcwd(buf, len)) -- reboot
- * carries no arguments at all, so its row is a wrapper that takes the
- * frame and answers nothing back: the CAP_SYS_ADMIN gate that may refuse
- * it runs from the table before the wrapper does, and the success path
- * resets the machine instead of returning.  A cwd lives in struct task
- * (sched.h); chdir is the only writer of it.
- * shm_open/shm_unlink took 51/52 (2026-11-16, S0): named shared-memory
- * objects.  Arity is three (shm_open(name, flags, size) -> fd) and one
- * (shm_unlink(name)); both take the USER address of the name, so the row
- * copies it with copy_user_str() exactly as open/unlink do, and neither
- * carries a gate -- any process may share memory with any other.  The
- * whole point of a SEPARATE number pair (rather than folding this into
- * open/unlink) is that these names live in their own table, not on the
- * volume: shm_open never touches the filesystem and shm_unlink never
- * takes a path, so neither can be spelled as an ordinary file by mistake.
- * dipc_open/dipc_recv/dipc_send took 53/54/55 (2026-11-17, S1a): driver
- * inter-process communication (kernel/ipc/dipc.c).  Arity is two
- * (dipc_open(name, flags) -> fd), four (dipc_recv(fd, buf, len, flags))
- * and four (dipc_send(fd, buf, len, flags)) -- the first three arguments
- * of a four-argument call land in rdi/rsi/rdx and the FOURTH rides in
- * r10, the same register mmap's fourth argument already reads out of the
- * frame (h_mmap), so nothing new is plumbed.  (That is the S3.2 Linux
- * six-register layout; before it the split was rdi/rsi/r10 plus rdx --
- * every entry stub and every frame reader moved together.)  All
- * three rows carry GATE_ADMIN: a channel names a kernel object and its
- * byte stream, which is the same administrative surface as the raw key
- * bytes (kbd_get), the event queue (input_pop) and ps.  The names live in
- * a table of their own -- eight channels, created by the kernel, never by
- * a call -- so 53 can only ever OPEN one, never make one, and 55 exists
- * because the reverse path (a driver answering with decoded events) is
- * not a shared-memory write at all: it is a call into a sink the channel
- * was created with.
- * arch_prctl took 56 (2026-11-28, S3.4): the TLS door.  Arity is two --
- * arch_prctl(code, addr), both in the Linux register positions (rdi, rsi) --
- * where code picks one of four actions from LNXRM_ARCH_* in lnxrm_abi.h:
- * SET_FS/SET_GS install a segment base, GET_FS/GET_GS write the current one
- * back through the USER address in `addr`.  No gate: it names nothing but
- * the caller's own task, and every address it will accept is below
- * USER_MAX_VMA, which is what keeps a program from pointing its own %fs at
- * kernel memory and reading it from ring 3.  It is the only writer of
- * IA32_FS_BASE and of struct task's two base fields; swapgs (S3.4) is the
- * only reader of IA32_KERNEL_GS_BASE, which is why ARCH_SET_GS does not
- * touch IA32_GS_BASE at all -- see h_arch_prctl().
- *
- * mount/umount took 58/59 (2026-11-29): explicit namespace control.  Arity is
- * two (mount(device, dir)) and one (umount(dir)); both name USER strings in
- * the ordinary rdi/rsi positions.  mount() resolves the device against the
- * block registry and probes ONLY ext2/FAT32 on that exact device -- it never
- * walks partitions or falls back to another filesystem, so an unsupported
- * volume is refused instead of mounted by accident.  Both carry GATE_ADMIN:
- * changing what every path resolves through is administrative.  "/" is the
- * boot root: umount refuses it, and mount refuses to replace it.
- *
- * shutdown took 57 (2026-11-28, S4.0): halt / power off / reset.  Arity is
- * one -- shutdown(cmd) with cmd one of LNXRM_RB_HALT / LNXRM_RB_REBOOT /
- * LNXRM_RB_POWER_OFF from lnxrm_abi.h.  It carries GATE_ADMIN: halting,
- * powering off or resetting the machine is an administrative act, root
- * passes, a plain user answers -EACCES.  The success path does not return --
- * the machine halts, resets, or (for poweroff) asks the platform to switch
- * off via the ACPI PM1a_CNT port read from the FADT.  sys_sync() runs first
- * so cached dirty sectors hit the disk before anything powers down.
- *
- * Numbers are not the whole ABI: the ARITY of a call is too.  mmap (42)
- * grew from mmap(addr, len, prot) to the six-argument Linux shape
- * mmap(addr, len, prot, flags, fd, offset) when file mappings landed
- * (2026-11-09).  The number did not move -- nothing here is renumbered --
- * but a pre-rebuild binary calling the three-argument form reads whatever
- * r10/r8/r9 happened to hold, so userland and the kernel are rebuilt
- * together; that is what `make user` and the disk image rule already do.
- * The same argument for S3.2: the register layout is part of the ABI too,
- * which is why the entry stubs and the frame readers changed in one commit.
- *
- * ps2_claim/release/cmd/write/read/irq took 60..65 (2026-11-30, S4.3):
- * the PS/2 bus broker (kernel/drivers/ps2-bus.c).  The keyboard and mouse
- * .km modules own their device's initialization and protocol; ring3 cannot
- * touch 0x60/0x64 directly, so these six calls are the whole privileged
- * surface they get: claim/release a role, write a controller command
- * (0x64) or device byte (0x60, mouse auto-prefixed with 0xD4), read one
- * reply byte (EAGAIN when the port is empty), and enable/disable the
- * role's IRQ.  All six carry GATE_ADMIN: raw controller access is the
- * same administrative surface as kbd_get/input_pop.  Arity is one
- * (claim/release/read), two (cmd/write/irq) in the ordinary rdi/rsi
- * positions.
- *
- * symlink/link/readlink/lstat took 66..69 (2026-12-05, M3): the two link
- * creators, the link-target reader and the no-follow stat.  Arity is two
- * (symlink(target, linkpath), link(oldpath, newpath)), three
- * (readlink(path, buf, len)) and two (lstat(path, struct lnxrm_stat *)).
- * symlink's first argument is the LINK'S CONTENT, not a path to resolve --
- * it is copied verbatim, while linkpath is normalised like every other
- * namespace argument.  link requires both ends on one mount (EXDEV
- * otherwise) and never dereferences a final symlink, which is what makes
- * "a hard link to a symlink" mean the symlink itself.  readlink does not
- * NUL-terminate and answers EINVAL on a non-link; lstat is stat(45) with
- * the final component not followed.  None of the four carries a gate:
- * they create or inspect names, exactly like create/unlink/stat.
- *
- * ioctl took 70 (2026-12-06, /dev): the one request door a character device
- * needs, in the Linux shape ioctl(fd, req, arg) -- fd in rdi, request in
- * rsi, argument in rdx, the ordinary three-register row.  The kernel itself
- * interprets no request: it forwards both scalars to the opened device's own
- * ioctl (struct dev_ops in sys/dev.h), so a device with no request door, and
- * any fd that names no character device, answer -ENOTTY.
- *
- * RETIREMENT + RENUMBERING (2026-12-06, /dev): the device work that began
- * with devfs ended here.  Twenty-three private calls -- fb_info/clear/fill/
- * char/puts/flip (23-27, 32), kbd_get/inject/info (34-36), mouse_get/info
- * (37-38), input_pop/info/wait (39-41), dipc_open/recv/send (53-55) and
- * ps2_claim/release/cmd/write/read/irq (60-65) -- are GONE.  Every one of
- * them named a character device that now lives at /dev (fb0, kbd0, mouse0,
- * input0, ps2-kbd, ps2-mouse, dipc-kbd, dipc-mouse): open/read/write/ioctl/
- * close is the whole surface, and ioctl (47) carries the per-device
- * requests that used to be separate numbers.  Deleting them left holes, so
- * this one time the surviving 48 entries were compacted to 0..47: the
- * historical numbers quoted in the paragraphs above are the pre-retirement
- * numbering and no longer name anything.  From here on the "append only"
- * rule resumes in full -- user binaries are rebuilt with the kernel, so
- * this compaction was atomic, and nothing below may move again.
+ * Register contract: the first three arguments ride in rdi/rsi/rdx; a fourth
+ * rides in r10 (mmap, dipc_recv/dipc_send).  Capability gates live in the
+ * table rows, never in the wrappers.  Character devices are opened under
+ * /dev and configured with ioctl(fd, req, arg): the kernel interprets no
+ * request itself, forwarding both scalars to the device's own ioctl, so a
+ * fd that names no character device answers -ENOTTY.
  */
 LNXRM_SYS(read, 0)
 LNXRM_SYS(write, 1)

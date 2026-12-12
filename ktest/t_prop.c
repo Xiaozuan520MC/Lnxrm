@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Property tests: randomised inputs, fixed seed, no panic, no overrun (T-013).
+/* Property tests: randomised inputs, fixed seed, no panic, no overrun.
  *
  * Hand-picked cases miss defects that live at an offset nobody thought to
  * type, so the five parsed surfaces -- user/kernel copy boundary, page
@@ -404,7 +404,7 @@ static void test_prop_usercopy(void)
  * whole pool is re-read: the frame that was mapped, the offset inside it, the
  * leaf PTE's flags, every *other* slot (a map must not disturb its
  * neighbours) and vmm_count_user_pages() -- the number exec/fork/brk refresh
- * a task's account from (T-032).  A map that must be refused has to cost
+ * a task's account from. A map that must be refused has to cost
  * exactly nothing.
  * ===================================================================== */
 

@@ -129,6 +129,8 @@ make smoke                          # 全部：host 单测 + 默认档 + 伪造 
                                     # （本机实测约 16 分钟；总计 1249/1249 checks）
 make smoke SMOKE_FLAGS="--smp 1"    # 单 CPU 必须用这个，不用 --qemu-args
 make smoke SMOKE_FLAGS="--no-build" # 复用现有 build/
+make smoke SMOKE_FLAGS="--no-build --flavours default"  # 快速回路：只跑默认档 +
+                                    # 伪造 ext2，跳过矩阵的每次额外开机（改内核时用）
 make smoke SMOKE_FLAGS="--repeat 2" # 连跑抖动门（OBS-1）：boot+shell 与伪造盘
                                     # 各跑 2 轮，失败轮串口留档 serial-fail-<i>.log
 make smoke SMOKE_FLAGS="--timeout 900"  # 主机高负载时加宽每次等待（默认 420 s）：

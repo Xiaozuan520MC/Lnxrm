@@ -1,37 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* S1a: dipc_open/recv/send -- driver inter-process communication channels
- * (kernel/ipc/dipc.c).  The three private syscall numbers retired with the
- * /dev work (2026-12-06); the /dev/dipc-kbd and /dev/dipc-mouse nodes are
- * exercised by the ring3 modules in smoke, while these cases keep driving
- * the SAME kernel entry points directly: name validation, the ring, the
- * mapping, and the sink.
- *
- * NOTHING HERE MAY PARK (the LAPIC timer does not run at KTEST_LATE, so a
- * task that goes to sleep never comes back), which is why every recv below
- * passes LNXRM_DIPC_NONBLOCK: the blocking half of the park protocol --
- * pushing onto waiters, T_SLEEPING, runqueue_remove, schedule(), the
- * unlink on wake -- is the same shape pipe and input_event already test,
- * so this file walks it with hand-built fake tasks instead of a real
- * sleeper (ktest/t_pipe.c's pattern, which is itself copied from
- * t_input.c's).
- *
- * The contract these cases make is the one t_shm.c makes: they start on
- * `current->vmas == NULL` and restore it -- plus vmm_count_user_pages(),
- * pmm_free_bytes() and the filepage cache -- before their last check, so
- * the suite's order cannot matter.
- *
- * The two cases that matter are test_dipc_data (the ring and the mapping a
- * driver gets are literally the same physical frame: push into the kernel
- * side, read the bytes back out of a MAP_SHARED mapping of the descriptor)
- * and test_dipc_gate (name validation and the refusals in front of the
- * data path; the CAP_SYS_ADMIN gate now lives on the /dev open, tested by
- * userland/systest).
- *
- * Names and payloads are written into user pages the way t_shm.c writes
- * them: map one, fault it in, then store through the frame's high-half
- * alias -- a kernel self-test has no user-mode store of its own.
- */
+/* dipc_open/recv/send -- driver IPC channels (kernel/ipc/dipc.c), driven
+ * through the same kernel entry points /dev/dipc-kbd and /dev/dipc-mouse use.
+ * NOTHING HERE MAY PARK (no LAPIC timer at KTEST_LATE): every recv passes
+ * LNXRM_DIPC_NONBLOCK and the park protocol is walked with fake tasks.  Cases
+ * start on vmas==NULL and restore it, the page counters and filepage cache. */
 #include <sys/ktest.h>
 #include <sys/dipc.h>
 #include <sys/vfs.h>
@@ -111,15 +84,15 @@ static bool got_bytes(u64 va, const void *expect, size_t n)
     return p && memcmp(p, expect, n) == 0;
 }
 
-/* dipc_open used to copy the name out of user space in its dispatcher row;
- * with the row retired, these cases do that one copy themselves and hand
- * the kernel-side entry point the same NUL-terminated string. */
+/* dipc_open takes the name already copied out of user space, so these
+ * cases do that one copy themselves and hand the kernel-side entry point
+ * the same NUL-terminated string. */
 static long d_open(u64 va, u64 flags)
 {
     /* A bad pointer is one of the answers under test here, so this must
      * NOT go through uat(): that helper asserts "mapped", and d_open is
-     * handed 0xdeadbeef on purpose.  Translate once, refuse like the
-     * retired dispatcher's copy_from_user did. */
+     * handed 0xdeadbeef on purpose.  Translate once and refuse with EFAULT,
+     * exactly as the kernel-side copy would. */
     u64 pa = vmm_translate_in(current->pml4, va);
     if (!pa) return LNXRM_EFAULT;
     const char *p = (const char *)PHYS_TO_VIRT(pa);

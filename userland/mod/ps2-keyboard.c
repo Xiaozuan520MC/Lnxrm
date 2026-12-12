@@ -1,26 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* ps2-keyboard.km -- the ring3 PS/2 keyboard driver (S4.3, Step4 POSIX).
- *
- * An ordinary ET_DYN ELF in /mod: init spawns it as root, and nothing in
- * the kernel links against or waits for it.
- *
- * It owns the device side: 0xF6 defaults, 0xF3 0x00 typematic, 0xF4
- * streaming, and the 0xED lock LEDs whenever the shared decoder toggles
- * caps/num/scroll.  The Set-1 state machine is the same
- * lnxrm_kbd_decode_ex() the kernel fallback compiles.
- *
- * The doors are now plain device files.  open("/dev/ps2-kbd") claims the
- * role (masking IRQ1); read() polls the init ACKs and later the raw byte
- * channel, write() sends 0x60 bytes, and ioctl(PS2IO_IRQ, 1) starts the
- * byte channel.  The raw bytes arrive on /dev/dipc-kbd, whose read() blocks
- * exactly like the old kdipc_recv(); each decoded key goes back through
- * write() to the same channel's sink -- exactly where the kernel's own
- * decode would have put it.
- *
- * Every init step is bounded: on failure the process closes both files
- * (close on the role releases it and the broker restores defaults) and
- * exits; the keyboard keeps working through the kernel fallback. */
+/* ps2-keyboard.km -- the ring3 PS/2 keyboard driver: an ET_DYN ELF in /mod
+ * spawned by init as root, which the kernel neither links against nor waits
+ * for.  open on /dev/ps2-kbd claims the role (masks IRQ1), ioctl(PS2IO_IRQ, 1)
+ * starts streaming, write() sends 0x60 bytes, /dev/dipc-kbd read() BLOCKS and
+ * decoded keys return via write() to its sink; failure closes and exits. */
 #include "ulib.h"
 #include <abi/ps2-keyboard.h>
 
@@ -82,7 +66,7 @@ static int keyboard_init(int pfd)
 }
 
 /* open() claims the role, so the broker's -EAGAIN (the other role is still
- * resetting) is retried here just as the old explicit claim loop did. */
+ * resetting) is retried here with a bounded poll. */
 static long open_role_retry(void)
 {
     for (int i = 0; i < 300; i++) {

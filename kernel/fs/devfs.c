@@ -4,8 +4,7 @@
  * a node there is a struct dev from the table below, and every door is the
  * device's own.
  *
- * This replaced the old arrangement where /dev was resurrected by vfs_lookup
- * whenever the on-disk filesystem answered "no such file".  A builtin mount
+ * A builtin mount
  * makes /dev routable like any other prefix -- and, because it is routed, an
  * ordinary root that happens to carry a /dev directory can no longer shadow
  * the kernel's devices. */
@@ -70,7 +69,11 @@ static int devfs_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_ou
 {
     (void)mnt;
     (void)dirnode;
-    if (*cookie >= (u64)dev_count) return LNXRM_EFAIL; /* exhausted */
+    /* End of directory, not an error: dir_getdent() treats a negative
+     * answer as a dead scan and keeps repeating it, so EFAIL here would
+     * turn "no more names" into a failure for every caller that reads
+     * until getdent returns 0. */
+    if (*cookie >= (u64)dev_count) return 0;
     struct dev *dv = &devs[*cookie];
     (*cookie)++;
 
@@ -79,7 +82,7 @@ static int devfs_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_ou
     d->name[sizeof(d->name) - 1] = 0;
     d->type = 3; /* DT_CHR */
     d->ino = dv->ino;
-    return 0;
+    return 1; /* ONE name produced: dir_getdent() reads 0 as end-of-listing */
 }
 
 struct fs_ops devfs_ops = {

@@ -2,9 +2,8 @@
 
 /* Drawing primitives must clip: an off-screen rectangle or glyph is allowed
  * to be silly, it is not allowed to write a single byte.  Out-of-range
- * coordinates reach these functions from the fb_* syscalls (24-28), i.e.
- * from user space, so "zero writes" is a promise the GAP_ANALYSIS makes
- * about all four primitives.
+ * coordinates reach these functions from user space (ioctl LNXRM_FBIO_* on
+ * /dev/fb0), so "zero writes" is a promise all four primitives keep.
  *
  * The probes are the four corners: if any stray write happens anywhere it
  * will show up in at least one of them (the rects are anchored at 0 or at

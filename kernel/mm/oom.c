@@ -9,7 +9,7 @@
  *
  * Deliberately not: triggering on failures that can be answered (brk's
  * ENOMEM, kmalloc's NULL and unbuildable page tables stay returns,
- * T-004/T-032); killing twice for one shortage (a kill latches until
+ * ); killing twice for one shortage (a kill latches until
  * oom_frame_granted() sees a frame handed out); or touching idle/init, a
  * kxld task, an embryo/zombie or an already-killed victim.
  *

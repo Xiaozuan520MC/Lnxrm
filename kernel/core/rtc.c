@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* CMOS real-time clock: the one wall-clock source.
- *
- * Three layers: rtc_utc_now() does the raw register reads (UIP wait, BCD,
- * century byte) and can fail; wall_clock() samples it ONCE together with
- * the TSC and answers later calls by arithmetic, so it never touches a
- * port, never waits and cannot step backwards; rtc_format() renders an
- * epoch second for the log.
- *
- * UTC, no time zone or DST: gettimeofday()'s timezone reports zeros, like
- * Linux.  The one-shot sample is guarded so two CPUs racing their first
- * gettimeofday cannot publish different bases. */
+/* CMOS real-time clock (MC146818 layout): the one wall-clock source.
+ * rtc_utc_now() reads the registers (UIP wait, BCD decode, century byte)
+ * and can fail; wall_clock() samples it once together with the TSC and
+ * answers later calls arithmetically, so it never steps backwards and
+ * cannot touch a port.  UTC only -- gettimeofday()'s timezone is zeros. */
 #include <types.h>
 #include <io.h>
 #include <string.h>

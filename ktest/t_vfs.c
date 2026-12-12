@@ -2,11 +2,11 @@
 
 /* Late self-tests: the root filesystem, exercised through the same
  * vfs_open_file()/vfs_read_file() path user space reaches via sys_open.
- *
+     *
  * These run after vfs_try_mount_disk() and before /bin/init is spawned, so
  * a broken disk driver fails the boot log instead of showing up later as a
- * user process that mysteriously cannot read its own files.  Since S2 the
- * root is ext2; the FAT32 cases still run against the seeded RAM volume
+ * user process that mysteriously cannot read its own files.  The
+ * root is ext2; the FAT32 cases run against the seeded RAM volume
  * (ktest_seed_fat_volume), and the cases that speak to "/" take their
  * answer from whichever of the two owns it. */
 #include <sys/ktest.h>
@@ -14,12 +14,12 @@
 #include <console.h>
 #include <disk.h>
 #include <fat32.h>
-#include <ext2.h> /* ext2_priv/ext2_ops: the root mount since S2 */
+#include <ext2.h> /* ext2_priv/ext2_ops: the root mount */
 #include <mm/mm.h>
 #include <string.h>
 #include "kblk.h"
 
-/* C46: a path that does not fit the 128-byte scratch buffer abs_path()
+/* a path that does not fit the 128-byte scratch buffer abs_path
  * normalises into is refused with ENAMETOOLONG.  Cutting it short instead
  * would hand vfs_lookup() a *shorter* path -- the kernel would open a file
  * the caller never named.  An absolute path never enters that buffer, so
@@ -48,10 +48,10 @@ static void test_path_too_long(void)
 
 /* Matches what the Makefile writes into build/README.md -- if these two ever
  * drift apart the image, not the test, is what needs looking at.
- * 2026-10-18: "+ Rust" dropped from both sides -- the Rust component was
+ * "+ Rust" dropped from both sides the Rust component was
  * removed (uart.c port, smp.rs folded into smp.cpp, lib.rs deleted);
  * the same day smp.cpp itself became kernel/core/smp.c (pure-C SMP rewrite).
- * 2026-10-18 (evening): "+ C++" dropped from both sides, string 41 -> 35
+ * (evening): "+ C++" dropped from both sides, string 41 -> 35
  * bytes -- the C++ component reached zero files (cpp/smp.hpp deleted,
  * Makefile CXX/`.opp` rules removed with the pure-C SMP rewrite). */
 #define README_TEXT "A tiny unix-like kernel in ASM + C!"
@@ -110,7 +110,7 @@ static void test_root_listing(void)
     K_ASSERT(n > 0);
     K_EXPECT_EQ(n % (long)sizeof(struct lnxrm_dirent), 0);
 
-    bool saw_readme = false, saw_bin = false;
+    bool saw_readme = false, saw_bin = false, saw_dev = false;
     long count = n / (long)sizeof(struct lnxrm_dirent);
     for (long i = 0; i < count; i++) {
         /* the name must terminate inside the field: strlen() downstream
@@ -120,9 +120,13 @@ static void test_root_listing(void)
         K_EXPECT(l < sizeof(ents[i].d_name));
         if (strcasecmp(ents[i].d_name, "readme.md") == 0) saw_readme = true;
         if (strcasecmp(ents[i].d_name, "bin") == 0) saw_bin = true;
+/* /dev holds no directory on the volume -- it is a mounted prefix,
+         * so it can only be here because the scan synthesised it. */
+        if (strcasecmp(ents[i].d_name, "dev") == 0) saw_dev = true;
     }
     K_EXPECT(saw_readme); /* the file we just read must be visible here */
     K_EXPECT(saw_bin);    /* ... and the program directory */
+    K_EXPECT(saw_dev); /* a mount point is a name while it is mounted */
     vfs_close_file(d);
 
     /* regular files expose no getdent: the syscall layer's EBADF for
@@ -135,7 +139,23 @@ static void test_root_listing(void)
     vfs_close_file(r);
 }
 
-/* C42: file_alloc() deliberately leaves `priv` NULL for a character device
+/* Does a fresh scan of directory `path` contain `want`?  A mount point has
+ * no volume entry behind it, so this is what proves the listing synthesises
+ * one from the routing table -- and stops doing it once umounted. */
+static bool listing_has(const char *path, const char *want)
+{
+    struct file *d = NULL;
+    bool seen = false;
+    if (vfs_open_file(path, O_RDONLY, &d) < 0 || !d) return false;
+    struct lnxrm_dirent ents[24];
+    long n = d->ops->getdent(d, ents, sizeof(ents));
+    for (long i = 0; i < n / (long)sizeof(ents[0]); i++)
+        if (strcasecmp(ents[i].d_name, want) == 0) seen = true;
+    vfs_close_file(d);
+    return seen;
+}
+
+/* file_alloc deliberately leaves `priv` NULL for a character device
  * (there is no backing vnode), so vfs_file_size() must not read a size out
  * of a NULL vnode -- /dev/console is what user space lseeks and exec's. */
 static void test_char_device_size(void)
@@ -149,7 +169,7 @@ static void test_char_device_size(void)
     vfs_close_file(c);
 }
 
-/* C53/C54: the capacity field is where a fabricated disk size comes from.
+/* the capacity field is where a fabricated disk size comes from.
  * Four IDENTIFY shapes, one answer each -- the whole "2097151" bug is the
  * second row turning into the first row's value. */
 static void test_ata_capacity(void)
@@ -162,9 +182,9 @@ static void test_ata_capacity(void)
     id[61] = 131072 >> 16;
     K_EXPECT_EQ(ata_total_sectors(id), 131072u);
 
-    /* ATA's "read words 100-103 instead" marker in the 28-bit field.  This is
-     * the row that used to be published verbatim as num_sectors = 0xFFFFFFFF,
-     * which `num_sectors / 2048` printed as 2097151. */
+    /* ATA's "read words 100-103 instead" marker in the 28-bit field.  Taken
+     * verbatim it would publish num_sectors = 0xFFFFFFFF, which
+     * `num_sectors / 2048` prints as 2097151. */
     memset(id, 0, sizeof(id));
     id[60] = 0xFFFF;
     id[61] = 0xFFFF;
@@ -194,9 +214,9 @@ static void test_ata_capacity(void)
  * file still unlinks, and one write succeeds again afterwards -- space
  * that does not come back is a leak one write away from a volume that
  * never recovers.  Guarded to a root volume with a bottom to hit (FAT32
- * or ext2, which is what S2 made "/").  No K_ASSERT before
+ * or ext2, which is what "/" is).  No K_ASSERT before
  * the unlink: a mid-case abort would leave the volume full for every
- * later smoke step. (2026-10-20) */
+ * later smoke step. */
 #define ENSPC_CHUNK (16 * 1024)
 /* 64 MiB of attempts: past that, skip, do not fail.  A 16 KiB payload is
  * sized so this case never *allocates* while the volume is under test --
@@ -271,7 +291,7 @@ static void test_enospc_on_full_volume(void)
     K_EXPECT_EQ(sys_unlink("/ENOSPC.T"), 0);
 }
 
-/* C40: a regular file's priv is a kmalloc'd vnode copy; a close that freed
+/* a regular file's priv is a kmalloc'd vnode copy; a close that freed
  * nothing lost it forever, one open at a time.  The allocator is the
  * assertion: a warmed open/close pair must settle back to exactly the
  * handed-out total it started from.  The first pair warms any one-time
@@ -294,7 +314,7 @@ static void test_open_close_leaks_nothing(void)
     K_EXPECT_EQ(kheap_used_bytes(), before); /* and came back, byte for byte */
 }
 
-/* C41: access modes are enforced and O_APPEND lands at the fs's current
+/* access modes are enforced and O_APPEND lands at the fs's current
  * end.  The append check is differential: an ignored O_APPEND would have
  * written "B\n" over "A\n" at pos 0, so the readback must fail. */
 static void test_access_mode_and_append(void)
@@ -357,8 +377,8 @@ static void test_access_mode_and_append(void)
     K_EXPECT_EQ(sys_unlink("/C41AP.T"), 0);
 }
 
-/* C44: a getdent buffer that cannot hold one record refuses with EINVAL --
- * the zero it used to answer would keep a data-hungry caller looping. */
+/* a getdent buffer that cannot hold one record refuses with EINVAL --
+ * answering zero would keep a data-hungry caller looping. */
 static void test_getdent_small_buffer_refused(void)
 {
     struct file *d = NULL;
@@ -372,7 +392,7 @@ static void test_getdent_small_buffer_refused(void)
     vfs_close_file(d);
 }
 
-/* C43: dropping a reference must not be able to run the count below zero,
+/* dropping a reference must not be able to run the count below zero,
  * and a drop that arrives with nothing left to drop must leave the file
  * alone instead of freeing it out from under whoever still holds it. */
 static void test_close_saturates_the_refcount(void)
@@ -407,10 +427,10 @@ static void test_close_saturates_the_refcount(void)
     vfs_close_file(f);
 }
 
-/* C39: a node carries the mount it was resolved through, and the freespace
- * hook has a caller.  Both used to be placeholders -- vnode.mnt_data was
- * (void*)1 and nothing ever called ops->freespace -- which is what made the
- * whole mount layer decorative. */
+/* a node carries the mount it was resolved through, and the freespace
+ * hook has a caller.  Neither is a placeholder -- vnode.mnt_data is a real
+ * volume and ops->freespace gets called -- which is what makes the whole
+ * mount layer more than decorative. */
 static void test_mount_data_reaches_the_node(void)
 {
     if (!root_ready()) return;
@@ -421,7 +441,7 @@ static void test_mount_data_reaches_the_node(void)
     struct vnode *vn = f->priv;
     K_ASSERT(vn != NULL);
     K_EXPECT(vn->ops != NULL);
-    /* the whole point: not a placeholder, and specifically not the old
+    /* the whole point: not a placeholder, and specifically not the
      * (void*)1 sentinel */
     K_EXPECT(vn->mnt_data != NULL);
     K_EXPECT(vn->mnt_data != (void *)1);
@@ -454,7 +474,7 @@ static void test_mount_data_reaches_the_node(void)
         K_EXPECT_EQ(via_path, 0); /* a read-only archive has no free space */
 }
 
-/* C39/C47: two mounts of the SAME ops table, each with its own volume.
+/* two mounts of the SAME ops table, each with its own volume.
  * Only that shape can falsify "the mount travels with the path": with one
  * volume, routing could hand back any priv at all and every answer would
  * still look right.  So a second FAT32 volume is forged, mounted at "/alt",
@@ -482,7 +502,7 @@ static void test_second_mount_routes_to_its_own_volume(void)
     kblk_forge_fat32_bpb(s0, 1, 8, 2, 1 /* FAT = 512 B = 128 cells */, 256, 2);
 
     /* fat_mount() publishes its result into fat_priv, which by now names a
-     * real volume (the seeded RAM volume since S2, the root before it) --
+     * real volume (the seeded RAM volume, or the root) --
      * park it and put it straight back, or every case behind this one would
      * be reading the forged disk. */
     struct fat_mount *active = fat_priv;
@@ -491,6 +511,8 @@ static void test_second_mount_routes_to_its_own_volume(void)
     K_ASSERT(m2 != NULL); /* leaked (m2 + kblk) rather than left mounted */
 
     K_ASSERT_EQ(vfs_mount_fs(&fat32_ops, m2, "/alt"), 0);
+/* The mount point is a name in "/" from now until it is taken out. */
+    K_EXPECT(listing_has("/", "alt"));
 
     struct file *a = NULL, *r = NULL;
     K_EXPECT_EQ(vfs_open_file("/alt", O_RDONLY, &a), 0);
@@ -498,8 +520,8 @@ static void test_second_mount_routes_to_its_own_volume(void)
     if (a && r) {
         struct dir_iter *ia = a->priv, *ir = r->priv;
         K_EXPECT(a->is_dir && r->is_dir);
-        /* C39: which mount each iterator belongs to -- the root's is
-         * whichever mount took "/" (ext2 since S2, FAT32 before it) */
+        /* which mount each iterator belongs to -- the root's is
+         * whichever mount took "/" (ext2 or FAT32) */
         K_EXPECT_EQ((u64)ia->mnt_data, (u64)m2);
         if (vfs_root_is_fat()) K_EXPECT_EQ((u64)ir->mnt_data, (u64)fat_priv);
         if (vfs_root_is_ext2()) K_EXPECT_EQ((u64)ir->mnt_data, (u64)ext2_priv);
@@ -516,9 +538,12 @@ static void test_second_mount_routes_to_its_own_volume(void)
     if (a) vfs_close_file(a);
     if (r) vfs_close_file(r);
 
-    /* C47: taking it back out of the table removes the route, and the root
+    /* taking it back out of the table removes the route, and the root
      * mount underneath is neither disturbed nor removed with it. */
     K_EXPECT_EQ(vfs_umount("/alt"), 0);
+/* ... and gone from the listing with it: no volume ever held a directory
+     * named "alt", so nothing else can put the name there. */
+    K_EXPECT(!listing_has("/", "alt"));
 
     struct file *post = NULL;
     K_EXPECT_EQ(vfs_open_file("/alt/README.md", O_RDONLY, &post), (u64)LNXRM_ENOENT);
@@ -537,9 +562,9 @@ static void test_second_mount_routes_to_its_own_volume(void)
     kblk_free(k);
 }
 
-/* C51: a disk that carries no /bin/init is data, not root -- and the only
+/* a disk that carries no /bin/init is data, not root -- and the only
  * honest way to ask that question is with "/" free, so the real root goes
- * down first and the very same volume comes back afterwards (C47: umount
+ * down first and the very same volume comes back afterwards umount
  * deactivates a mount, it never releases it).  The forged volume is both
  * empty and init-less, so placement that put it at "/", or that displaced
  * the root with it, shows up in the return code and in what each path then
@@ -567,8 +592,8 @@ static void test_a_disk_without_init_is_placed_below_root(void)
     K_ASSERT(s0 != NULL);
     kblk_forge_fat32_bpb(s0, 1, 8, 2, 1 /* FAT = 512 B = 128 cells */, 256, 2);
 
-    /* C68: a dual-disk boot already carries a real data volume at /mnt, so
-     * the forged one lands on the first FREE prefix, exactly as the C51
+    /* a dual-disk boot already carries a real data volume at /mnt, so
+     * the forged one lands on the first FREE prefix, exactly as the
      * placement rule says.  Ask the same prefixes the rule walks rather than
      * hardcoding /mnt -- a test that assumed /mnt was free made the smoke's
      * second disk look like a driver bug.

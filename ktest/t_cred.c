@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* The T-031 capability gates, proved against synthetic creds.
+/* The capability gates, proved against synthetic creds.
  *
  * On a live boot the interesting half of these gates never runs: every
  * task starts as root (kernel_spawn, then fork inheritance), so
@@ -73,7 +73,7 @@ static void test_setuid_drop_takes_the_tier_and_the_caps(void)
     K_ASSERT_EQ(r.uid, CRED_UID_USER);
     K_ASSERT_EQ(r.caps, 0); /* the mask goes with the tier, not after it */
 
-    /* ... and everything the task used to do is now refused */
+    /* ... and every gated operation is refused from here on */
     K_ASSERT_EQ(cap_check(&r, CAP_SYS_ADMIN), LNXRM_EACCES);
     K_ASSERT_EQ(cap_check(&r, CAP_FB), LNXRM_EACCES);
     K_ASSERT_EQ(cap_check(&r, CAP_KILL), LNXRM_EACCES);
@@ -132,14 +132,14 @@ static void test_kxld_protect_kill_rules(void)
     K_ASSERT(!kxld_protect_kill(&t));
 }
 
-/* T-032: the brk ceiling comes from the tier, and from nowhere else.
+/* the brk ceiling comes from the tier, and from nowhere else.
  *
  * sys_brk() calls cred_mem_quota() on every growth attempt, so this is
  * the whole of "who may map how much": a plain user is capped at 64 MiB
  * of address space (image + stack + heap counted together), root and kxld
  * are not, and a missing cred gets the cap rather than the exemption.
  * Holding the number here also pins the policy: changing the 64 MiB
- * means changing this expectation.  The last assertion is the C24 point --
+ * means changing this expectation. The last assertion is the point
  * setuid() moves the tier in place, so the ceiling follows it, and there
  * is no second piece of bookkeeping left to disagree with it. */
 static void test_mem_quota_follows_the_tier(void)

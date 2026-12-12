@@ -1,25 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Round-robin preemptive scheduler with per-CPU run queues.
- *
- * Queue topology:
- *   - Each cpu_info has its own run queue (sentinel at cpu->runq_head).
- *     A RUNNABLE task sits on exactly one queue, identified by
- *     task->rq_cpu (-1 == not queued).
- *   - The queue is a singly linked FIFO closed by the sentinel: enqueue_on()
- *     appends at the TAIL and pick_next() takes from the HEAD, so first in
- *     is first out and a requeued current goes behind everyone who waited --
- *     true round-robin under contention (C62 closed 2026-11-13; it used to
- *     push at the head, which made the queue LIFO).  The topology is
- *     circular only in the weak sense that the sentinel runq_head closes
- *     the list (last->rq_next == &runq_head).
- *   - A single global runq_lock (taken with interrupts off) serializes
- *     every enqueue/dequeue/pick so cross-CPU handoff cannot corrupt
- *     links. Critical sections are only a few pointer stores, so one
- *     lock is fine for MAX_CPUS=8.
- *   - The idle task of each CPU is NEVER on any runqueue; it is only
- *     entered as a fallback when pick_next() finds nothing runnable.
- */
+/* Round-robin preemptive scheduler with per-CPU FIFO run queues.
+ * A RUNNABLE task sits on exactly one queue and task->rq_cpu names it
+ * (-1 == not queued); enqueue appends at the tail, pick takes from the
+ * head.  One global runq_lock, always taken with interrupts off, serializes
+ * every enqueue/dequeue/pick.  A CPU's idle task is never on any queue. */
 #include <sys/sched.h>
 #include <sys/percpu.h>
 #include <console.h>
@@ -39,11 +24,9 @@
  * The irqsave variant is the default: every lock here except the one named
  * in spin_lock_irqon() can be taken from interrupt context (handlers print,
  * the tick calls the scheduler), so a lock held with interrupts on would
- * self-deadlock when the same CPU re-enters it from an IRQ.  The historical
- * non-irq spin_lock()/spin_unlock()/spin_init() trio had no callers left
- * after every call site migrated to irqsave and was removed (2026-10-01);
- * spin_lock_irqon() reintroduces just that shape, for exactly one lock and
- * under the contract spelled out in <sys/spinlock.h> (C7).  Static
+ * self-deadlock when the same CPU re-enters it from an IRQ.
+ * spin_lock_irqon() takes just that shape, for exactly one lock and
+ * under the contract spelled out in <sys/spinlock.h>. Static
  * initialization goes through SPINLOCK_INIT. */
 void spin_lock_irqsave(spinlock_t *l, u64 *flags)
 {
@@ -61,7 +44,7 @@ void spin_unlock_irqrestore(spinlock_t *l, u64 flags)
     __asm__ volatile("push %0; popfq" ::"r"(flags) : "memory");
 }
 
-/* C7: same mutual exclusion, interrupt state left alone -- this lock never
+/* same mutual exclusion, interrupt state left alone -- this lock never
  * cli's and never restores a saved IF.  Every current caller already runs
  * at IF=0 (interrupt-gate entry), so this is a contract change, not a
  * behavioural one: it drops the cli/popfq pair and keeps the lock correct
@@ -79,7 +62,7 @@ void spin_unlock_irqon(spinlock_t *l)
     __sync_lock_release(&l->locked);
 }
 
-/* C27 (panic side door): a panic that fires while holding this very lock
+/* (panic side door): a panic that fires while holding this very lock
  * must still be able to reach `hlt`, so the panic path acquires without
  * ever waiting.  On denial interrupts are restored and nothing changes. */
 bool spin_trylock_irqsave(spinlock_t *l, u64 *flags)
@@ -96,7 +79,7 @@ bool spin_trylock_irqsave(spinlock_t *l, u64 *flags)
 }
 
 static struct task task_table[NR_TASKS];
-/* T-050: one monotonic generation handed out on every slot claim, guarded by
+/* one monotonic generation handed out on every slot claim, guarded by
  * task_table_lock.  It is global rather than per-slot on purpose: two *live*
  * slots may both be on their first occupant (generation 1 each), and only a
  * value no other slot can hold makes a stale (pid, gen) reference unambiguous
@@ -135,7 +118,7 @@ struct task *task_find_by_pml4(u64 pml4)
 static void switch_to(struct task *next);
 
 /* Per-CPU pick_next: find runnable task from this CPU's queue.
- * C4: the head read runs under runq_lock -- cross-CPU enqueues write that
+ * the head read runs under runq_lock cross-CPU enqueues write that
  * pointer (and a linked-in task's rq_next), so reading it bare raced them.
  * The critical section is one pointer read; removal of the picked task
  * stays where it was (runqueue_remove in schedule()), under the same lock. */
@@ -196,7 +179,7 @@ static struct cpu_info *preferred_cpu(void)
 }
 
 /* Enqueue `t` at the TAIL of `cpu`'s queue. Caller holds runq_lock.
- * C62: tail insertion is what makes the queue round-robin -- a fresh wake
+ * tail insertion is what makes the queue round-robin a fresh wake
  * (or a requeued current) waits behind what is already there instead of
  * barging in at the head, where continuous contention could starve it.
  * The walk is at most NR_TASKS-1 pointer hops, under a lock whose critical
@@ -307,7 +290,7 @@ void sched_init(void)
      * vmm_switch_to(next->pml4) whenever prev->pml4 differs, and a
      * zero CR3 would triple-fault the moment we park on idle. */
     idle->pml4 = master_pml4_phys();
-    /* T-030: idle guards kernel integrity -- highest tier, and it never
+    /* idle guards kernel integrity -- highest tier, and it never
      * makes a syscall (syscall_entry BUG_ONs on kxld). */
     idle->cred.kind = CRED_KXLD;
     idle->cred.uid = CRED_UID_PRIV;
@@ -369,7 +352,7 @@ struct task *sched_create_idle(int cpu_id)
     /* Same justification as BSP idle: switch_to may load this as CR3. */
     t->pml4 = master_pml4_phys();
     t->ctx.sp = 0; /* filled by first swtch() away from this idle */
-    /* T-030: every per-CPU idle is kxld, the kernel-protecting tier. */
+    /* every per-CPU idle is kxld, the kernel-protecting tier. */
     t->cred.kind = CRED_KXLD;
     t->cred.uid = CRED_UID_PRIV;
     return t;
@@ -393,8 +376,8 @@ void sched_tick(void)
 {
     /* Wake sleepers FIRST — must run even when idle is current, or a
      * nanosleep that switched to idle never gets picked up again
-     * (PIT only fires on the BSP; idle's early return used to skip
-     * this loop entirely). */
+     * (PIT only fires on the BSP, so an early return on idle must not
+     * skip this loop). */
     for (int i = 1; i < NR_TASKS; i++) {
         struct task *t = &task_table[i];
         if (t->state == T_SLEEPING && jiffies >= t->sleep_until) {
@@ -449,7 +432,7 @@ void schedule(void)
          *    refresh its quantum and return (we are the only choice).
          *  - If current cannot run (SLEEPING/STOPPED/ZOMBIE — the
          *    caller already set state and expects us to leave), fall
-         *    through to idle instead of the old busy-loop that spun
+         *    through to idle; a busy-loop here would spin
          *    forever with IF=0 (the nanosleep hang / exit deadlock). */
         if (current->state == T_RUNNING || current->state == T_RUNNABLE) {
             if (current->pid != 0) current->quantum = 6;
@@ -493,7 +476,7 @@ out:
 /* Entered from start_kernel on the BSP (and, after the first switch
  * away, whenever the BSP idle is scheduled back in). Never returns.
  *
- * C7: the idle loop is also where the timer's armed block-cache writeback
+ * the idle loop is also where the timer's armed block-cache writeback
  * runs.  It has to happen in a context with interrupts enabled, and this is
  * the one the kernel always returns to; the tick itself only sets a flag, so
  * no device transfer is ever started from an IRQ handler. */
@@ -518,12 +501,11 @@ static void switch_to(struct task *next)
     /* Load the next address space by comparing against the LIVE CR3, never
      * against prev->pml4.  "CR3 == current->pml4" is an invariant this
      * kernel cannot actually guarantee -- sys_execve() loads the new root
-     * before it publishes current->pml4 -- and the old comparison assumed
-     * it, so once it broke nothing ever repaired it: the desync survived
-     * every later switch between tasks whose pml4 happened to compare
-     * equal, and the task then ran ring-3 code against somebody else's
-     * page tables (#PF on an instruction fetch, while the report walked
-     * current->pml4 and cheerfully printed "present").  Reading CR3 costs
+     * before it publishes current->pml4 -- and comparing against prev->pml4
+     * lets a desync survive every later switch between tasks whose pml4
+     * happen to compare equal, so the task runs ring-3 code against somebody
+     * else's page tables (#PF on an instruction fetch, while the report walks
+     * current->pml4 and cheerfully prints "present").  Reading CR3 costs
      * one instruction and makes every switch self-healing. */
     if (prev != next) {
         u64 cr3_now;
@@ -613,7 +595,7 @@ struct task *task_alloc_slot(void)
                   * caller assigns a fresh one, find_task(old_pid) must not
                   * match this half-built task. Every caller assigns its own
                   * pid right after alloc (fork/spawn/idle). */
-                /* T-050: this claim is a NEW incarnation -- and none of the
+                /* this claim is a NEW incarnation -- and none of the
                  * previous occupant's links may survive it.  parent is cleared
                  * here (not only where a caller remembers to set it) because
                  * kernel_spawn never assigned one: without this line a recycled
@@ -644,17 +626,17 @@ struct task *task_alloc_slot(void)
                  * every task starts at "/" (sys_chdir is the only writer
                  * of this field). */
                 strcpy(task_table[i].cwd, "/");
-                /* T-030: recycled slots start unprivileged.  Callers that
+                /* recycled slots start unprivileged. Callers that
                  * know better overwrite this at once (fork inherits, spawn
                  * is root, idle is kxld) -- but a slot must never hand a
                  * fresh task the previous occupant's tier. */
                 task_table[i].cred.kind = CRED_USER;
                 task_table[i].cred.uid = CRED_UID_USER;
-                /* T-032: same rule for the memory account -- a slot must
+                /* same rule for the memory account -- a slot must
                  * never report the 64 MiB the previous occupant died holding. */
                 task_table[i].mem_pages = 0;
                 task_table[i].mem_peak = 0;
-                /* T-094: and never the previous occupant's stack watermark --
+                /* and never the previous occupant's stack watermark --
                  * a stale non-zero value would let a fresh task "grow" a stack
                  * it never mapped.  0 means "no stack tracked", so every growth
                  * attempt declines until exec/spawn/fork sets it. */
@@ -709,7 +691,7 @@ void task_free_slot(struct task *t)
     t->cpu_id = -1;
     t->rq_cpu = -1;
     t->rq_next = NULL;
-    /* T-051: leave the table with no parent link naming the incarnation just
+    /* leave the table with no parent link naming the incarnation just
      * released.  sys_exit reparents orphans to init *before* a task can turn
      * into a zombie, so this normally finds nothing -- which is the point:
      * it turns "every caller remembered to reparent first" into a property of
@@ -727,7 +709,7 @@ void task_free_slot(struct task *t)
             c->parent_gen = init_t ? init_t->generation : 0;
         }
     }
-    /* T-032: hand the account back with the frames.  The caller (reap)
+    /* hand the account back with the frames. The caller (reap)
      * destroyed the address space a line ago, so anything left in these
      * two numbers is a claim on memory nobody owns. */
     t->mem_pages = 0;
@@ -755,7 +737,7 @@ struct task *find_task(u32 pid)
     return t;
 }
 
-/* T-050: the lookup a stale reference performs.  find_task() answers "whoever
+/* the lookup a stale reference performs. find_task answers "whoever
  * holds this pid now", which is what kill()/waitpid() from user space mean; a
  * reference taken *against one incarnation* must also see that incarnation's
  * generation, or a recycled slot answers in someone else's name. */

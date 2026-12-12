@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Assertion infrastructure (T-010): the counters that console.h's
+/* Assertion infrastructure: the counters that console.h's
  * ASSERT()/WARN()/BUG_ON() macros feed, and the note functions behind them.
  *
  * This lives in kernel/ rather than ktest/ on purpose: it is runtime
@@ -19,7 +19,7 @@
  * not worth a lock. */
 #include <console.h>
 
-/* T-010: the global counters the ASSERT/WARN/BUG_ON macros feed. */
+/* the global counters the ASSERT/WARN/BUG_ON macros feed. */
 unsigned selftest_pass, selftest_fail, selftest_warn;
 /* Written by the note functions below; reset by ktest_run() per case. */
 bool selftest_case_failed;

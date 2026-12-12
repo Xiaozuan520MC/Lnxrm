@@ -124,7 +124,7 @@ static void test_cr4_smap_on(void)
  * walks all 256 entries as sidt reads them back and pins the whole shape
  * idt_init() promises: present 64-bit interrupt gates on kernel CS, IST 0
  * everywhere (no fault stack exists -- GAP 3.4), DPL 3 on exactly the two
- * user-entry vectors, and the stub every vector must target. (2026-10-20) */
+ * user-entry vectors, and the stub every vector must target. */
 struct idt_gate16 {
     u16 off_lo;
     u16 sel;

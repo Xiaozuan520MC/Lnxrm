@@ -223,7 +223,7 @@ $(MOD_ELFS): $(BUILD)/mod/%.km: userland/mod/%.c userland/lib/ulib.c userland/li
 $(BUILD)/README.md: | $(BUILD)
 	@echo "A tiny unix-like kernel in ASM + C!" > $@
 
-$(BUILD)/disk.img: Makefile $(BUILD)/README.md $(USER_ELFS) $(USER_LIBS) $(MOD_ELFS)
+$(BUILD)/disk.img: Makefile scripts/pack_img.py $(BUILD)/README.md $(USER_ELFS) $(USER_LIBS) $(MOD_ELFS)
 	@printf "  DISK    $(SHORT)\n"
 	@for t in mke2fs debugfs; do \
 	  command -v $$t >/dev/null 2>&1 || { \

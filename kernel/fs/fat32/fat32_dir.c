@@ -49,7 +49,7 @@ bool fat_name_eq_short(const char *want, const struct fat_dirent *e)
  * fn returns nonzero to stop. ctx passed through. */
 #define LFN_SEQ_MAX 20 /* FAT caps a long name at 20 * 13 = 260 chars */
 struct lfn_state {
-    /* C31: 261 = 260 name bytes (20 full pieces) + the terminator.  The
+    /* 261 = 260 name bytes (20 full pieces) + the terminator. The
      * old 256 made the last piece of a full run unwritable, so names in
      * [257, 260] silently fell back to the 8.3 alias. */
     char longname[261];
@@ -60,9 +60,9 @@ struct lfn_state {
 };
 
 /* Forget a partially assembled long name.  The whole buffer is zeroed:
- * pieces fill it by (seq-1)*13 offsets, so with the old three-field reset
- * a run broken mid-assembly left stack bytes inside it that the next
- * (shorter) run then read out as name text (C17). */
+ * pieces fill it by (seq-1)*13 offsets, so a partial reset on a run
+ * broken mid-assembly would leave stack bytes inside it that the next
+ * (shorter) run then reads out as name text. */
 static void lfn_reset(struct lfn_state *lf)
 {
     memset(lf->longname, 0, sizeof(lf->longname));
@@ -72,7 +72,7 @@ static void lfn_reset(struct lfn_state *lf)
     lf->sum = 0;
 }
 
-/* Directory cursor handed back in the getdent cookie (C30):
+/* Directory cursor handed back in the getdent cookie:
  * (cluster << 32) | offset of the *next* record to examine.  DIRIT_START =
  * from the beginning of the directory, DIRIT_END = the listing has ended.
  * The old cookie was a sequential index and made every getdent rescan the
@@ -109,7 +109,7 @@ static void lfn_record(struct lfn_state *lf, const u8 *raw)
             lf->sum = raw[13];
         }
     } else {
-        /* C17: a run only continues with the same alias checksum and
+/* a run only continues with the same alias checksum and
          * strictly descending sequence numbers; a hole (or a checksum of a
          * stranger) is corruption: reset and let the 8.3 record fall back
          * to its alias. */
@@ -146,7 +146,7 @@ static void lfn_record(struct lfn_state *lf, const u8 *raw)
 
 /* The name this record goes by: the long one when the run before it is
  * complete, its checksum matches this very record's alias and the result
- * fits, the 8.3 alias otherwise (C17). */
+ * fits, the 8.3 alias otherwise. */
 static const char *fat_entry_name(const struct fat_dirent *e,
                                   const struct lfn_state *lf,
                                   char shortn[13], char assembled[261])
@@ -166,13 +166,12 @@ static const char *fat_entry_name(const struct fat_dirent *e,
  *   DIR_SCAN_MORE (0) -- the chain has more clusters to visit;
  *   DIR_SCAN_END  (2) -- the 0x00 terminator ended the DIRECTORY, so every
  *                        remaining cluster is past the end of it and must
- *                        not be scanned (the old code `goto done` from
- *                        here, which skipped them all);
+ *                        not be scanned;
  *   DIR_SCAN_STOP (1) -- the callback asked to stop, which is exactly the
  *                        value fat_scan_dir_at() hands back for it;
  *   a negative errno when a sector could not be read.
  *
- * T-005: an unreadable sector ends the scan with an error.  Reading on
+ * an unreadable sector ends the scan with an error. Reading on
  * would walk whatever the buffer held before (uninitialised heap on the
  * first sector) and hand it to `cb` as directory entries -- "not found" out
  * of data that was never read. */
@@ -207,7 +206,7 @@ static int dir_scan_cluster(struct dir_scan *s, u32 c, u32 from_sec,
             if (e->attr & ATTR_VOLUME) continue;
 
             char shortn[13];
-            char assembled[261]; /* C31: same bound as the piece buffer */
+            char assembled[261]; /* same bound as the piece buffer */
             const char *nm = fat_entry_name(e, &s->lf, shortn, assembled);
             lfn_reset(&s->lf);
             if (s->cb(nm, e, c, off, s->ctx)) return DIR_SCAN_STOP;
@@ -220,7 +219,7 @@ int fat_scan_dir_at(struct fat_mount *m, u32 dirclus, u64 resume, dirent_cb cb,
                     void *ctx)
 {
     u8 *buf = cluster_buf_alloc(m);
-    if (!buf) return LNXRM_ENOMEM; /* T-004: a dry heap ends the scan */
+    if (!buf) return LNXRM_ENOMEM; /* a dry heap ends the scan */
 
     struct dir_scan s;
     memset(&s, 0, sizeof s); /* a fresh LFN run, as lfn_reset() leaves it */
@@ -230,7 +229,7 @@ int fat_scan_dir_at(struct fat_mount *m, u32 dirclus, u64 resume, dirent_cb cb,
     s.ctx = ctx;
     s.eps = m->bytes_per_sector / DIRENT_SIZE;
 
-    /* C30: sectors, not clusters.  A 32-byte dirent never crosses a
+    /* sectors, not clusters. A 32-byte dirent never crosses a
      * 512-byte sector, so the scan steps sector by sector -- a resume reads
      * only the sectors the cursor has not served yet, one lookup each,
      * instead of re-reading whole clusters per call.  The paged FAT
@@ -290,13 +289,13 @@ int fat_scan_find_cb(const char *name, const struct fat_dirent *e, u32 dirclus, 
 
 /* resolve a path to {parent_dir_cluster, dirent copy, name}.
  * Returns 1 resolved / 0 not found / negative when a directory could not be
- * read -- the third answer did not exist before T-005, and without it an I/O
- * error was indistinguishable from a missing file. */
+ * read; without the third answer an I/O error would be indistinguishable
+ * from a missing file. */
 int fat_resolve_path(struct fat_mount *m, const char *path, struct resolve *r)
 {
-    /* C34: zero the whole answer up front -- callers pass stack structs and
-     * used to be on the hook for clearing them (one of five did), so the
-     * uninitialised tail of the name copy leaked caller-stack bytes into
+    /* zero the whole answer up front -- callers pass stack structs and
+     * must not be on the hook for clearing them, or the
+     * uninitialised tail of the name copy leaks caller-stack bytes into
      * every resolve. */
     memset(r, 0, sizeof(*r));
     r->dir_cluster = m->root_cluster;
@@ -325,7 +324,7 @@ int fat_resolve_path(struct fat_mount *m, const char *path, struct resolve *r)
             r->dir_cluster = cur;
             r->ent_clus = fc.dirclus;
             r->ent_off = fc.off;
-            /* C34: full copy, terminator included -- comp was built with
+            /* full copy, terminator included -- comp was built with
              * one, and len can be exactly sizeof(name)-1 long. */
             memcpy(r->name, comp, len + 1);
             r->found = true;
@@ -341,7 +340,7 @@ int fat_resolve_path(struct fat_mount *m, const char *path, struct resolve *r)
             r->ent_clus = fc.dirclus;
             r->ent_off = fc.off;
             r->found = true;
-            memcpy(r->name, comp, len + 1); /* C34: terminator included */
+            memcpy(r->name, comp, len + 1); /* terminator included */
             return 1;
         }
     }
@@ -351,7 +350,7 @@ struct iter_ctx {
     char name[56];
     u8 type;
     u64 ino;
-    u32 dirclus, off; /* C30: where the delivered record physically sits */
+    u32 dirclus, off; /* where the delivered record physically sits */
     bool hit;
 };
 
@@ -373,13 +372,13 @@ static int scan_iter_cb(const char *name, const struct fat_dirent *e, u32 dirclu
     return 1;
 }
 
-/* One readdir step over the physical cursor.  T-005 contract (same
+/* One readdir step over the physical cursor. contract same
  * three-way answer as fat_scan_dir): 1 = `d` filled, 0 = the directory is
  * exhausted, negative = the read failed and the cookie stays put, so the
  * next call re-reports instead of claiming a clean end. */
 int fat_dir_iter(struct dir_iter *it, struct dirent_out *d)
 {
-    /* C39: the mount travels with the iterator file_alloc() built, so a
+/* the mount travels with the iterator file_alloc built, so a
      * second mount of the same volume walks its own FAT, not "the" one. */
     struct fat_mount *m = it->mnt_data;
     struct resolve *r = it->node;
@@ -399,7 +398,7 @@ int fat_dir_iter(struct dir_iter *it, struct dirent_out *d)
     struct iter_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
     int rc = fat_scan_dir_at(m, dc, resume, scan_iter_cb, &ctx);
-    if (rc < 0) return rc; /* T-005: I/O error, not "end of directory" */
+    if (rc < 0) return rc; /* I/O error, not "end of directory" */
     if (!ctx.hit) {
         it->cookie = DIRIT_END; /* walked the remainder: sticky end */
         return 0;

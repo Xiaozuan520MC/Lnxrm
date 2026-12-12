@@ -1,22 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* T-004: running out of memory is an error return, never a panic.
- *
- * The branches under test are the ones a user program could reach by
- * looping brk()/fork() until the buddy was dry -- before this change each
- * of them stopped the machine instead of answering the call.  The buddy is
- * not actually emptied to prove it: pmm_inject_oom() makes the next frame
- * allocation behave as if the free lists were empty, so an OOM path can be
- * driven on a box that has plenty of memory.  (Exhausting RAM for real is
- * covered end to end by /bin/systest's brk.oom block, which gives every
- * frame straight back afterwards.)
- *
- * The second half of the file is T-OOM, the mirror image of that contract:
- * a failure that CAN be answered still answers (T-004, untouched below), and
- * a user fault that cannot -- no frame, no way out -- is where the
- * out-of-memory killer (mm/oom.c) spends somebody's life instead.
- *
- * Every case must leave both allocators exactly as it found them. */
+/* running out of memory is an error return, never a panic.  pmm_inject_oom()
+ * makes the next frame allocation behave as if the buddy were dry, so the OOM
+ * branches are driven on a box with plenty of RAM; a user fault that cannot be
+ * answered at all goes to the OOM killer (mm/oom.c).  Every case must leave
+ * both allocators exactly as it found them. */
 #include <sys/ktest.h>
 #include <sys/sched.h>
 #include <sys/vfs.h>      /* syscall_probe: mmap through the real dispatch */
@@ -26,7 +14,7 @@
 #include <mm/pagefault.h> /* page_fault_try_fix: the entry isr_common takes */
 
 /* kmalloc()'s buddy path: anything past a page skips the free lists, so one
- * injected failure lands in exactly the branch that used to panic. */
+ * injected failure lands in exactly the branch that must answer NULL. */
 static void test_kmalloc_buddy_oom_returns_null(void)
 {
     u64 used0 = kheap_used_bytes();

@@ -233,7 +233,7 @@ static void test_vmm_user_aspace(void)
     K_EXPECT_EQ(pmm_free_bytes(), before);
 }
 
-/* T-032: what the memory account is counted from.  vmm_count_user_pages()
+/* what the memory account is counted from. vmm_count_user_pages
  * is the number exec, fork and brk refresh a task's account from -- and
  * therefore the number ps prints for "who owns the RAM" -- so it has to
  * agree with the tables themselves, not with a list of pages somebody
@@ -284,7 +284,7 @@ static void test_vmm_count_user_pages(void)
  * Violations are counted, not raised, so 1500 iterations print at most a
  * handful of lines.  Live bytes are capped under the machine's free pool
  * so an exhausted buddy reads as bad_fail (a bug at this load), never as
- * a false alarm.  The stream must return pmm_free_bytes() to the byte. (2026-10-20) */
+ * a false alarm. The stream must return pmm_free_bytes() to the byte. */
 #define CHURN_ITERS 1500
 #define CHURN_LIVE  48
 #define CHURN_BYTES (48ULL << 20)

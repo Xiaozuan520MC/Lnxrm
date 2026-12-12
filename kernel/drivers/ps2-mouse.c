@@ -1,20 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* ps2-mouse.c: PS/2 aux-port mouse, riding the same i8042 as the keyboard.
- *
- * IRQ12 (IOAPIC wire 12 -> vector 44) carries aux reads only.  Packets are
- * the standard 3-byte stream [flags, dx, dy], with the 9-bit sign in the
- * flags; an overflow packet forces both deltas to 0.
- *
- * S4.3: the kernel's boot path keeps a plain 3-byte fallback.  The ring3
- * ps2-mouse.km owns the IntelliMouse probe (rate triples, 0xF2 id) and the
- * authoritative 3/4-byte framing while alive; release resets the device to
- * this fallback.  ps2_irq_pump() routes every byte to the module's dipc
- * ring while a role owner exists, otherwise to ms_feed_byte(); the module
- * sends finished packets back through mouse_sink, which lands them where
- * ms_feed_byte's tail would (ms_push + input_push_mouse).  Every reply is
- * bounded, so a mouse-less machine ends at inited=0 instead of hanging;
- * ms_feed_byte() also lets ktest drive packets without an IRQ. */
+/* ps2-mouse.c: PS/2 aux-port mouse sharing the i8042 with the keyboard.
+ * IRQ12 (IOAPIC wire 12 -> vector 44) carries aux reads only; packets are
+ * 3-byte [flags, dx, dy] (LNXRM_MOUSE_PKT_MIN) until the 0xF2 probe says
+ * IntelliMouse, then 4-byte (LNXRM_MOUSE_PKT_WHEEL).  While a ring3 role
+ * owns the device its dipc ring gets the bytes instead of ms_feed_byte(). */
 #include <types.h>
 #include <io.h>
 #include <console.h>
@@ -130,7 +120,7 @@ void mouse_reset_state(void)
  * with the ring3 module; this function keeps only what is kernel-local --
  * the lock, the resync counter and the decoder state.  Writers run under
  * ms_lock, so the ISR and a ktest caller cannot race a half-assembled
- * packet.  S1c: IRQ12 calls this only when no ring3 reader owns the
+ * packet.: IRQ12 calls this only when no ring3 reader owns the
  * stream; ktest drives it directly to run packets without any IRQ. */
 void ms_feed_byte(u8 b)
 {
@@ -151,7 +141,7 @@ void ms_feed_byte(u8 b)
     ms_feed_packet(p.dx, p.dy, p.buttons, p.wheel);
 }
 
-/* The ring3 module's return path (S1c): one packet lnxrm_mouse_decode
+/* The ring3 module's return path: one packet lnxrm_mouse_decode
  * finished over there, sent with dipc_send(55) in the shape both
  * syscalls already want (abi/ps2-mouse.h).  One struct, one event -- the copy
  * dipc_send makes is cheaper than a second ring, which is the reason the
@@ -216,7 +206,7 @@ static int aux_read(u32 budget, u8 *out)
             (void)inb(MS_DATA); /* kbd byte: ours is the other port */
             continue;
         }
-        *out = inb(MS_DATA);
+            *out = inb(MS_DATA);
         return 0;
     }
     return -1;

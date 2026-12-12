@@ -7,7 +7,7 @@
 #include <sys/klog.h> /* klog_record / klog_shown: every message is filtered
                        * and recorded here, in print.c, where the console
                        * lock and the shared format buffer already live */
-#include <disk.h> /* C27: the panic door flushes staged sectors */
+#include <disk.h> /* the panic door flushes staged sectors */
 #include <framebuffer.h> /* console_out_unlock ends each batch with fb_console_flush() */
 
 /* Serialize all console output (kprintf AND console_write) across CPUs.
@@ -400,11 +400,11 @@ static void putstr_unlocked(const char *s)
  * tagging the message `lvl` for the klog ring.  vsnprintf does the
  * formatting and console_putc is itself lock-free, so the only thing
  * skipped here is the serialization -- and also the klog console filter:
- * the unlocked path exists for emergencies (panic's message, the T-002
+ * the unlocked path exists for emergencies panic's message, the
  * probe), which must reach the console whatever loglevel says.  Taking
  * print_lock here would spin forever with interrupts off whenever the
  * caller already holds it (e.g. a BUG inside the console path itself) --
- * the exact self-deadlock T-002 describes. */
+ * the exact self-deadlock describes. */
 static void kvprintf_unlocked_lvl(int lvl, const char *fmt, __builtin_va_list ap)
 {
     static char kbuf[1024];
@@ -494,7 +494,7 @@ __attribute__((noreturn)) void panic(const char *fmt, ...)
 
     /* Post-mortem (PP2): the ring tail first -- it is pre-crash history
      * and must be read before anything below appends to the ring -- then
-     * the frame-pointer walk.  Both stay on the lock-free path (T-002:
+ * the frame-pointer walk. Both stay on the lock-free path
      * this may run with print_lock held), and the backtrace lines are
      * recorded only after the dump, so they cannot pollute the tail. */
     klog_dump(16);
@@ -508,10 +508,10 @@ __attribute__((noreturn)) void panic(const char *fmt, ...)
      * the machine halts below.  The last word on screen is the one thing
      * here that must not depend on the present clock -- and it must not
      * take console_out_lock either: this path is deliberately usable
-     * when the caller already holds it (T-002). */
+     * when the caller already holds it. */
     fb_flip_unlocked();
 
-    /* C27: best effort -- what the caller was promised goes to the device
+    /* best effort -- what the caller was promised goes to the device
      * even as the machine dies.  The try-flush never waits anywhere, so a
      * panic that happens to own a lock still reaches `hlt` below (to
      * attempt waits on a dying machine would trade lost bytes for lost

@@ -56,14 +56,13 @@ void serial_rx_handler(struct intr_frame *f)
 static volatile char inbuf[INBUF_SZ];
 static volatile u32 in_r, in_w;
 
-/* T-054: every task blocked in console_read(), linked through each task's
+/* every task blocked in console_read, linked through each task's
  * con_next.  A single slot could only ever hold one reader -- a second arm()
  * threw the first waiter away, so it fell back on its 1-jiffy timeout instead
  * of waking on the key, and two looping readers kept overwriting each other.
  * con_lock guards the list: arm()/disarm() run in process context on any CPU
  * while input_push() runs in the UART ISR (hence irqsave -- see spinlock.h).
- * The lock, not a `volatile` head, is what orders access (the old code had
- * no lock and relied on `volatile` plus a 1-jiffy timeout to stay honest). */
+ * The lock, not a `volatile` head, is what orders access. */
 static spinlock_t con_lock = SPINLOCK_INIT;
 static struct task *con_waiters;
 
@@ -102,11 +101,11 @@ void input_push(char c)
     __atomic_store_n(&in_w, (in_w + 1) % INBUF_SZ, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&in_pushed, 1u, __ATOMIC_RELAXED);
 
-    /* T-054: wake *every* reader, not whoever held the single slot.  Detach
+    /* wake *every* reader, not whoever held the single slot. Detach
      * the whole chain under the lock, then wake outside it so con_lock is
      * never held across runqueue_add().  The readers race for the byte; a
-     * loser finds the queue empty, arms again and sleeps -- which is exactly
-     * the wait the old code could only satisfy by timeout. */
+     * loser finds the queue empty, arms again and sleeps -- so the wait
+     * never depends on a timeout. */
     u64 flags;
     spin_lock_irqsave(&con_lock, &flags);
     struct task *w = con_waiters;
@@ -318,10 +317,10 @@ static void pf_tables_dump(u64 cr2)
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
 
     /* BOTH roots, walked at the same instant: the task's own table and the
-     * one the CPU is really paging with.  The report used to walk only
-     * current->pml4, so on a CR3 desync one log printed "present" (from
-     * this walk) and "not-present" (from the hardware) for the same
-     * address -- the walk that mattered was never shown. */
+     * one the CPU is really paging with.  Walking only current->pml4 would
+     * print "present" (from this walk) and "not-present" (from the
+     * hardware) for the same address on a CR3 desync -- the walk that
+     * matters would never be shown. */
     struct pf_walk snap = pf_walk(current->pml4, cr2);
     struct pf_walk csnap = pf_walk(cr3, cr2);
     kprintf("[exception] snapshot cr3=%p match=%d pml4[e]: %p %p %p %p\n",
@@ -479,7 +478,7 @@ static void irq_path(struct intr_frame *f)
      * signal.c() redirects it (see the contract at signal.c:159).  An IRQ
      * that arrived in ring 0 pushed a frame that is discarded on the way
      * back INTO the kernel, so publishing it here hands those callers a
-     * frame nobody returns through.  C49 made the HBA interrupt-driven,
+     * frame nobody returns through. made the HBA interrupt-driven,
      * which put an IRQ inside exactly the syscall that matters:
      * sys_execve() then wrote {rip=entry, ussp=sp} into the dead IRQ
      * frame, the live syscall frame kept /bin/init's "int 0x80" return
@@ -521,7 +520,7 @@ void isr_common(struct intr_frame *f)
         u64 cr2 = 0;
         if (f->intno == 14) {
             cr2 = cr2_read();
-            /* T-090: try to RESOLVE the fault (lazy stack growth) before
+            /* try to RESOLVE the fault (lazy stack growth) before
              * reporting or killing.  Only a user-mode fault is a
              * candidate; a kernel #PF (a bug) or an unfixable fault falls
              * through to the safe report+kill below.  A fixed fault is

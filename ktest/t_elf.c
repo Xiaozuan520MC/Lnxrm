@@ -159,7 +159,7 @@ static void test_elf_load_rejects(void)
 KTEST("elf", KTEST_LATE, test_elf_load_accepts_good_image);
 KTEST("elf", KTEST_LATE, test_elf_load_rejects);
 
-/* ================= S3: execve's three helpers =================
+/* ================= execve's three helpers =================
  * elf_interp_path() decides WHICH images execve loads, elf_get_phdrs()
  * fills the auxiliary vector the dynamic linker cannot start without, and
  * elf_image_range() is what keeps the two images from being loaded on top

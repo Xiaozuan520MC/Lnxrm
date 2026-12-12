@@ -171,7 +171,7 @@ static void test_fb_layout_restored(void)
     K_EXPECT(now.pxsz >= 1 && now.pxsz <= 4);
 }
 
-/* ---- the frame buffer console (T-011 fbc_esc_process, T-012 clipping) --
+/* ---- the frame buffer console --
  * Everything the escape parser and the scroll path do is invisible in a
  * serial log: a clamp that fails writes a cell off the end of the buffer, a
  * scroll that promotes the wrong row smears the screen.  Both are only
@@ -182,7 +182,7 @@ static void test_fb_layout_restored(void)
  * is itself what the unterminated case below pins down).
  *
  * These cases never clear the screen.  ESC[2J would throw the boot log away
- * (so the "ESC[2J rehomes the cursor" half of T-011 is left out on purpose),
+ * (so the "ESC[2J rehomes the cursor" half of is left out on purpose),
  * and the clear side of it cannot be separated from the rehome side.  All
  * writes land on the blank rows under the log and are blanked again with
  * spaces before the case returns. */
@@ -497,10 +497,11 @@ static void test_fb_flip_moves_pixels(void)
 
 /* ---- a present copies the marked region, and nothing else ----
  *
- * fb_flip() used to copy the whole surface, which made "only drawn pixels
- * reach the screen" true by construction.  With a dirty box the claim is
- * narrower and therefore testable: a write that does NOT mark its box
- * must stay off the screen even though it changed the back surface.
+ * fb_flip() copies only the marked box, so "only drawn pixels reach the
+ * screen" is a claim about the flip instead of a by-product of copying
+ * everything.  The claim is narrower and therefore testable: a write that
+ * does NOT mark its box must stay off the screen even though it changed
+ * the back surface.
  * fb_poke_back_px() is the one write that does not mark -- ktest-only,
  * see framebuffer.h -- and this case is its reason to exist.
  *
@@ -564,7 +565,7 @@ static void test_fb_flip_copies_only_marked_region(void)
     K_EXPECT(fb_read_front_px(ax, ay, &got) && got == rect0);
 }
 
-/* ---- T-033: the surface is held by exactly one pid ----
+/* the surface is held by exactly one pid
  *
  * fb_claim()/fb_disown() are the entire policy behind the owner gate in
  * kernel/core/syscall.c.  The drawing primitives themselves never consult
@@ -620,7 +621,7 @@ static void test_fb_owner_is_one_pid_at_a_time(void)
  *      drains first (empty box), pokes, flips again -- a second flip with
  *      nothing marked must copy nothing -- then restores the pixel
  *      silently so the surfaces reconverge;
- *   3. reads of in-range pixels never fail. (2026-10-20) */
+ * 3. reads of in-range pixels never fail. */
 #define DBR_OPS 600
 
 static u64 dbr_rng;

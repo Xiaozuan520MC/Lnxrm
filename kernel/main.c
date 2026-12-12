@@ -31,7 +31,7 @@ static void do_global_ctors(void)
 }
 
 /* Spawn a task from a kernel path (defined in task.c; was once also the
- * hook Rust's lib.rs called -- the Rust component is gone as of 2026-10-17) */
+ * hook Rust's lib.rs called the Rust component is gone as of ) */
 int kernel_spawn(const char *path);
 
 bool kern_text_ptr(u64 p)
@@ -309,7 +309,7 @@ static void boot_read_cmdline(void)
  * table and its configuration-table array are read AFTER pmm_init() -- by
  * acpi_init() -- so reserve their pages before the allocator builds any
  * free list.
- *
+     *
  * The array pointer lives inside the system table and is readable here only
  * while the boot identity map covers it (0..2 GiB, entry64.S).  Above that,
  * the system table page is reserved and the array is expected to sit in
@@ -468,7 +468,7 @@ void start_kernel(void)
     vfs_init();
 
     ahci_init();
-    /* C51: three outcomes, and they are not two -- a disk that mounted but
+    /* three outcomes, and they are not two -- a disk that mounted but
      * carries no /bin/init is placed at /mnt..., which is neither "we boot
      * from this" nor "there is no disk". */
     if (vfs_try_mount_disk() == 0)
@@ -489,7 +489,7 @@ void start_kernel(void)
     ktest_summary();
 #endif
 
-    /* S1b: bind the raw input streams to the ring3 readers in /mod.
+    /* bind the raw input streams to the ring3 readers in /mod.
      *
      * Placed HERE rather than next to ps2_kbd_init()/ps2_mouse_init() on
      * purpose.  Each channel would otherwise take one of the eight dipc

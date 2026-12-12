@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* C28: the block registry is what diskinfo enumerates, and two things about
+/* the block registry is what diskinfo enumerates, and two things about
  * it were wrong.  Parsed partitions never entered it at all, so a disk with
  * a perfectly good partition table showed exactly one device and none of its
  * contents; and once the fixed table filled, a newcomer was accepted by the
@@ -105,7 +105,7 @@ static void test_a_full_registry_refuses_without_side_effects(void)
     K_EXPECT_EQ(blk_registry_count(), parked >= 1 ? parked : 0);
 }
 
-/* C10: per-device I/O lock + FIFO request queue.  Two structural facts get
+/* per-device I/O lock + FIFO request queue. Two structural facts get
  * pinned here: the lock belongs to EACH device (a single global would put
  * every disk back in one line -- that is what ide_lock/ahci_lock were), and
  * requests execute in arrival order -- a write parked on the queue runs

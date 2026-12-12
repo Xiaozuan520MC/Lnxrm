@@ -1,27 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* ext2 data-block layer: physical block I/O, logical->physical mapping
- * (bmap), block allocation out of the group bitmaps, and truncation.
- *
- * Every byte of I/O goes straight to the device through blk_io_read() and
- * blk_io_write(), one request per whole block (fs->sectors_per_block sectors
- * in a single call -- see ext2_read_data_block for why that granularity is
- * load-bearing).  The write-back cache is reserved for FAT32, whose journal
- * assumes staged sectors; ext2 persists each block before its caller returns,
- * so an ext2 operation has no staged tail to flush and cannot leave a
- * half-applied operation behind on a power-loss-shaped shutdown.
- *
- * Group geometry (proved against mke2fs 1.47.2 images, both 1 KiB and 4 KiB):
- *   group_start(g) = s_first_data_block + g * s_blocks_per_group
- *   block bitmap   = group descriptor bg_block_bitmap (absolute block)
- *   bit index      = blk - group_start(g), bit 0 = group_start
- * The descriptor table lives in the block right after the superblock, i.e.
- * first_data_block + 1 (block 1 at 4 KiB, block 2 at 1 KiB).
- *
- * Allocation never touches a group whose free count is already 0, and the
- * free counters in the descriptor and the superblock are stepped in the same
- * breath as the bitmap bit -- e2fsck -n compares all three and refuses to
- * pass a volume where they disagree. */
+/* ext2 data-block layer: physical block I/O, bmap, block allocation out of
+ * the group bitmaps, and truncation.  Each block is one device request of
+ * fs->sectors_per_block sectors straight through blk_io_read()/write() --
+ * no write-back cache is involved, so nothing is staged past the call.
+ * Bitmap bit, descriptor and superblock free counters step together. */
 #include <ext2.h>
 
 /* Bounds of group `g`: the first block it owns and one past the last one it

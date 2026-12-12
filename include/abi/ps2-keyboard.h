@@ -170,7 +170,7 @@ static inline void lnxrm_kbd_decode_ex(struct lnxrm_kbd_state *st, unsigned char
         st->ext = 1;
         return;
     }
-    /* Pause never travels as an E0 key: set 1 spells it E1 1D 45 E1 9D C5,
+    /* Pause never travels as an E0 key: set 1 spells it E1 1D 45 E1 9D,
      * and the 1D/45 inside are not LEFTCTRL and NUMLOCK.  E1 swallows the
      * two bytes that follow it, for the make half and the break half. */
     if (sc == 0xE1) {

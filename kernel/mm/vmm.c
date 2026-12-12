@@ -2,13 +2,13 @@
 
 /* Virtual memory: master kernel tables (built by entry64.S) + per-process
  * user address spaces under PML4[255].
- *
+                 *
  * Address-space layout:
  *   slot 0   : identity map of low RAM (kernel-only, shared by ALL ASes)
  *   slot 255 : per-process user space  [0x7f8000000000, 0x7fffffffffff]
  *   slot 511 : high-half alias of physical memory (kernel image, heap,
  *              device windows, VGA), shared by all ASes.
- *
+                 *
  * vmm_new_user_aspace() copies every PML4 entry except slot 255, so kernel
  * mappings propagate to all tasks automatically. */
 #include <mm/mm.h>
@@ -52,7 +52,7 @@ static u64 ensure_table(u64 *parent, u64 idx, u64 extra_flags)
 {
     if (parent[idx] & PG_P) return parent[idx] & ~0xfffUL;
     u64 t = pmm_alloc();
-    if (!t) return 0; /* T-004: out of frames is the caller's problem, not fatal */
+    if (!t) return 0; /* out of frames is the caller's problem, not fatal */
     memset(ptable_ptr(t), 0, PAGE_SIZE);
     parent[idx] = t | PG_P | PG_W | extra_flags;
     return t;
@@ -131,9 +131,8 @@ u64 vmm_translate_in(u64 root, u64 va)
     /* No "inside the high window, so phys = va - ALIAS_BASE" shortcut: that
      * window is not a 1:1 image of physical memory.  KHEAP_VMA maps the heap
      * (phys heap_phys, not 512 MiB), VGA_VMA/DEV_VMA/FB_VMA map page tables
-     * of their own, and the old `ALIAS_BASE + 0x100000000UL` bound had
-     * wrapped u64 down to 0x80000000, so the shortcut never fired and every
-     * caller had always been served by the real walk below.  Walking the PTE
+     * of their own, so the shortcut would be wrong for every window.
+     * Walking the PTE
      * is correct for every window and answers 0 for unmapped addresses. */
     u64 *pte;
     u64 big_buf;
@@ -214,14 +213,14 @@ bool vmm_is_user_range(u64 lo, u64 hi)
  * range mapped into a fresh 2 MiB region would leave its PD and PT behind
  * forever -- two frames per region that munmap would otherwise strand
  * (and that a ktest "everything back where it was" case rightly fails on).
- *
+                 *
  * Levels unwind bottom-up while each is all-zero: PT -> PD -> PDPT, and
  * the PDPT's death clears the PML4 slot -- ONLY that slot: PML4[0] and
  * [511] are the kernel's identity map and high-half alias, shared by
  * every address space.  Nothing is reclaimed while ANY present entry
  * remains at that level, so a sibling page two megabytes away keeps its
  * tables alive.
- *
+                 *
  * The final invlpg matters: the CPU caches intermediate entries too
  * (paging-structure caches), and a freed PT frame may already be another
  * table by the time the next walk happens. */
@@ -262,7 +261,7 @@ void vmm_switch_to(u64 root)
 u64 vmm_new_user_aspace(void)
 {
     u64 root = pmm_alloc();
-    if (!root) return 0; /* T-004: fork/exec must fail, not stop the machine */
+    if (!root) return 0; /* fork/exec must fail, not stop the machine */
     memset(ptable_ptr(root), 0, PAGE_SIZE);
     for (int i = 0; i < 512; i++)
         if (i != USER_SLOT) ptable_ptr(root)[i] = ptable_ptr(pml4_phys)[i];
@@ -299,26 +298,26 @@ void vmm_destroy_user_aspace(u64 root)
 extern void load_cr3(u64);
 
 /* ---- W^X for the kernel image (GAP 3.4) -------------------------------
- *
+                 *
  * entry64.S maps the low GiB twice -- identity (PD_M) and high-half alias
  * (PD_HI) -- as 2 MiB pages of P|W with no NX anywhere, so kernel text was
  * writable AND executable: one stray store into .text was a code-injection
  * point, and every byte after it was runnable.  EFER.NXE and CR0.WP are
  * already on (entry64.S), so the hardware can enforce the split; what was
  * missing was a page table that asked for it.
- *
+                 *
  * This carves the page-directory slots the image occupies into 4 KiB pages
  * and gives each one the policy of the segment it holds:
- *
+                 *
  *     text      PG_P              (read+execute, no write)
  *     .rodata   PG_P | PG_NX      (read only)
  *     the rest  PG_P | PG_W|PG_NX (data/.init_array/.ktest/
  *                                  .trampoline/.bss: writable, no execute)
- *
+                 *
  * ...in BOTH mappings.  Fixing one alias and leaving the other alone would
  * keep the whole hole open from the other direction: writes go through
  * whichever alias a pointer happens to use.
- *
+                 *
  * The boundaries come from arch/kernel.ld (__text_end/__rodata_end, each
  * aligned to a page), so no page ever has to straddle two segments.  The
  * loop still defends against that case -- an overlapping page takes the
@@ -659,15 +658,15 @@ fail:
     return LNXRM_EFAIL;
 }
 
-/* T-032: count the user pages really mapped under `root`.
- *
+/* count the user pages really mapped under `root`.
+                 *
  * This is the number the memory account is refreshed from (exec, fork,
  * brk) and therefore the number ps prints.  Counting leaf entries instead
  * of adding up what each mapping site claims means a page can never be
  * forgotten: a shared image page mapped twice still counts once, because
  * there is one leaf entry for one VA, and a mapping site that nobody
  * remembered to instrument still shows up on the next refresh.
- *
+                 *
  * User space hangs off one PML4 slot (USER_SLOT), and every leaf in it is
  * a 4 KiB page -- vmm_map_user never builds a huge page -- so a present
  * entry at PD level is a table to descend, not 512 pages to count. */

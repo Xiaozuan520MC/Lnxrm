@@ -1,23 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* T-MMAP: anonymous mmap/munmap/mprotect, the demand pager behind them, the
- * copy-on-write fork that rests on the order-0 reference counts, and the
- * stack guard that keeps an overflow out of the mmap window.
- *
- * Everything runs against the idle task's address space (the master PML4,
- * which is `current` at KTEST_LATE) through the SAME code user space
- * reaches: mmap/munmap/mprotect via syscall_probe() -> the real dispatch
- * table, page-in, COW-break and stack growth via page_fault_try_fix() with
- * a caller-built #PF frame (the same entry isr_common() takes), fork via
- * dup_user_aspace() -- no test-only shortcuts into the internals.
- *
- * Invariant every case restores before its last check: current->vmas
- * back to NULL, vmm_count_user_pages() and pmm_free_bytes() back to the
- * values the case started with.  The COW case additionally snapshots
- * every present user leaf, because dup_user_aspace converts ALL of them
- * (not just the ones this case created) and a leaked conversion would
- * leave ring-0 writes to those pages faulting with no fixup below.  The
- * guard case lends idle a ustack_lo (it has none) and puts it back. */
+/* T-MMAP: anonymous mmap/munmap/mprotect, demand paging, COW fork and the
+ * stack guard, all through the real paths user space reaches.  Every case
+ * restores current->vmas == NULL and the page/free counters; the COW case
+ * also snapshots every present user leaf, since dup_user_aspace converts ALL
+ * of them, and the guard case lends idle a ustack_lo then puts it back. */
 #include <sys/ktest.h>
 #include <console.h>
 #include <mm/mm.h>
@@ -101,7 +88,7 @@ static void test_mmap_syscall_dispatch(void)
 KTEST("mmap", KTEST_LATE, test_mmap_syscall_dispatch);
 
 /* ================= MAP_FIXED ================= */
-/* S3: a loader maps a shared object's segments at their link-time offsets
+/* a loader maps a shared object's segments at their link-time offsets
  * from a base it chose, so addr has to become a demand.  Two properties
  * matter to it and are asserted here: an address that is free is honoured
  * exactly, and one that is not is REFUSED -- never mapped over, never
@@ -584,9 +571,9 @@ KTEST("mmap", KTEST_LATE, test_mprotect_sharing);
  *
  * The fixers read the x86 error code and every refusal must cost nothing.
  * The case that matters: an instruction fetch (P|I -- present, no write
- * bit) into a writable NX page used to look like "the COW break already
- * landed", got CLAIMED, changed nothing, and iretq retried the same
- * instruction into the same #PF: a wild jump hung the process forever
+ * bit) into a writable NX page must NOT read as "the COW break already
+ * landed" and be CLAIMED: that changes nothing, iretq retries the same
+ * instruction into the same #PF, and a wild jump hangs the process forever
  * instead of handing it SIGSEGV.  NXE is on (arch/setup.asm), so that
  * path is live for every stack, heap and mmap'd data page. */
 static void test_fault_kinds(void)
@@ -650,8 +637,9 @@ KTEST("mmap", KTEST_LATE, test_fault_kinds);
  * what Linux's copy_to_user does implicitly: take the #PF.  Otherwise
  * read() into an untouched mmap buffer answers -EFAULT and anonymous mmap
  * is usable only after the program has poked every page itself.  The
- * fixers keep every rule, so what the gate used to refuse it still
- * refuses -- it just no longer refuses a page that was merely lazy. */
+ * fixers keep every rule: a genuinely bad pointer is still refused, and
+ * the one thing the gate no longer refuses is a page that was merely
+ * lazy. */
 static void test_copy_gates_fault_in(void)
 {
     K_ASSERT(current->vmas == NULL);

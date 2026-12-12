@@ -2,7 +2,7 @@
 
 /* uart.c: 16550 UART driver (COM1) -- the kernel's primary console.
  *
- * Pure C (ported from rust/uart.rs 2026-10-17): same register programming,
+ * Pure C (ported from rust/uart.rs ): same register programming,
  * same pre-init gating, same ISA-post settle read after every byte.  The four
  * lnxrm_uart_* entry points below are the entire ABI -- print.c / isr.c /
  * vfs.c / main.c declare them locally and call them exactly as before.

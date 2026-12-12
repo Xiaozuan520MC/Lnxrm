@@ -1,32 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* What the ext2 driver must leave on disk, driven through its own entry
- * points the way t_fatfile.c drives the FAT32 ones: the four S2 capabilities
- * (read a block, write a block, read a file, write a file) plus the directory
- * and rename semantics that decide whether the volume still checks out after
- * the kernel has been used -- e2fsck is the judge of every number asserted
- * here, so the link counts, free counts and directory shapes below are the
- * ones it derives from the tree.
- *
- * Every case forges its own volume (kblk_forge_ext2(): 192 blocks over three
- * groups, 192 inodes) and mounts it with ext2_mount(), so the cases never
- * touch the root filesystem and a failed run cannot leave files behind for
- * the one behind it.  That makes teardown part of every case: fs_ops has no
- * unmount hook, so env_close() frees the mount, its group descriptors and --
- * the half that is easy to forget -- the block cache's copy of the volume.  A
- * purge that did not run would leave sectors keyed by a device pointer the
- * next forge is likely to reuse, and the next case would read this one's
- * bytes as its own.
- *
- * Locking: the fs_ops callbacks take ext2_fs_lock for themselves; the raw
- * entry points (ext2_*_inode, ext2_block_alloc, ext2_bmap, ext2_sync_space)
- * do not, so the helpers below wrap them in EXT2_ENTER()/EXT2_LEAVE().
- *
- * Cases do not K_ASSERT once the volume is open: an early `return` would leak
- * the 768 KiB backing store, and the heap is at its most carved up when the
- * late stage runs.  They record with K_EXPECT and, where a failure would make
- * the next line meaningless, jump to `done:` -- which is also where the
- * buffers go. */
+/* ext2 on-disk behaviour via the driver's own entry points: each case forges
+ * its own volume (kblk_forge_ext2(): 192 blocks, 192 inodes), mounts it with
+ * ext2_mount(), and must purge the block cache in env_close() before freeing
+ * or the next forge reads this case's bytes.  Raw ext2_* entry points take no
+ * lock: use EXT2_ENTER()/EXT2_LEAVE().  Once mounted, K_EXPECT + `done:` only. */
 #include <sys/ktest.h>
 #include <console.h>
 #include <string.h>

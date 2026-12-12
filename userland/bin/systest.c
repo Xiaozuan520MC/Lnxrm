@@ -45,10 +45,10 @@ static void say(const char *tag, long v)
     xputs("\n");
 }
 
-/* T-032: what the kernel says `pid`'s user space costs, in KiB -- the
+/* what the kernel says `pid`'s user space costs, in KiB -- the
  * answer to "who owns the RAM".  `peak_kib` and `state` are optional
  * out-parameters (-1 when the task is not in the table).  Only root may
- * call kps (T-031), so every user of this helper runs as root. */
+ * call kps, so every user of this helper runs as root. */
 static long ps_mem_kib(long pid, long *peak_kib, int *state)
 {
     struct lnxrm_ps_entry p[32];
@@ -65,7 +65,7 @@ static long ps_mem_kib(long pid, long *peak_kib, int *state)
     return -1;
 }
 
-/* T-094: a sink that keeps stack frames "real" (written and read across the
+/* a sink that keeps stack frames "real" (written and read across the
  * recursive call) so the compiler can neither elide the frames nor turn the
  * recursion into a loop -- either would defeat the point of the test. */
 static volatile unsigned char ustack_sink;
@@ -86,7 +86,6 @@ static long ustack_recurse(int depth, volatile unsigned char *sentinel)
     ustack_sink = frame[199]; /* ... and after it: not a tail call */
     return child;
 }
-
 
 /* ---- 15 uname ---- */
 static void t_uname(void)
@@ -116,7 +115,7 @@ static void t_pids(void)
     say("getppid.gt0", ppid > 0);
 }
 
-/* ---- hello demo (merged from the former /bin/hello) ----
+/* ---- hello demo ----
  * Fork + sleep + exit-status + brk growth, with the results printed as
  * tags so the out-of-tree checker sees them like any other test. */
 static void t_hello(void)
@@ -251,17 +250,17 @@ static void t_sleep_full(void)
     say("sleep.full.nsec", (long)rem.tv_nsec);
 }
 
-/* ---- 14 kill: existence probe + T-031 checkpoints ---- */
+/* 14 kill: existence probe + checkpoints */
 static void t_kill(void)
 {
     say("kill.self.0", kkill(kgetpid(), 0));
     say("kill.9999.0", kkill(9999, 0));          /* -3 ESRCH */
     say("kill.badsig", kkill(kgetpid(), 99));    /* -22 EINVAL */
-    /* T-031: pid 1 sits under kxld protection -- even root gets
+    /* pid 1 sits under kxld protection -- even root gets
      * EACCES (-13), for a real signal and for the probe alike. */
     say("kill.init.term", kkill(1, SIGTERM));    /* -13 */
     say("kill.init.0", kkill(1, 0));             /* -13 */
-    /* T-031 control: the gate must still deliver to a same-uid
+    /* control: the gate must still deliver to a same-uid
      * target.  Without this, "pid 1 refused" could equally mean
      * kill is simply broken -- "can kill" has to be proven too. */
     {
@@ -397,7 +396,7 @@ static void t_ps(void)
     struct lnxrm_ps_entry procs[16];
     long n = kps(procs, 16);
     say("ps.count", n);
-    /* T-030: idle must report the kxld tier (2), init (pid 1) root
+    /* idle must report the kxld tier (2), init (pid 1) root
      * (1) with uid 0 -- ps carries kind + uid up from the kernel. */
     {
         long idle_kind = -1, init_kind = -1, init_uid = -1;
@@ -469,13 +468,13 @@ static void t_dir_ops(void)
     say("create.st_f", fd);
     say("close.st_f", kclose(fd));
     say("rename", krename("/st_f", "/st_g"));         /* 0 */
-    say("rename.missing", krename("/st_no", "/st_h"));/* -2 ENOENT */
+    say("rename.missing", krename("/st_no", "/st_h")); /* -2 ENOENT */
     say("rmdir.onfile", krmdir("/st_g"));             /* -20 ENOTDIR */
     say("unlink.file", kunlink("/st_g"));             /* 0 */
     say("unlink.missing", kunlink("/st_g"));          /* -2 ENOENT */
 }
 
-/* ---- C46: an overlong path is refused, never truncated ----
+/* an overlong path is refused, never truncated
  * abs_path() normalises a relative path into a 128-byte scratch
  * buffer.  Dropping the overflow instead of refusing it would make the
  * kernel look up a *different* file than the one named.  The relative
@@ -504,7 +503,7 @@ static void t_path_limits(void)
     say("path.rel.rmdir", krmdir("st_rel"));                   /* 0 */
 }
 
-/* ---- T-033: one surface, one owner ----
+/* one surface, one owner
  * CAP_FB answers "may this process draw at all"; it cannot answer
  * "which of two privileged processes is talking to the screen".
  * That is the owner gate, and it is checked here FIRST -- before
@@ -581,7 +580,7 @@ static void t_fb_draw(void)
     say("fb.badptr", kfb_info(fb_fd, (struct lnxrm_fb_info *)0x10)); /* -14 EFAULT */
 }
 
-/* ---- T-031 checkpoints: the capability gates, seen from below ----
+/* checkpoints: the capability gates, seen from below
  * Everything above ran as root, which proves nothing about a gate:
  * cred_capable() short-circuits on kind >= CRED_ROOT, so root holds
  * every capability by construction.  A forked child drops to the
@@ -774,7 +773,7 @@ static void t_sigsegv(void)
     say("segv.status", st); /* must be -SIGSEGV */
 }
 
-/* ---- T-004: brk to the point of failure, then give it all back ----
+/* brk to the point of failure, then give it all back
  * Growing the heap must stop at ENOMEM and unwind everything it had
  * already mapped (brk_cur never moved, so a later shrink would not
  * find those pages), and the kernel must still work afterwards.  The
@@ -814,7 +813,7 @@ static void t_brk_oom(void)
     }
 }
 
-/* ---- T-032: brk quota + per-task memory accounting ----
+/* brk quota + per-task memory accounting
  * Four claims, one per acceptance item on the card:
  *   (a) ps reports exactly the pages brk maps -- 8 MiB in is 8192 KiB
  *       out, and the number returns to where it started on a shrink;
@@ -836,7 +835,7 @@ static void t_brk_quota(void)
     long base = kbrk(0);
 
     say("mem.kib.base", m0); /* image + stack + restorer, nothing else */
-    /* the T-004 block just drained the buddy and gave it all back: a
+    /* the block just drained the buddy and gave it all back: a
      * peak that tracked it must still be showing ~200 MiB */
     say("mem.peak.kib", peak);
 
@@ -907,7 +906,7 @@ static void t_brk_quota(void)
     }
 }
 
-/* ---- lazy user stack growth (T-094) ----
+/* ---- lazy user stack growth ----
  * The kernel maps only 16 KiB of stack at exec.  Fork a child that
  * recurses with ~200-byte frames deep enough to need ~110 KiB: without
  * lazy growth the child would #PF (not-present below the stack) and die
@@ -927,7 +926,7 @@ static void t_stack_grow(void)
     say("ustack.status", st); /* 0 = deep recursion survived */
 }
 
-/* ---- C27: sync hands every cached dirty sector to the device ----
+/* sync hands every cached dirty sector to the device
  * The kernel-side ktest proves bytes land (direct device read); here
  * the userland door itself must answer 0 and leave the volume
  * useful: a staged write, then sync, then the data reads back. */
@@ -1056,7 +1055,7 @@ static void t_input(void)
  * same address protected afterwards must answer ENOMEM rather than
  * quietly succeed over nothing.  The flip is the owner gate's happy
  * path: this pid already holds the surface, so it must land. */
-/* ---- /dev/ps2-kbd, /dev/ps2-mouse: broker contract (S4.3) ----
+/* ---- /dev/ps2-kbd, /dev/ps2-mouse: broker contract ----
  *
  * open() claims the role (masking its IRQ), close() releases it, read/write
  * move one controller byte, and CMD/IRQ are ioctls.  Two environments, one
@@ -1502,7 +1501,7 @@ static void t_links(void)
     krmdir("/m3_d");
 }
 
-/* ---- arch_prctl(56): the TLS door (S3.4) ----
+/* ---- arch_prctl(56): the TLS door ----
  *
  * Three separate claims, each with its own way of being wrong:
  *   round trip  -- what SET installs is what GET reads back, off two
@@ -1696,7 +1695,7 @@ int main(int argc, char **argv)
     t_pipe();
     t_links();
 
-    /* S3.4 runs LAST on purpose: it sleeps and forks, both of which come
+    /* the TLS case runs LAST on purpose: it sleeps and forks, both of which come
      * back through switch_to(), and it must hand the bases back to 0 so the
      * shell's own later calls see the same state they would have seen
      * without this test.  The verdict goes into systest.done itself: smoke

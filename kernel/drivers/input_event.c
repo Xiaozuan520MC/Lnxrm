@@ -1,24 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* input_event.c: the unified input event queue, syscalls 39-40.
- *
- * One 63-slot stream over every producer -- the keyboard decode path and
- * the PS/2 aux packet tail -- so a compositor pops input_pop (39) instead
- * of touching per-device rings.  The existing rings (console inbuf for the
- * shell, msring for mouse_get) stay and are fed by the same code: this
- * queue is an overlay consumer, not a rerouting.
- *
- * Producers: kbd_process_sc emits one KEY (decoded character +
- * shift/caps recipe) then one KEYCODE (lnxrm_keys.h number, 0/1/2 state,
- * full modifier set) per byte that names a key; kbd_inject 35 types console
- * bytes only.  ms_feed_byte turns one packet into at most BTN, REL, WHEEL,
- * and only when something actually changed.
- *
- * Overruns drop the NEW event and count it in dropped.  Everything is
- * non-blocking: pop answers -1 (EAGAIN) and push never sleeps.  Blocking
- * consumers park on the queue's private wait list under evq_lock; a push
- * evicts one waiter and wakes it AFTER dropping the lock, so runq_lock is
- * never nested inside evq_lock.  Serial RX is console-only for now. */
+/* input_event.c: the unified input event queue, syscalls 39-40.  One
+ * 63-slot stream over every producer (keyboard decode, PS/2 aux tail);
+ * an overrun drops the NEW event and counts it in dropped.  Non-blocking:
+ * pop answers -1 (EAGAIN), push never sleeps.  Waiters park under evq_lock
+ * and are woken after it is dropped -- runq_lock is never nested in it. */
 #include <types.h>
 #include <sys/spinlock.h>
 #include <sys/input.h>

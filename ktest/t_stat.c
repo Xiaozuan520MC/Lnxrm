@@ -1,32 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* stat(45) and gettimeofday(46) -- the two calls that landed 2026-11-11.
- *
- * stat is the first door into a file's metadata that hands out no
- * descriptor, so the claims worth pinning are the ones an open-then-fstat
- * sequence could not make: that it answers WITHOUT touching the volume
- * (a missing path stays missing -- no O_CREAT creeping in from the open
- * path it shares), that the size it reports is the size the filesystem has
- * right now rather than the one some earlier lookup snapshotted, and that
- * the identity numbers match what getdent already reports for the same
- * record.  Two layers are checked separately on purpose: vfs_stat_path()
- * with kernel strings for the filesystem semantics, and syscall_probe()
- * through user pages for the dispatcher's half -- the string gate and the
- * copy-out gate, which are the parts a direct call would skip.
- *
- * gettimeofday is checked as a CLOCK first and a syscall second: the
- * calendar conversion has known answers a self-test can assert exactly
- * (1970-01-01 is day 0), the returned instant must be a plausible date and
- * must never go backwards across two calls, and the timezone half must
- * come back zeroed -- this kernel keeps no DST rule and says so rather
- * than inventing one.  The log line at the end prints the instant as
- * UTC, which is how a human confirms at a glance that the guest's clock
- * agrees with the host's.
- *
- * Deliberately NOT probed here: writing the clock (there is no setter --
- * the CMOS is the authority and nothing in this kernel changes it), and
- * any path that would need a second mounted volume (that lives in
- * t_vfs.c's mount suite, which owns the fixture). */
+/* stat(45) and gettimeofday(46).  stat is checked at two layers:
+ * vfs_stat_path() for filesystem semantics, syscall_probe() for the
+ * dispatcher's string and copy-out gates; it must answer without touching the
+ * volume (a missing path stays missing) and report a live size.  gettimeofday
+ * must be plausible, never go backwards, and zero the timezone half. */
 #include <sys/ktest.h>
 #include <console.h>
 #include <mm/mm.h>

@@ -14,14 +14,14 @@
 #include <sys/spinlock.h>
 extern void *fat_priv;          /* the volume fat_*_impl with no mount argument
                                 * acts on: the one mounted at "/", else the
-                                * first mounted (C51 -- never overwritten) */
+                                * first mounted ( never overwritten) */
 extern struct fs_ops fat32_ops; /* defined in fat32.c */
 
 /* Global FAT32 lock: serialises cluster allocation, directory scans and FAT
  * updates across CPUs -- otherwise two CPUs can allocate the same free cluster
  * (cross-linking).  Lock order: fat -> cache -> driver.
  *
- * C7 (2026-11-13): taken with spin_lock_irqon, i.e. WITHOUT touching
+ * taken with spin_lock_irqon, i.e. WITHOUT touching
  * interrupt state -- the one lock here that may be.  Safe because only the
  * mutating fs_ops wrappers in fat32.c take it (no IRQ handler, tick or
  * panic() does), nothing between FAT_ENTER and FAT_LEAVE can raise a #PF
@@ -31,7 +31,7 @@ extern struct fs_ops fat32_ops; /* defined in fat32.c */
  * moment a caller runs with interrupts on (GAP §3), where irqsave would stop
  * this CPU's tick for the length of every FS operation.
  *
- * C7 余项 (2026-12-04): the pure-read wrappers (lookup/getdent/read/size/
+ * the pure-read wrappers lookup/getdent/read/size/
  * freespace/close_node) no longer take this lock at all -- they touch no
  * shared RAM state it protects, and the journal consult is seqlocked -- so a
  * device transfer on a read path runs with the FS lock free.  The lock now
@@ -49,7 +49,7 @@ static inline char ascii_toupper(char c)
 static inline char ascii_tolower(char c)
 { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 
-/* ---------------- crash-consistency journal (fat32_journal.c) ----------
+    /* ---------------- crash-consistency journal (fat32_journal.c) ----------
  * One record = the after-image of a single metadata sector plus the LBA it
  * belongs at, buffered in RAM while a transaction is open, written to the log
  * before any home location is touched, replayed on mount after a crash.
@@ -103,7 +103,7 @@ int fat_journal_commit(struct fat_mount *m);
 int fat_journal_add(struct fat_mount *m, u64 lba, const void *buf);
 /* Serve a read from the open transaction's buffer, if it holds `lba`.
  * Returns true when it filled `buf`.  Called by fat_read_sector().
- * C7: pure-read callbacks run without fat_fs_lock, so this consultation is a
+ * pure-read callbacks run without fat_fs_lock, so this consultation is a
  * seqlock read against tx_seq -- a writer mid-update makes it answer false,
  * and the caller reads the stable cache/disk copy instead of a torn
  * after-image.  A mutating caller (which owns the lock) always sees its own
@@ -123,7 +123,7 @@ struct fat_mount {
     u32 max_cluster;
     /* Cached FAT table as an array of PAGE_SIZE frames, not one contiguous
      * buffer: a real volume's FAT is proportional to its size (8 MiB for a
-     * 16 GiB partition), so a single kmalloc(fat_bytes) used to fail silently
+     * 16 GiB partition), so a single kmalloc(fat_bytes) would fail silently
      * above ~4 MiB of table.  Paging removes the ceiling -- fat_npages frames,
      * each pmm_alloc()ed.  A FAT entry (4 B) and a sector (512..4096 B) both
      * divide PAGE_SIZE, so neither ever straddles a frame: the lookup below is
@@ -135,7 +135,7 @@ struct fat_mount {
     u8 dirent_stamp; /* advances once per created record: the creation
                       * tenth-of-second crttenth field gets this value, so
                       * two incarnations of the same name never share their
-                      * identity stamp (the guard behind C21) */
+                      * identity stamp (the guard behind ) */
 
     /* --- crash-consistency journal (fat32_journal.c) -------------------
      * A metadata-only redo log in the reserved sectors mkfs leaves unused
@@ -152,12 +152,12 @@ struct fat_mount {
 
     /* open transaction state.  Guarded by fat_fs_lock like everything else,
      * EXCEPT the seqlock below: read-only callbacks consult it without the
-     * FS lock (C7). */
+     * FS lock. */
     bool tx_open;
     u32 tx_nrec;                 /* records buffered so far */
     struct jrn_rec *tx_rec;      /* heap array of after-images, tx_cap slots */
     u32 tx_cap;                  /* allocated slots in tx_rec */
-    /* C7 seqlock around every change to tx_open/tx_nrec/tx_rec: even = the
+    /* seqlock around every change to tx_open/tx_nrec/tx_rec: even = the
      * three fields are stable, odd = a mutation is mid-update.  Only the
      * holder of fat_fs_lock ever writes it, so there is at most one writer;
      * readers (fat_journal_read) retry with the stable copy when they lose. */
@@ -192,7 +192,7 @@ struct fat_dirent {
 #define ENT_END      0x00 /* scanners stop here; claims may take the slot */
 #define ENT_E5       0xE5 /* deleted: scanners skip it, claims may reuse  */
 
-/* Sector I/O through the write-back cache.  Contract (T-005): returns 0 or
+/* Sector I/O through the write-back cache. Contract: returns 0 or
  * LNXRM_EIO, never a driver-specific code -- callers propagate the value
  * unchanged, so "the disk refused" reaches user space as EIO rather than as
  * EOF, "not found" or success.  Every result must be checked: an unchecked
@@ -300,7 +300,7 @@ static inline int cluster_is_eoc(u32 c)
  * budget can only be a cyclic or hostile FAT -- never a valid file. */
 #define FAT_CHAIN_MAX_STEPS 0x800010u /* 8,388,624 */
 
-/* C16: longest chain one volume can legally hold, capped by
+/* longest chain one volume can legally hold, capped by
  * FAT_CHAIN_MAX_STEPS.  A write demand beyond fat_chain_cap_bytes() is refused
  * before any allocation -- never wrapped through u32, never booked into the
  * whole free pool. */
@@ -400,13 +400,13 @@ typedef int (*dirent_cb)(const char *name, const struct fat_dirent *e, u32 dircl
 struct find_ctx {
     const char *want;
     struct fat_dirent found;
-    u32 dirclus, off; /* where the match physically sits (C21 write-back) */
+    u32 dirclus, off; /* where the match physically sits */
 };
 struct resolve {
     u32 dir_cluster; /* parent's cluster */
     u32 ent_clus, ent_off; /* where the 8.3 record physically sits:
                             * the containing cluster and the byte offset
-                            * inside it.  C21: write-back addresses this
+                            * inside it.: write-back addresses this
                             * position directly -- never a name scan that
                             * two files sharing one 8.3 alias can both win */
     char name[56];
@@ -421,12 +421,12 @@ static inline u64 fat_ino(u32 dirclus, u32 off)
 { return ((u64)dirclus << 32) | off; }
 
 /* Walk a directory chain, calling `cb` per live entry.
- * T-005: 1 when a callback stopped the walk (matched), 0 when the directory
+ * 1 when a callback stopped the walk (matched), 0 when the directory
  * was walked to its end, negative when a sector could not be read.  A failed
  * read is never folded into "0 = not found": the caller would answer
  * ENOENT/empty for data it never got to see. */
 int fat_scan_dir(struct fat_mount *m, u32 dirclus, dirent_cb cb, void *ctx);
-/* C30: same walk started at the getdent cursor `resume` -- (cluster << 32) |
+/* same walk started at the getdent cursor `resume` -- (cluster << 32) |
  * offset of the next record to examine.  All-ones or garbage answers "ended";
  * clusters before the cursor cost no device read.  Readdir path only; name
  * lookup keeps calling fat_scan_dir(). */
@@ -441,7 +441,7 @@ int fat_scan_find_cb(const char *name, const struct fat_dirent *e, u32 dirclus, 
 int fat_resolve_path(struct fat_mount *m, const char *path, struct resolve *r);
 /* One readdir step: 1 = `d` filled, 0 = no more entries, negative = the
  * directory could not be read.  fs_ops->getdent hands that shape straight to
- * dir_getdent(), which must tell "finished" from "failed" (T-005). */
+ * dir_getdent(), which must tell "finished" from "failed". */
 int fat_dir_iter(struct dir_iter *it, struct dirent_out *d);
 int fat32_getdent_impl(void *mnt, void *dirnode, u64 *cookie, struct dirent_out *d);
 

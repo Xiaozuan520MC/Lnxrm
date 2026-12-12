@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* T-090/T-094/T-MMAP: page-fault dispatch -- demand paging, lazy stack
- * growth and copy-on-write in one seam.  isr_common() used to treat every #PF
- * as fatal, which made a deepening user stack lethal (sys_execve maps only
- * 16 KiB of stack); the dispatch order lives in page_fault_try_fix(). */
+/* /T-MMAP: page-fault dispatch demand paging, lazy stack
+ * growth and copy-on-write in one seam.  sys_execve maps only 16 KiB of
+ * stack, so a deepening user stack must be handled here rather than being
+ * lethal; the dispatch order lives in page_fault_try_fix(). */
 #include <sys/sched.h>
 #include <mm/mm.h>
 #include <mm/vma.h>

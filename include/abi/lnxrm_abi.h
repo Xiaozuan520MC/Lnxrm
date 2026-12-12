@@ -207,12 +207,7 @@ enum {
  * [1, LNXRM_NR_SIGNALS) has a name, so a number the kernel accepts is
  * always a number somebody can spell -- there is no anonymous band.
  *
- * History: this table used to mirror Linux's 1..28 numbering with 15
- * entries nothing in this tree gave a name to or any behaviour (SIGHUP,
- * TRAP, USR2, PIPE, ALRM, STKFLT, TSTP, TTIN, TTOU, URG, XCPU, XFSZ,
- * VTALRM, PROF, WINCH).  Those were dropped and the survivors compacted
- * (2026-11-07), the same treatment the syscall table got for its three
- * retired calls.  Like that table: append only from here -- renumbering
+ * Append only from here -- renumbering
  * would silently retarget every `kill(pid, N)` in a built binary. */
 #define LNXRM_SIGINT  1
 #define LNXRM_SIGQUIT 2
@@ -390,7 +385,7 @@ LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_str) == 24, "fb_str ABI");
 
 /* ioctl(70) request codes for the /dev/fb0 character device.  The device
  * owns its whole command space (the dispatcher interprets neither scalar),
- * so these six are the surface calls the old SYS_fb_* numbers spelled: a
+ * so these six are the drawing surface: a
  * program opens /dev/fb0 once -- CAP_FB is checked there -- and then draws
  * through the descriptor.  Arguments:
  *   INFO  -> struct lnxrm_fb_info *   (kernel fills, draws nothing)
@@ -406,7 +401,7 @@ LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_str) == 24, "fb_str ABI");
 #define LNXRM_FBIO_PUTS  0xFB04
 #define LNXRM_FBIO_FLIP  0xFB05
 
-/* Step4 input-stack device requests.  Each /dev character device owns its
+/* input-stack device requests. Each /dev character device owns its
  * own command space exactly like /dev/fb0, and every multi-field request
  * passes a user pointer in `arg`.
  *
@@ -579,7 +574,7 @@ enum lnxrm_task_state {
     LNXRM_TS_STOPPED
 };
 
-/* Task privilege tier (T-030), ordered by power: user < root < kxld.
+/* Task privilege tier, ordered by power: user < root < kxld.
  * The kernel's enum cred_kind aliases these values one for one. */
 enum lnxrm_cred_kind {
     LNXRM_CRED_USER = 0,
@@ -593,9 +588,9 @@ struct lnxrm_ps_entry {
     int32_t cpu;   /* -1 when the task is not running anywhere */
     int32_t state; /* enum lnxrm_task_state */
     char name[24]; /* >= TASK_NAME_LEN, or ps truncates what exec stored */
-    int32_t kind; /* enum lnxrm_cred_kind (T-030) */
+    int32_t kind; /* enum lnxrm_cred_kind */
     int32_t uid;
-    /* T-032: what the task's user space costs right now, and the largest
+    /* what the task's user space costs right now, and the largest
      * it has ever been -- both in KiB of 4 KiB pages the kernel mapped
      * for that task.  `mem_kib` answers "who owns the RAM"; the pair
      * answers "who ballooned and shrank again".  0/0 means the task owns

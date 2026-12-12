@@ -17,7 +17,7 @@ void console_putc(char c); /* dual: VGA + COM1 */
 void console_out_lock(u64 *flags);
 void console_out_unlock(u64 flags);
 
-/* Lock-free print path (T-002).  Formats and emits via console_putc WITHOUT
+/* Lock-free print path. Formats and emits via console_putc WITHOUT
  * taking print_lock, so it works from a context that already holds the lock
  * -- a nested kprintf would deadlock.  panic() uses this (its message goes
  * through the same path at LOG_ERR); the ktest case
@@ -40,7 +40,7 @@ void panic(const char *fmt, ...) __attribute__((noreturn));
  * panic() prints the result as part of its post-mortem. */
 int backtrace(uptr *frames, int max);
 
-/* ---- assertion infrastructure (T-010, live in kernel/core/selftest.c) ----
+/* ---- assertion infrastructure ----
  * Three macros, one set of counters, one machine-readable verdict:
  *
  *   ASSERT(cond, fmt, ...)  a check the kernel must pass; a hit that fails

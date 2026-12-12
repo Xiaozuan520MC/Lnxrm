@@ -15,9 +15,8 @@ Usage:
   bzimage.py patch-setup <setup.bin> [target]
   bzimage.py patch <bzImage> <payload_off> [efi_handover_addr]
 
-They used to be check_decompress.py / patch_setup_jmp.py / patch_bzimage.py;
-keeping them in one file makes the order explicit and gives the host tests
-(the first phase of `make smoke`) one script to drive.
+All three live in one file, which makes the order explicit and gives the host
+tests (the first phase of `make smoke`) one script to drive.
 
 Boot protocol facts `patch` fills (Documentation/arch/x86/boot.rst):
 
@@ -46,7 +45,7 @@ import sys
 
 PROG = os.path.basename(sys.argv[0]) or "bzimage.py"
 
-# --- check: S3.5 decompression memory budget ------------------------------
+# --- check: decompression memory budget -----------------------------------
 # arch/decompress_head.S fixes three run-time zones (all identity-mapped):
 #   0x100000  inflate output   -- the kernel is decompressed here
 #   0x200000  inflate code     -- copied there and executed while the output

@@ -50,10 +50,10 @@ enum task_state {
     T_STOPPED,
 };
 
-/* 16 used to be enough for /bin/lsh and nothing else: /mod/keyboard.km is
- * 16 characters, so it landed in ps as "/mod/keyboard.k" -- a silent
- * truncation, not an error.  24 keeps the longest path this image can
- * carry (/mod/<8>.km + NUL = 17) whole, and the 2026-11-19 PS/2 rename
+/* 24 keeps the longest path this image can carry (mod/<8>.km + NUL = 17)
+ * whole with no silent truncation -- /mod/keyboard.km is exactly 16
+ * characters and would land in ps as "/mod/keyboard.k" in a 16-byte name --
+ * and the PS/2 rename
  * still fits: /mod/ps2-keyboard.km is 20 characters, 21 with NUL.
  * struct lnxrm_ps_entry.name must be at least as wide or the kernel
  * would truncate again on the way out. */
@@ -61,7 +61,7 @@ enum task_state {
 
 struct task {
     u32 pid;
-    /* T-050: bumped on every slot claim, so (pid, generation) names exactly
+    /* bumped on every slot claim, so (pid, generation) names exactly
      * one *incarnation* of a task.  pid alone stops being unique the moment
      * pid_counter wraps past 2^32 forks; a stale reference would then resolve
      * to a stranger and kill()/getppid() would hit the wrong process.  The
@@ -70,7 +70,7 @@ struct task {
     u32 cpu_id; /* CPU running this task (-1 if none) */
     enum task_state state;
     char name[TASK_NAME_LEN];
-    struct cred cred; /* T-030: privilege tier + uid (fork copies it) */
+    struct cred cred; /* privilege tier + uid (fork copies it) */
     /* Working directory for relative paths (chdir 49 writes it, vfs.c's
      * abs_path() reads it): absolute and lexically normalised, so "."
      * and ".." never reach the filesystem.  Starts "/" -- a slot claim
@@ -101,7 +101,7 @@ struct task {
     void *brk_base; /* user heap start (= end of segments) */
     void *brk_cur;
 
-    /* T-094: lowest page currently mapped for the user stack.  The stack
+    /* lowest page currently mapped for the user stack. The stack
      * is mapped 16 KiB at exec/spawn and grows DOWN on demand: a not-present
      * #PF below this line (and above the growth floor, USER_STACK_TOP minus
      * USTACK_MAX_GROW) maps another page here.  0 = no user stack tracked
@@ -116,7 +116,7 @@ struct task {
      * execve drops the old image's list, task_free_slot drops the rest. */
     struct vma *vmas;
 
-    /* T-032: what this task's user space costs, in 4 KiB pages.
+    /* what this task's user space costs, in 4 KiB pages.
      * mem_pages is refreshed from the page tables themselves (at exec,
      * fork and every brk) instead of being bumped wherever a page happens
      * to be mapped, so it cannot drift out of step with the truth; it dies
@@ -124,7 +124,7 @@ struct task {
      * ps shows both, which is how "who owns the RAM" and "who ballooned"
      * are answered.  The ceiling that limits growth is not stored here:
      * cred_mem_quota(&cred) derives it from the tier, so setuid() and the
-     * quota can never disagree (one fact, one answer -- C24). */
+     * quota can never disagree (one fact, one answer ). */
     u64 mem_pages;
     u64 mem_peak;
 
@@ -134,7 +134,7 @@ struct task {
     u64 sleep_until;
     int quantum;
 
-    /* T-050/T-051: the parent link is (pid, generation), never a raw pointer.
+    /* the parent link is (pid, generation), never a raw pointer.
      * A pointer into task_table dangles the instant the slot is recycled, and
      * a free-time sweep cannot repair a reference it was never told about --
      * so there is no pointer left to dangle.  Resolve with task_parent(),
@@ -143,7 +143,7 @@ struct task {
     u32 parent_gen;
     struct task *rq_next; /* runqueue link */
     int rq_cpu;           /* CPU whose runqueue holds this task; -1 = not queued */
-    struct task *con_next; /* T-054: console-waiter list link (isr.c) */
+    struct task *con_next; /* console-waiter list link (isr.c) */
     /* input_wait parking link (input_event.c): the queue's wait list is a
      * push-front singly linked list threaded through this field.  Owned by
      * evq_lock, not runq_lock: a waiter links/unlinks itself inside that

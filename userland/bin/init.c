@@ -6,7 +6,7 @@
 
 static char buf[256];
 
-/* S1b: spawn every module in /mod (each one a .km file).
+/* spawn every module in /mod (each one a.km file).
  *
  * A module is an ordinary static ELF that happens to sit in /mod instead
  * of /bin.  init does not link against it, does not know what it does and
@@ -18,14 +18,14 @@ static char buf[256];
  * Nothing here is fatal.  No /mod on the image, an empty directory, a file
  * that will not exec -- each one is a reason to move on, not to take pid 1
  * down with it.  But NONE of them may be SILENT: an init that skips a file
- * without saying why produces exactly the failure this code once had -- the
+ * without saying why produces exactly the failure to avoid -- the
  * modules sit on the disk, unspawned, and `ps` shows nothing to explain it. */
 
 /* The ".km" test, case-insensitively.
  *
- * The check itself has not changed since S1b, only its rationale: /mod now
- * sits on an ext2 root whose path resolution IS case-sensitive, and the
- * image always ships lowercase ".km" names.  Keeping the filter blind to
+ * The filter is blind to case on purpose: /mod sits on an ext2 root whose
+ * path resolution IS case-sensitive, and the image always ships lowercase
+ * ".km" names.  Keeping the filter blind to
  * case still costs nothing -- a stray "X.KM" would pass here and then fail
  * loudly at exec (ENOENT), which is where the complaint belongs -- and it
  * keeps matching FAT volumes, where a short name's case comes from the NT
@@ -50,8 +50,8 @@ static void spawn_modules(void)
     long mdfd = kopen("/mod", 0);
     if (mdfd < 0) {
         /* The one line that tells "the image carries no modules" apart from
-         * "the modules are there and something else is wrong".  Before this
-         * the whole scan vanished without a trace. */
+         * "the modules are there and something else is wrong".  Without it
+         * the whole scan vanishes without a trace. */
         xputs("init: no /mod on this image -- nothing to spawn\n");
         return;
     }
@@ -88,10 +88,10 @@ static void spawn_modules(void)
         for (size_t i = 0; i < n; i++) path[5 + i] = e.d_name[i];
         path[5 + n] = 0;
 
-        /* The "init: module <path>" line that used to print here is gone on
-         * purpose (2026-11-18): a module that loads correctly should be
+        /* There is no "init: module <path>" line here on purpose: a module
+         * that loads correctly should be
          * invisible -- `ps` already lists it.  Every way of NOT loading one
-         * still speaks, below and after the loop; silence now means
+         * still speaks, below and after the loop; silence means
          * "everything worked". */
 
         long pid = kfork();

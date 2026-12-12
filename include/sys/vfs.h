@@ -2,7 +2,7 @@
 
 #pragma once
 #include <types.h>
-#include <sys/spinlock.h> /* struct blkdev's per-device io_lock (C10) */
+#include <sys/spinlock.h> /* struct blkdev's per-device io_lock */
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,15 +92,31 @@ struct file_ops {
 #define O_APPEND  02000
 #define O_CLOEXEC 010000
 
+/* How many active mount points one directory scan can carry.  vfs.c asserts
+ * this covers MAX_MOUNTS, because a directory can only have that many direct
+ * children mounted. */
+#define DIR_ITER_MAX_MOUNTS 8
+
 struct dir_iter {
     void *node;
     struct fs_ops *ops;
     u64 cookie;
     void *mnt_data;
-    /* T-005: a scan that died with an I/O error stays dead -- the cookie no
+    /* a scan that died with an I/O error stays dead -- the cookie no
      * longer means "resume here", so the error is re-reported instead of the
      * next getdent claiming the directory simply ended. */
     int err;
+/* Mount points are routing-only in this VFS: a prefix is a name in its
+     * parent exactly while it is mounted, and no volume holds a directory for
+     * it.  A scan therefore appends one synthetic DIR entry per child prefix
+     * after the filesystem's own entries, so `ls /` shows /mnt only while
+     * something is mounted there.  These fields are captured at open time
+     * (before the first getdent) and never allocate. */
+    u8 mnt_idx[DIR_ITER_MAX_MOUNTS]; /* indices into vfs.c's mounts[] */
+    u8 mnt_count; /* how many of the above are valid */
+    u8 mnt_shown; /* bit k: mnt_idx[k] already emitted */
+    u8 child_off; /* child name's offset inside a prefix */
+    u8 stage; /* 0 = filesystem scan, 1 = mounts */
 };
 
 struct file {
@@ -115,7 +131,7 @@ struct file {
      * vnode fields straight out of it -- a pipe's object is not a vnode,
      * so reading it as one dereferences whatever bytes happen to sit at
      * `ops`'s offset.  NULL for every other flavour, which is also what
-     * keeps C42's rule ("no vnode -> size 0") true at a glance: the only
+     * keeps the rule ("no vnode -> size 0") true at a glance: the only
      * way to get a non-NULL `drv` is to have no `priv`. */
     void *drv;
     bool is_dir;
@@ -135,14 +151,14 @@ long syscall_probe6(u64 nr, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6);
 long sys_open(const char *path, int flags);
 
 void vfs_init(void);
-/* Place every registered volume where C51 puts it: "/" only to one carrying
+/* Place every registered volume where puts it: "/" only to one carrying
  * /bin/init, everything else to /mnt, /mnt2 or /mnt3.  Returns 0 only when
  * "/" got a disk (see vfs_data_volume_ready()). */
 int vfs_try_mount_disk(void);
-/* C51: does any volume answer *below* "/"?  Separates "no disk" from "a disk
+/* does any volume answer *below* "/"? Separates "no disk" from "a disk
  * just not one this kernel can spawn /bin/init from". */
 bool vfs_data_volume_ready(void);
-/* Publish {ops, priv} under `prefix` and take it back out again (C47).
+/* Publish {ops, priv} under `prefix` and take it back out again.
  * These are the single implementation the boot probe, the home-volume walk
  * and mount(58)/umount(59) share.  vfs_umount() answers LNXRM_ENOENT when
  * nothing is mounted there. */
@@ -154,7 +170,7 @@ int vfs_umount(const char *prefix);
  * changing the mount table. */
 int vfs_mount_dev(const char *devname, const char *prefix);
 /* Free space of the filesystem owning `path`, in bytes, or a negative LNXRM
- * error (C39: the one caller that makes fs_ops->freespace real). */
+ * error (the one caller that makes fs_ops->freespace real). */
 long vfs_free_space(const char *path);
 /* Does `path` name a file that can be opened for reading?  Tells "the disk
  * mounted" apart from "the disk can boot" (no /bin/init on a data disk). */
@@ -164,7 +180,7 @@ bool vfs_root_is_fat(void);   /* ...and it is the on-disk FAT32 volume (ENOSPC t
 bool vfs_root_is_ext2(void);  /* ...or the on-disk ext2 volume (S2 root) */
 /* Prefix a relative path with '/', returning `path` itself when it is already
  * absolute; NULL when the normalised path would not fit `buf` (the caller
- * answers LNXRM_ENAMETOOLONG).  Published for the boot self-test (C46). */
+ * answers LNXRM_ENAMETOOLONG). Published for the boot self-test. */
 const char *vfs_abs_path(const char *path, char *buf, size_t bufsz);
 long vfs_open_file(const char *path, int flags, struct file **out);
 size_t vfs_file_size(struct file *f);
@@ -185,7 +201,7 @@ long vfs_read_file(struct file *f, void *buf, size_t n);
 long vfs_pread(struct file *f, void *buf, size_t n, u64 off);
 long vfs_pwrite(struct file *f, const void *buf, size_t n, u64 off);
 void vfs_close_file(struct file *f);
-/* C40's release door for the REGULAR flavour: hand the node back through
+/* 's release door for the REGULAR flavour: hand the node back through
  * fs_ops->close_node, then free the ~48-byte vnode copy the open took.
  * vfs_close_file() calls it exactly once, from behind its refcount gate.
  *
@@ -239,7 +255,7 @@ long sys_lstat(const char *path, struct lnxrm_stat *buf);
 long sys_symlink(const char *target, const char *path);
 long sys_link(const char *oldpath, const char *newpath);
 long sys_readlink(const char *path, char *ubuf, size_t len);
-/* C27: make every cached dirty sector durable before returning. */
+/* make every cached dirty sector durable before returning. */
 long sys_sync(void);
 long sys_rename(const char *uold, const char *unew);
 /* chdir(49): move the caller's cwd (kernel path, like sys_mkdir).  The
@@ -282,7 +298,7 @@ static inline void ata_model_string(const u16 *id, char out[41])
     out[40] = 0;
 }
 
-/* One queued block request (C10).  Owned by whoever produced it -- the stack
+/* One queued block request. Owned by whoever produced it -- the stack
  * of blk_io_read()/blk_io_write(), or a file-static ktest hook -- and it
  * travels the device's FIFO until a drain executes it and stamps `status`. */
 struct blk_req {
@@ -305,7 +321,7 @@ struct blkdev {
     int (*read)(struct blkdev *, u64 lba, u32 count, void *buf);
     int (*write)(struct blkdev *, u64 lba, u32 count, const void *buf);
     void *drv;
-    /* C10: per-device I/O lock + FIFO request queue, the only user of which
+    /* per-device I/O lock + FIFO request queue, the only user of which
      * is blk_cache.c's blk_io_* (phase 1 pushes under it, phase 2 drains).
      * The drivers keep NO lock of their own, so two disks no longer serialise
      * through one global, and a partition nests part io_lock -> parent
@@ -322,12 +338,12 @@ struct blkdev {
  * longer covered even a single fully partitioned disk. */
 #define BLK_MAX 64
 
-/* Publish `b` in the block registry that diskinfo enumerates (C28).  Returns
+/* Publish `b` in the block registry that diskinfo enumerates. Returns
  * 0, or LNXRM_EFAIL when a full table refuses the newcomer out loud. */
 int blk_register(struct blkdev *b);
 
 #ifdef CONFIG_KTEST
-/* C28 test support only: move the registry out of the way of a case that
+/* test support only: move the registry out of the way of a case that
  * drives blk_register() to capacity, then put it back. */
 int blk_registry_take(void);
 void blk_registry_put(void);
@@ -336,7 +352,7 @@ struct blkdev *blk_registry_at(int i);
 #endif
 
 #ifdef CONFIG_KTEST
-/* C51 test support only (ktest/t_vfs.c).  vfs_root_mount() hands out the root
+/* test support only (ktest/t_vfs.c). vfs_root_mount() hands out the root
  * mount's {ops, priv} so a case can take "/" down and put the very same volume
  * back.  vfs_probe_home() drives the placement rules against `bd`: 0 = it
  * became the root, 1 = it took a data prefix, <0 = nothing mountable, and

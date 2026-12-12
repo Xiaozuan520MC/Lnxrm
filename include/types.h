@@ -83,9 +83,9 @@ LNXRM_STATIC_ASSERT(PD_SLOT_OF(KHEAP_VMA) == 256, "KHEAP_VMA must sit in PD_HI[2
  * time through cred_mem_quota(), so a huge mapping costs nothing until it
  * is touched.
  *
- * sys_brk's ceiling is MMAP_LO: the old cap, one MiB below
- * USER_STACK_TOP, sat INSIDE this window -- a heap and an mmap region could
- * then have claimed the same pages. */
+ * sys_brk's ceiling is MMAP_LO: a cap one MiB below
+ * USER_STACK_TOP would sit INSIDE this window, and a heap and an mmap region
+ * could then claim the same pages. */
 #define STACK_GUARD 0x10000UL /* 64 KiB: [MMAP_TOP, stack floor), never mapped */
 #define MMAP_TOP (USER_STACK_TOP - 0x80000UL - STACK_GUARD)
 #define MMAP_LO  (MMAP_TOP - 0x1000000000UL)          /* 64 GiB below */

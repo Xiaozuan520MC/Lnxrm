@@ -44,7 +44,7 @@ int klog_fetch(u32 seq, int *lvl, char *buf, size_t n); /* 0 ok, -1 gone */
 
 /* Print up to `max` newest records -- panic()'s post-mortem tail.
  * Deliberately lock-free and unrecorded: panic may run while print_lock
- * is held (T-002) and must still reach its halt, and the tail must not
+ * is held and must still reach its halt, and the tail must not
  * feed itself back into the ring it is reading. */
 void klog_dump(int max);
 

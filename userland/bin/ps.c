@@ -16,7 +16,7 @@ static const char *state_name(int s)
     }
 }
 
-/* T-030: privilege tier names for the KIND column */
+/* privilege tier names for the KIND column */
 static const char *kind_name(int k)
 {
     switch (k) {
@@ -62,7 +62,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* MEM/PEAK (T-032): KiB of user pages the kernel mapped for the task,
+    /* MEM/PEAK: KiB of user pages the kernel mapped for the task,
      * and the largest it has ever held.  Idle shows 0/0 -- it owns no user
      * space at all. */
     xputs("  PID PPID  CPU STATE      KIND  UID    MEM   PEAK NAME\n");

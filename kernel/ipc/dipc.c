@@ -284,7 +284,7 @@ static struct file *dipc_file_new(struct dipc *d)
      * argument at all: there is no per-opener mode to record. */
     f->flags = O_RDWR;
     f->refcnt = 1; /* the entry's reference */
-    f->priv = vn;  /* C42: priv set, drv left NULL by the memset above */
+    f->priv = vn; /* priv set, drv left NULL by the memset above */
     return f;
 }
 

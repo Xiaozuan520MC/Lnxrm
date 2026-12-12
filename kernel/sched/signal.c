@@ -14,8 +14,8 @@
 #include <mm/mm.h>
 
 /* Signals whose default disposition terminates the process.  Everything
- * else defaults to ignore, matching the historical behaviour of this
- * kernel (SIGFPE/SIGBUS are raised straight to sys_exit by the CPU
+ * else defaults to ignore
+ * (SIGFPE/SIGBUS are raised straight to sys_exit by the CPU
  * exception path in isr.c, so they never reach this table). */
 static bool sig_default_terminates(int sig)
 {
@@ -109,7 +109,7 @@ static const u8 sigreturn_code[] = {0xb8, 0x14, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x
 /* Map the sigreturn restorer into `pml4`.  Called from the execve/spawn
  * paths; fork inherits the page through dup_user_aspace().
  * Returns LNXRM_ENOMEM when the frame or the mapping is not available: a
- * user program may well be the reason memory is short (T-004), and this
+ * user program may well be the reason memory is short, and this
  * runs on a path that has a perfectly good error return to use. */
 int signal_map_restorer(u64 pml4)
 {
@@ -148,7 +148,7 @@ static void deliver_handler(struct task *t, int sig, void *handler)
     sp &= ~15UL;              /* restorer return slot at a 16-byte boundary */
     /* Validate [sp-8, sp+8): the return slot written below sits at sp-8
      * (rsp % 16 == 8 on handler entry), which is NOT inside the aligned
-     * 16 bytes at sp -- checking only those used to leave the actual store
+     * 16 bytes at sp -- checking only those would leave the actual store
      * one page short of coverage.  Unmapped or read-only (CR0.WP) both
      * mean the frame cannot be built: kill like an overflowing stack. */
     if (!user_ptr_writable(sp - 8, 16))

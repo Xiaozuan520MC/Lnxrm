@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* T-030: process privilege tiers.  Every task carries a struct cred:
+/* process privilege tiers. Every task carries a struct cred:
  *
  *   CRED_USER  a plain process; no privileges of its own
  *   CRED_ROOT  administrative user (init starts here, fork inherits it);
@@ -27,7 +27,7 @@ enum cred_kind {
 #define CRED_UID_PRIV 0u
 #define CRED_UID_USER 1000u
 
-/* Capability bits (T-031), checked as a mask against one CAP_*.
+/* Capability bits, checked as a mask against one CAP_*.
  * root and kxld own every capability by construction (`kind >=
  * CRED_ROOT` -- the enum ascends with power, so this really is "at
  * least root"); a plain user holds only the bits in cred->caps, and
@@ -50,13 +50,13 @@ static inline bool cred_capable(const struct cred *c, u64 cap)
     return (c->caps & cap) != 0;
 }
 
-/* T-032: how many user pages may `c` have mapped at once?  0 = no ceiling.
+/* how many user pages may `c` have mapped at once? 0 = no ceiling.
  *
  * The tier answers, not a number stored beside it: sys_setuid() changes
  * `kind` in place, so a per-task copy of the quota could be made to
  * disagree with the tier it was derived from -- two pieces of bookkeeping
  * for one fact is exactly what made the block cache's victim choice wrong
- * (C24).  root and kxld already hold every capability, so a ceiling they
+ *. root and kxld already hold every capability, so a ceiling they
  * could lift would only add a second thing to keep straight.
  *
  * The ceiling exists because this kernel has no reclaim and no OOM

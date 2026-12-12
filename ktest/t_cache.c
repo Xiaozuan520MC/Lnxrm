@@ -71,8 +71,6 @@ static int file_lbas(struct fat_mount *m, const char *path, u64 *out, int n)
     return got;
 }
 
-/* ------------------------------- T-007 -------------------------------- */
-
 /* Fill the cache, touch one entry, then ask for a 65th sector: the victim
  * must be the least recently used entry, not the touched one. */
 static void test_lru_victim_is_the_least_recently_used(void)
@@ -157,7 +155,7 @@ static void test_a_200_sector_file_costs_one_writeback_each(void)
     K_EXPECT_EQ(mismatch, -1);
 
     /* ... and again after the cache has been thrown away, so the bytes are
-     * the device's, not the cache's (T-008 coherence, same file). */
+ * the device's, not the cache's (coherence, same file). */
     if (mismatch == -1) K_ASSERT_EQ(blk_cache_purge(NULL), 0);
     for (u32 i = 0; mismatch == -1 && i < 200; i += 37) {
         memset(page, (int)(i * 7 + 3), sizeof(page));
@@ -228,8 +226,8 @@ static void test_hot_sectors_survive_a_cold_stream(void)
     K_EXPECT_EQ(s1.dev_reads - s0.dev_reads, ROUNDS * COLD);
     K_EXPECT(s1.evictions - s0.evictions > 0); /* the stream really did push */
     /* The hot sectors are rewritten 6 times each; only their final writeback
-     * may reach the device.  The old victim choice wrote them back every
-     * round (slot 0 first), which is well over this bound. */
+     * may reach the device.  A victim choice that takes slot 0 first writes
+     * them back every round, well over this bound. */
     K_EXPECT(s1.writebacks - s0.writebacks <= 8 + 4);
     for (int j = 0; j < 8; j++)
         K_EXPECT(blk_cache_lookup(dev, hot[j]) >= 0);
@@ -239,8 +237,6 @@ static void test_hot_sectors_survive_a_cold_stream(void)
             "(bounded by 12)\n",
             s1.writebacks - s0.writebacks, ROUNDS * COLD);
 }
-
-/* ------------------------------- T-008 -------------------------------- */
 
 /* 1000 write->read round trips on one sector, then the same bytes with the
  * cache thrown away.  A stale copy in either direction fails one of them. */
@@ -299,7 +295,7 @@ static void test_fat_region_is_never_cached(void)
      * allocation has to be on disk before the directory entry naming the
      * cluster can be staged, and FAT reads come from m->fat_pages, not from
      * a sector buffer.  A resident FAT sector would be a stale third copy
-     * (C26 in its remaining form). */
+ * (in its remaining form). */
     u64 first = m->reserved_sectors;
     u64 last = (u64)m->reserved_sectors + (u64)m->num_fats * m->fatsz;
     int cached = 0;
@@ -313,7 +309,7 @@ static void test_fat_region_is_never_cached(void)
             last - first);
 }
 
-/* C27: the durability doors.  A staged dirty sector must reach its
+/* the durability doors. A staged dirty sector must reach its
  * device at the first sync, the push must be measurable in the counters,
  * and a second sync over a clean cache must be a no-op (no writebacks,
  * no device writes at all).  Both facts are read from the DEVICE, not
@@ -371,12 +367,12 @@ static void test_sync_hands_dirty_sectors_to_the_device(void)
             s1.writebacks);
 }
 
-/* ---- C7: cache_lock is a metadata lock, not a transfer lock ------------
+/* cache_lock is a metadata lock, not a transfer lock
  * Two paths in this file perform a device transfer: a FILL (blk_cache_read
  * on a resident miss) and a WRITEBACK (blk_cache_flush / sync / purge of a
- * staged sector).  Both used to run it while holding cache_lock, which sat
- * under fat_fs_lock -- so one slow disk reached the whole machine instead
- * of one device.  The fix reserves the slot and drops the lock for the
+ * staged sector).  Neither may run it while holding cache_lock, which sits
+ * under fat_fs_lock -- one slow disk would then reach the whole machine
+ * instead of one device.  Both reserve the slot and drop the lock for the
  * transfer; this case verifies that by asking, at the instant the transfer
  * is about to start, rather than by trusting the shape of the code.
  *

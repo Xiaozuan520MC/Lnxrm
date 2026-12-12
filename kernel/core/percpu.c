@@ -10,7 +10,7 @@
  * Two files spelling the same offset is how an asm/C contract drifts, so the
  * numbers are asserted here, where the compiler can see the struct: change
  * the layout and the build stops instead of entry_SYSCALL_64 loading RSP
- * from whatever now sits at offset 0. (2026-11-27) */
+ * from whatever now sits at offset 0. */
 LNXRM_STATIC_ASSERT(offsetof(struct cpu_info, entry_stack_top) == 0,
                     "entry64.S CPU_OFF_ENTRY_STACK_TOP must stay 0");
 LNXRM_STATIC_ASSERT(offsetof(struct cpu_info, entry_scratch) == 8,

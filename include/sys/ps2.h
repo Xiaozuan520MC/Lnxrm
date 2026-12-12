@@ -1,35 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* PS/2 bus broker (S4.3): the only ring0 part of the keyboard/mouse stack.
- *
- * The i8042 delivers one byte per OBF window, so IRQ1/IRQ12 must take it
- * immediately; the device protocols (reset, probes, typematic, LEDs, state
- * machines) live in the ring3 .km modules, reached through syscalls 60..65.
- *
- * ROLES
- *   LNXRM_PS2_KBD (0) and LNXRM_PS2_MOUSE (1); each has at most one owner.
- *   claim() masks that role's IRQ for a synchronous init sequence;
- *   irq(role,1) unmasks after it and starts the byte channel; release() (or
- *   process exit) restores the kernel fallback and unmasks.
- *
- * INITIALIZATION GATE
- *   One role at a time may run a command/reply sequence: the other role's
- *   claim answers -EAGAIN.  A release keeps its own role unreachable until
- *   the restore finishes; if the other role is initializing, the restore is
- *   deferred (ps2_dirty) and the next claim performs it inside its own gate.
- *
- * RETURN VALUES
- *   claim/release/cmd/write/irq: 0 or -EINVAL/-EBUSY/-EAGAIN/-EACCES/-EIO.
- *   read: a BYTE in 0..255 (0 is legal, 0xFA is 250), or -EAGAIN when OBF
- *   is empty or the byte belonged to the other role and was routed there.
- *   No call copies a user buffer, so -EFAULT cannot occur.
- *
- * IRQ SIDE
- *   ps2_irq_pump(role) takes at most one byte under the bus lock and routes
- *   it to the owner's dipc ring, else to the kernel decoder.  A byte whose
- *   role is in its claim window waits in that role's reply slot for its
- *   ps2_read(), never turned into input.  INVARIANT: ps2_hold[role] is only
- *   set while ps2_owner[role] is non-NULL. */
+/* PS/2 bus broker: the only ring0 part of the keyboard/mouse stack.  Roles
+ * are LNXRM_PS2_KBD (0) / LNXRM_PS2_MOUSE (1), at most one owner each; only
+ * one role may hold the command/reply gate at a time, so the other's claim
+ * answers -EAGAIN.  claim/release/cmd/write/irq answer 0 or a negative
+ * errno; ps2_read answers a byte in 0..255 (0 is legal) or -EAGAIN. */
 #pragma once
 #include <types.h>
 

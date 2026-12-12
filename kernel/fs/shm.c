@@ -1,19 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* shm_open(51) / shm_unlink(52): named shared-memory objects (S0).
- *
- * A shm object is a name in its own table bound to ONE struct file; every
- * open hands out a reference to that same file.  That single choice buys
- * the rest: mm/filepage.c keys its shared-frame cache on the file pointer,
- * so all mappings land on one frame; the synthesised V_REG vnode in
- * file->priv passes every VFS gate; fork keeps the mapping shared by
- * copying the file pointer.
- *
- * Lifetime: the table entry holds one reference that only shm_unlink()
- * drops, so the object survives every close (POSIX).  close_node frees it
- * once unlink happened AND the last descriptor/mapping is gone.
- * Deliberate limitation: an object never unlinked stays forever;
- * LNXRM_SHM_MAX_OBJECTS answers ENOSPC instead of growing without bound. */
+/* shm_open(51) / shm_unlink(52): named shared-memory objects.  Each name
+ * binds to ONE struct file and every open hands out a reference to it, so
+ * filepage.c's shared-frame cache and fork both keep mappings on one frame.
+ * The table entry holds one reference that only shm_unlink() drops, so the
+ * object survives every close; LNXRM_SHM_MAX_OBJECTS answers ENOSPC. */
 #include <sys/shm.h>
 #include <sys/vfs.h>
 #include <sys/spinlock.h>
@@ -156,7 +147,7 @@ static struct fs_ops shm_fs_ops = {
  * they did.  The byte range stays reachable through mmap, vfs_pread and
  * vfs_pwrite, which take an explicit offset and never touch f->pos.
  *
- * close is C40's, shared with every other regular flavour so the "hand the
+ * close is reg_close, shared with every other regular flavour so the "hand the
  * node back, then free the vnode copy" rule has one implementation. */
 static struct file_ops shm_fops = {
     .read = NULL,
@@ -197,7 +188,7 @@ static struct file *shm_file_new(struct shm_ent *e)
      * no per-opener mode to record. */
     f->flags = O_RDWR;
     f->refcnt = 1; /* the entry's reference */
-    f->priv = vn;  /* C42: priv set, drv left NULL by the memset above */
+    f->priv = vn; /* priv set, drv left NULL by the memset above */
     return f;
 }
 

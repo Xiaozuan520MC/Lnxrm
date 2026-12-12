@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* The FAT32 journal, proved rather than asserted (C13).
+/* The FAT32 journal, proved rather than asserted.
  *
  * Three properties, driven through the real entry points:
  *  1. Write-ahead: while a transaction is open none of its metadata has

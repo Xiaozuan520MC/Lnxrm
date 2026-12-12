@@ -1,18 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* /dev/input0 surface: the unified queue driven through a real descriptor
- * (open gate + read/ioctl pointer checks + error codes).  Nothing feeds
- * this queue on a headless boot, and the other input cases (t_kbd ASCII
- * injection, t_mouse packets) may run before or after this file -- link
- * order, not source order -- so every case here starts from a counters +
- * pending snapshot, borrows nothing in silence and restores exactly what
- * it took: foreign events drained, the console ring returned empty
- * (t_kbd, and every later reader, starts from an empty ring), the aux
- * ring returned empty (t_mouse's own invariant), and the shift/capslock
- * state left as it was found (an even number of toggles).  Gate refusals
- * are deliberately NOT probed here for the same reason t_kbd/t_mouse
- * skip them: setuid mutates the caller's identity, and the demoted-tier
- * answers (-13) are userland/systest's lines.  (2026-10-30) */
+/* /dev/input0 surface: the unified queue through a real descriptor (open gate,
+ * read/ioctl pointer checks, error codes).  Nothing feeds the queue on a
+ * headless boot and link order with t_kbd/t_mouse is not fixed, so every case
+ * snapshots the counters and restores exactly what it took: foreign events
+ * drained, console and aux rings returned empty, shift/caps state untouched. */
 #include <sys/ktest.h>
 #include <console.h>
 #include <mm/mm.h>
@@ -68,7 +60,7 @@ static long in_pop_at(u64 va)
     return sys_read((int)in_fd(), (void *)va, sizeof(struct lnxrm_input_event));
 }
 
-/* success is normalised to the old 1 ("one event"), so the assertions keep
+/* success is normalised to 1 ("one event"), so the assertions keep
  * reading the same way */
 static long in_pop(void)
 {
@@ -406,7 +398,7 @@ static void test_input_keycodes(void)
     kbd_inject_scancode(SC_BREAK(0x1D));
     POP_KC(LNXRM_KEY_RIGHTCTRL, 0, 0);
 
-    /* Pause is E1 1D 45 E1 9D C5: the 1D/45 inside are not LEFTCTRL and
+    /* Pause is E1 1D 45 E1 9D: the 1D/45 inside are not LEFTCTRL and
      * NUMLOCK, so the prefix swallows them -- no event, no latch moved */
     {
         static const u8 pause_seq[6] = {0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5};
@@ -491,7 +483,7 @@ static void test_input_kbd_led_bits(void)
     K_EXPECT_EQ(input_event_pending(), 0);
 }
 
-/* S4.3 deferred restore: a release while the OTHER role holds the init
+/* deferred restore: a release while the OTHER role holds the init
  * gate must not interleave a second command stream on the controller; it
  * marks the role dirty, and the next claim performs the physical restore
  * inside its own gate.  Three fake owners drive the exact syscall bodies.
@@ -706,7 +698,7 @@ static void test_input_queue_fill_drop_order(void)
     K_EXPECT_EQ((long)s2.pending, 63);
     K_EXPECT_EQ((long)s2.pushed_total, (long)s1.pushed_total);
 
-    /* the old rings never heard of any of this */
+    /* the kbd and mouse rings never hear of any of this */
     kbd_stats(&c1);
     K_EXPECT_EQ((long)c1.pending, 0);
     K_EXPECT_EQ((long)c1.pushed_total, (long)c0.pushed_total);

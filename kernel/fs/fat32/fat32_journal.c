@@ -2,7 +2,7 @@
 
 #include "fat32.h"
 
-/* ---- C7: tx_seq, the seqlock around open-transaction state -------------
+/* tx_seq, the seqlock around open-transaction state
  * Readers outside fat_fs_lock ask the journal whether it holds the sector
  * they want (fat_journal_read).  The transaction buffer is mutated by the
  * one CPU holding the FS lock, so a reader has to be able to tell "the three
@@ -258,7 +258,7 @@ int fat_journal_begin(struct fat_mount *m)
     tx_write_begin(m);
     m->tx_open = false;
     m->tx_nrec = 0;
-    if (!m->j_active) { /* no log: the op runs exactly as it used to */
+    if (!m->j_active) { /* no log: the op runs unjournaled */
         tx_write_end(m);
         return 0;
     }
@@ -289,7 +289,7 @@ int fat_journal_begin(struct fat_mount *m)
 
 /* Write the open records into the log, stamp the commit, apply home, clear.
  * Also used mid-operation when the buffer fills: rather than drop a record
- * (the old journal's silent-overflow defect), the chunk is committed as its
+ * silently, the chunk is committed as its
  * own unit and the operation continues in a fresh one.  A crash between
  * chunks loses only the tail -- for unlink that means leaked clusters, never
  * cross-linked ones, which is the failure mode the driver already
@@ -345,8 +345,8 @@ static int jrn_checkpoint(struct fat_mount *m)
 int fat_journal_commit(struct fat_mount *m)
 {
     if (!m->tx_open) {
-        /* Unjournaled volume: this is the old fat_sync() -- the single flush
-         * under FAT_ENTER that made mkdir/touch/rm reach disk.img. */
+        /* Unjournaled volume: one flush under FAT_ENTER, which is what
+         * makes mkdir/touch/rm reach disk.img. */
         blk_cache_flush(m->dev);
         return 0;
     }
@@ -385,7 +385,7 @@ int fat_journal_add(struct fat_mount *m, u64 lba, const void *buf)
 
     if (m->tx_nrec >= m->tx_cap) {
         /* Never silently drop: a lost record is a half-applied operation
-         * with no way to finish it -- the exact defect C14. */
+         * with no way to finish it the exact defect. */
         ret = jrn_checkpoint(m);
         m->tx_nrec = 0;
         if (ret) goto out;
@@ -404,7 +404,7 @@ out:
 
 bool fat_journal_read(const struct fat_mount *m, u64 lba, void *buf)
 {
-    /* C7: this runs from pure-read callbacks without fat_fs_lock.  Take a
+    /* this runs from pure-read callbacks without fat_fs_lock. Take a
      * snapshot only if no writer is inside the tx fields; a writer that
      * starts or finishes during the copy invalidates it (seq differs), and
      * the answer is "the journal does not hold it" -- the caller then reads

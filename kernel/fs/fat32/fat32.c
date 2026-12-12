@@ -9,12 +9,12 @@ void *fat_priv; /* active mount or NULL */
 
 /* Serialises cluster allocation, directory scans and FAT updates across CPUs
  * (otherwise two CPUs cross-link the same free cluster).  Lock order: fat ->
- * cache -> driver; taken without touching IRQ state (C7, see fat32.h). */
+ * cache -> driver; taken without touching IRQ state (see fat32.h). */
 spinlock_t fat_fs_lock = SPINLOCK_INIT;
 
 /* Corruption reporting is rate limited: a hostile image can trip it on every
  * operation, and an unbounded console flood is its own denial of service.
- * C7: read callbacks no longer hold fat_fs_lock, so the counter is stepped
+ * read callbacks no longer hold fat_fs_lock, so the counter is stepped
  * atomically -- two racing reports must not both read the same value and
  * write it back as one. */
 #define FAT_WARN_LIMIT 16
@@ -57,7 +57,7 @@ static void fat_warn_steps(struct fat_mount *m, u32 clus, u32 budget)
 }
 
 /* Rate-limited I/O failure report, so every layer can say *which* transfer
- * died (T-005). */
+ * died. */
 void fat_warn_io(struct fat_mount *m, const char *op, u64 lba)
 {
     if (!fat_warn_allowed(m)) return;
@@ -174,7 +174,7 @@ int fat_set_entry(struct fat_mount *m, u32 clus, u32 val)
     if (clus >= m->max_cluster) return LNXRM_EINVAL;
     u32 old = fat_entry_get(m, clus);
     fat_entry_put_raw(m, clus, (old & 0xF0000000) | (val & 0x0FFFFFFF));
-    /* write back the touched sector.  T-005: the result matters -- a silently
+    /* write back the touched sector.: the result matters a silently
      * lost FAT update is how two files end up owning the same cluster after
      * the next remount, so the caller is told and the transfer is reported.
      * The in-memory entry stays updated either way: it is what stops the next
@@ -227,7 +227,7 @@ u32 fat_find_free_cluster(struct fat_mount *m)
     return 0;
 }
 
-/* --- read side: no FS lock (C7, 2026-12-04) ----------------------------
+/* --- read side: no FS lock ----------------------------
  * The callbacks below never take fat_fs_lock.  What a read touches is
  * per-descriptor (a resolve copy), per-call (scan buffers) or immutable
  * after mount (the resident FAT image, the BPB geometry), so there is no
@@ -239,7 +239,7 @@ u32 fat_find_free_cluster(struct fat_mount *m)
  * The mutations below keep FAT_ENTER across their whole read-modify-write
  * sequence -- two creates interleaved mid-sequence would cross-link
  * clusters.  That is the "pure reads release the lock / mutations hold it"
- * split C7 asks for; the cache layer underneath already runs its own
+ * split asks for; the cache layer underneath already runs its own
  * transfers with cache_lock released. */
 static u64 fat_freespace_impl(void *mnt)
 {
@@ -268,15 +268,11 @@ static int fat_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_out 
 
 /* --- mutation transactions ---------------------------------------------
  * Directory and data sectors go through the write-back cache, and *nothing*
- * used to flush it outside mount time: there is no sync syscall and no
+ * flushes it outside mount time: there is no sync syscall and no
  * shutdown path, and eviction only helps if the LRU ever picks the slot -- a
  * root-dir sector is re-hit by every path lookup, so it essentially never
- * does.  mkdir/touch/rm died with QEMU and never reach disk.img, while
- * fat_set_entry()'s FAT write is direct and *did* land, leaving the
- * half-updated image fsck reports as "file contains a free cluster".
- *
- * The fix went further than the original flush: each mutating operation is
- * now one journal transaction.  fat_journal_begin() opens it, the impl's
+ * does.  Each mutating operation is therefore one journal transaction.
+ * fat_journal_begin() opens it, the impl's
  * metadata writes are buffered rather than applied, and fat_journal_commit()
  * -- still under FAT_ENTER -- writes the records to the on-disk log, stamps
  * the commit, applies everything home and flushes.  The whole operation
@@ -346,7 +342,7 @@ static int fat_rename(void *mnt, const char *oldpath, const char *newpath)
     return r ? r : c;
 }
 
-/* C7 read doors: a FAT-entry snapshot, one dirent-sector read and a kfree
+/* read doors: a FAT-entry snapshot, one dirent-sector read and a kfree
  * respectively -- none of them needs the mutation lock. */
 static u64 fat_freespace(void *mnt)
 {
@@ -400,15 +396,15 @@ static void *fat_reject(struct fat_mount *m)
     return NULL;
 }
 
-/* C38: a volume is FAT32 only when the BPB itself says so -- the boot
+/* a volume is FAT32 only when the BPB itself says so -- the boot
  * signature, the filesystem type and a power-of-two cluster factor (the
  * allocation and merge logic divides and masks by it).
  *
- * C29: every sector-sized buffer in the driver and the block cache moves
+ * every sector-sized buffer in the driver and the block cache moves
  * exactly CACHE_SECTOR_SIZE bytes, so anything else is mounted only after
  * it overflows -- reject here, at the only layer that sees both numbers.
- * Not a valid FAT32 filesystem either way; both used to be silent, which
- * is why "no disk" was all the evidence there was. */
+ * Not a valid FAT32 filesystem either way, and rejecting it here is what
+ * turns "no disk" into a named reason. */
 static bool fat_bpb_ok(const u8 *bpb, const struct fat_mount *m,
                        const struct blkdev *dev)
 {
@@ -484,7 +480,7 @@ static bool fat_layout(struct fat_mount *m, struct blkdev *dev, const u8 *bpb,
                          : 2;
     m->cluster_size = m->bytes_per_sector * m->sectors_per_cluster;
 
-    /* C32: FAT entry arithmetic in 64 bits.  fatsz * bytes_per_sector
+    /* FAT entry arithmetic in 64 bits. fatsz * bytes_per_sector
      * overflows a 32-bit product long before either field does, and the old
      * u32 `fat_entries` then clamped every volume whose FAT crossed 4 GiB to
      * half its true size.  FAT32's own cluster count stops at 2^28-11, so
@@ -503,7 +499,7 @@ static bool fat_layout(struct fat_mount *m, struct blkdev *dev, const u8 *bpb,
      * Without this, chain walks / allocation scans read & WRITE past the end
      * of the cached FAT heap buffer, corrupting neighbouring objects (this
      * was the source of the "mystery" function-pointer corruption).
-     * C33: the bound is exclusive -- cluster N lives in FAT cell N, so cells
+     * the bound is exclusive cluster N lives in FAT cell N, so cells
      * 0..fat_entries-1 make every cluster < fat_entries addressable,
      * including the very last cell.  The old `fat_entries - 1` left the
      * final cell of every volume permanently unreachable. */
@@ -565,7 +561,7 @@ static bool fat_fat_alloc(struct fat_mount *m)
 
 /* Fill the frames through one contiguous bounce buffer per read, sized to
  * the block driver's max transfer (256 sectors = 128 KiB), so the command
- * count matches the old whole-FAT read -- going frame by frame would cost
+ * count stays that of a whole-FAT read -- going frame by frame would cost
  * one non-NCQ round trip (200 us-1 ms) per 4 KiB on real hardware, i.e.
  * minutes for a large table.  Every sector divides PAGE_SIZE, so each lands
  * wholly inside one frame and the scatter is a plain per-sector copy. */
@@ -611,7 +607,7 @@ void *fat_mount(struct blkdev *dev)
     if (blk_io_read(dev, 0, 1, bpb)) return NULL;
 
     struct fat_mount *m = kmalloc(sizeof(*m));
-    if (!m) return NULL; /* T-004: mount reports failure, it does not die */
+    if (!m) return NULL; /* mount reports failure, it does not die */
     memset(m, 0, sizeof(*m));
     m->dev = dev;
 
@@ -643,7 +639,7 @@ void *fat_mount(struct blkdev *dev)
             dev->name, totsec * m->bytes_per_sector >> 20,
             m->bytes_per_sector, m->sectors_per_cluster, m->root_cluster);
 
-    /* C51: only the first mount claims fat_priv.  The VFS can now place a
+    /* only the first mount claims fat_priv. The VFS can now place a
      * second volume (a data disk at /mnt...), and letting each one take this
      * over would repoint every caller that works through fat_priv -- the boot
      * self-tests above all -- at a volume that is not the root.  The volume

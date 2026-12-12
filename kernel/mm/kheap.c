@@ -2,14 +2,7 @@
 
 /* Kernel heap: power-of-two segregated free lists over a reserved physical
  * region already mapped at KHEAP_VMA. Blocks >= 4 KiB go through the buddy.
- * Every allocation carries an 8-byte header storing the bin index / order.
- *
- * Pure C (rewritten from kheap.cpp 2026-10-17): the allocator is core
- * infrastructure and had no C++-only need -- the one C++ symbol it used to
- * host (operator new) went away with kernel/mm/knew.cpp when ahci.cpp, the
- * last `new` user, was converted to C.  Rewriting also retired the C++
- * linkage hazard noted in mm.h (a file-local prototype silently gaining
- * C++ linkage when the TU was .cpp). */
+ * Every allocation carries an 8-byte header storing the bin index / order. */
 #include <mm/mm.h>
 #include <console.h>
 #include <sys/spinlock.h>
@@ -19,8 +12,8 @@
 /* The three constants below must agree or the small-block path silently
  * mis-sizes: NBINS decides how many free lists exist, PAGE_SIZE decides how
  * many chunks a refill page carves, and 4096 is the small/large cutoff in
- * kmalloc().  They used to be pinned only by a ktest sweep of bin_of();
- * these asserts make a drift a build failure instead of heap corruption. */
+ * kmalloc().  These asserts make a drift a build failure instead of heap
+ * corruption. */
 LNXRM_STATIC_ASSERT(PAGE_SIZE == 4096, "kheap refill math assumes 4 KiB pages");
 LNXRM_STATIC_ASSERT(1UL << (KHEAP_NBINS - 1 + 4) == 4096,
                     "last bin must cover exactly 4096 bytes");
@@ -91,7 +84,7 @@ void *kmalloc(size_t n)
         while ((PAGE_SIZE << order) < need) order++;
         u64 pa = pmm_alloc_order(order);
         if (!pa) {
-            /* T-004: an out-of-memory allocation is an error return, never
+            /* an out-of-memory allocation is an error return, never
              * a panic -- otherwise a user program that loops brk()/fork()
              * until the buddy is dry takes the kernel down with it. */
             spin_unlock_irqrestore(&kheap_lock, flags);
@@ -134,7 +127,7 @@ void *kmalloc(size_t n)
     void *p = freelist[b];
     freelist[b] = *(void **)p;
     h = (struct hdr *)((u8 *)p - sizeof(struct hdr));
-    /* T-040: re-arm the magic.  kfree() poisons it on the way onto the
+/* re-arm the magic. kfree poisons it on the way onto the
      * freelist (so a double free is caught), so a recycled block must have
      * it restored before it is handed out again. */
     h->magic = HEAP_MAGIC;
@@ -148,9 +141,9 @@ void *kmalloc(size_t n)
  * later by code with nowhere to go.  Runtime paths -- anything a user
  * program can reach -- must use kmalloc() and handle the NULL instead of
  * reaching for this.  No caller today: its archetypal one was the C++
- * global operator new (knew.cpp), deleted 2026-10-17 when ahci.cpp -- the
+ * global operator new (knew.cpp), deleted when ahci.cpp the
  * kernel's last `new` user -- became ahci.c.  Kept as the bring-up entry
- * point C12/T-004 explicitly retained, not removed as dead code. */
+ * point explicitly retained, not removed as dead code. */
 void *kmalloc_or_panic(size_t n)
 {
     void *p = kmalloc(n);
@@ -166,14 +159,14 @@ void kfree(void *p)
     u64 flags;
     spin_lock_irqsave(&kheap_lock, &flags);
 
-    /* Magic is validated INSIDE the lock (TOCTOU fix, 2026-10-17).  Checked
+    /* Magic is validated INSIDE the lock (TOCTOU fix, ). Checked
      * outside, two CPUs kfree()ing the same pointer could both read the
      * live magic before either poisoned it, and the block would be pushed
      * onto a freelist twice -- a duplicate-listed chunk that two later
      * allocations then alias.  Under the lock the second free sees the
      * poison written by the first. */
     if (h->magic != HEAP_MAGIC) {
-        /* T-040: kfree() poisons magic to 0 on the way onto a freelist, so a
+/* kfree poisons magic to 0 on the way onto a freelist, so a
          * block that is freed, then freed again, reads 0 here: that is a
          * double free.  Any other value is a wild pointer or a clobbered
          * header.  Either way the heap cannot be trusted -- stop here, where
@@ -204,7 +197,7 @@ void kfree(void *p)
     *(void **)p = freelist[h->bin_or_order];
     freelist[h->bin_or_order] = p;
     heap_used -= 1UL << (h->bin_or_order + 4);
-    /* T-040: poison the magic so a second kfree() of this block is caught
+/* poison the magic so a second kfree of this block is caught
      * above as a double free.  The freelist link lives at p (8 bytes past
      * the header), so this does not disturb it; kmalloc() re-arms the magic
      * when the block is handed out again. */

@@ -134,12 +134,12 @@ void ktest_run(enum ktest_stage stage)
             selftest_pass - p0, selftest_fail - f0);
 }
 
-/* Give the FAT cases a volume when "/" is not one.  Since S2 the root is
- * ext2, so fat_priv stays NULL: the twenty-five FAT cases would skip
- * together and every boot line they print (the journal layout line, t-005,
- * ...) would vanish with them.  This forges a RAM FAT32 volume and mounts
- * it -- fat_mount() claims fat_priv because it is empty, which is the same
- * rule vfs.c follows for a real root -- and it does nothing when a FAT32
+/* Give the FAT cases a volume when "/" is not one.  The root is ext2, so
+ * fat_priv stays NULL: the twenty-five FAT cases would skip together and
+ * every boot line they print (the journal layout line, the injected-I/O-error
+ * line, ...) would vanish with them.  This forges a RAM FAT32 volume and
+ * mounts it -- fat_mount() claims fat_priv because it is empty, which is the
+ * same rule vfs.c follows for a real root -- and it does nothing when a FAT32
  * root already supplied one, or when ktest=off means the cases will not
  * run either way. */
 void ktest_seed_fat_volume(void)

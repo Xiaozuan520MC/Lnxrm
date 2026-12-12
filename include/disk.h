@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Block layer: MBR partition parsing and sector cache.
- * Merges the old mbr.h + blk_cache.h. */
+/* Block layer: MBR partition parsing and sector cache. */
 #pragma once
 #include <types.h>
 #include <sys/vfs.h>
@@ -72,7 +71,7 @@ int mbr_get_partition(struct mbr_info *mbr, int index, struct blkdev *out_dev,
 /* Get string name for partition type */
 const char *mbr_type_name(u8 type);
 
-/* ---------------- raw device access (T-005) ---------------- */
+/* ---------------- raw device access ---------------- */
 
 /* Every kernel block transfer is supposed to go through blk_io_read() /
  * blk_io_write() instead of calling blkdev->read / blkdev->write directly.
@@ -84,7 +83,7 @@ const char *mbr_type_name(u8 type);
  *     Injecting at this level (rather than in the driver) means a cached
  *     sector cannot hide the fault: the filesystem sees the error whether
  *     or not the cache happens to hold the LBA.
- *   - C10: the same pair owns the per-device request queue -- phase 1
+ * the same pair owns the per-device request queue phase 1
  *     parks the request under blkdev->io_lock, phase 2 drains the queue
  *     in arrival order under it, and the driver itself needs no lock.
  * Return value: 0 on success, nonzero on failure -- LNXRM_EIO from an
@@ -102,7 +101,7 @@ void blk_inject_io(struct blkdev *dev, u64 lba, int ops);
 void blk_inject_io_off(void);
 
 #ifdef CONFIG_KTEST
-/* C10 test support (ktest/t_blk.c): park a request on `dev`'s request
+/* test support (ktest/t_blk.c): park a request on `dev`'s request
  * queue WITHOUT executing it -- the next blk_io_* on that device drains
  * the queue in arrival order, so this node runs first and its effect (or
  * its failure status) is observable in that later call.  Returns the node
@@ -123,7 +122,7 @@ struct cache_entry {
     u8 data[CACHE_SECTOR_SIZE];
     bool valid;         /* Is this entry valid? */
     bool dirty;         /* Does this entry need writeback? */
-    /* C7: this slot is reserved by a device transfer that is running with
+    /* this slot is reserved by a device transfer that is running with
      * cache_lock RELEASED, so the slot must not move while the driver owns
      * data[]: a fill has it open (valid is clear, so nobody can hit it) and
      * a writeback has it open (valid stays set -- readers may still take
@@ -132,12 +131,12 @@ struct cache_entry {
      * busy slot; that is the whole mechanism letting the lock go. */
     bool busy;
     struct blkdev *dev; /* Associated block device */
-    /* Recency stamp (T-007): bumped on every hit, fill and stage, so the
+    /* Recency stamp: bumped on every hit, fill and stage, so the
      * victim -- the resident entry with the smallest stamp -- is the least
      * recently used one.  This replaced a single `used` bit that a hit set
      * and nothing ever cleared per entry: once all 64 slots were "used" the
      * only move left was to clear every bit and take slot 0, the same slot no
-     * matter how recently it had been touched (C24).  There is no second
+     * matter how recently it had been touched. There is no second
      * bookkeeping bit left to disagree with the stamp. */
     u64 stamp;
 };
@@ -154,18 +153,18 @@ int blk_cache_write(struct blkdev *dev, u64 lba, const void *buf);
 /* Flush all dirty entries for a device */
 int blk_cache_flush(struct blkdev *dev);
 
-/* C27: durability doors.  sync_all hands every cached dirty sector of
+/* durability doors. sync_all hands every cached dirty sector of
  * every device to its device (SYS_sync, file close); the panic variant
  * wraps the same in trylocks so a panic that owns the lock still halts.
  * tick is the BSP timer hook -- it only ARMS a sync once per second once
- * tasks exist (C7: no device I/O from interrupt context); kick runs the
+ * tasks exist (no device I/O from interrupt context); kick runs the
  * armed sync from the idle loop, where interrupts are on. */
 int blk_cache_sync_all(void);
 int blk_cache_sync_all_try(void);
 void blk_cache_tick(void);
 void blk_cache_kick(void);
 
-/* ---- counters, introspection and a known starting state (T-007/T-008) ----
+/* ---- counters, introspection and a known starting state ----
  * "The cache is thrashing" and "reads see stale data" are claims about
  * behaviour no one can see from the outside, so the cache keeps a few
  * counters and answers one question directly: is this sector resident? */
@@ -174,7 +173,7 @@ struct blk_cache_stats {
     u64 hits;      /* lookup answered from a resident sector */
     u64 misses;    /* lookup that had to go to the device */
     u64 evictions; /* resident sectors dropped to make room for another */
-    u64 writebacks;/* dirty sectors pushed out (eviction or flush) */
+    u64 writebacks; /* dirty sectors pushed out (eviction or flush) */
     u64 dev_reads;  /* blk_io_read transfers that reached a driver */
     u64 dev_writes; /* blk_io_write transfers that reached a driver */
 };
@@ -189,7 +188,7 @@ void blk_cache_stats_reset(void);
 int blk_cache_lookup(struct blkdev *dev, u64 lba);
 
 #ifdef CONFIG_KTEST
-/* C7 test support (ktest/t_cache.c): is cache_lock free right now?
+/* test support (ktest/t_cache.c): is cache_lock free right now?
  * Answered by a plain read of the flag rather than a trylock, so it is safe
  * to ask from the one place that matters -- the I/O point of a path that
  * has just RELEASED the lock.  If a future edit put the lock back around

@@ -27,7 +27,7 @@ static spinlock_t smp_lock = SPINLOCK_INIT;
 static u32 s_online_count = 1; /* BSP is always online */
 static u32 s_next_cpu_id = 1;
 
-/* ---- Trampoline shared data (was kernel/rust/smp.rs, folded in 2026-10-17) ----
+/* ---- Trampoline shared data (was kernel/rust/smp.rs, folded in ) ----
  * The block arch/trampoline.S reads at physical 0x9000 -- layout documented
  * with struct trampoline_data in sys/smp.h, must match the assembly exactly
  * (8 × u64).  The struct's fields are volatile, so plain assignments are
@@ -102,9 +102,9 @@ static void copy_trampoline(void)
 }
 
 /* Send INIT-SIPI-SIPI to a specific AP and wait for readiness — the WHOLE
- * attempt (including the timeout poll) under smp_lock.  The wait used to
- * run after the unlock, which is what let a slow AP wake up in the middle
- * of the NEXT attempt and consume that attempt's shared block.
+ * attempt (including the timeout poll) under smp_lock, so a slow AP cannot
+ * wake up in the middle of the NEXT attempt and consume that attempt's
+ * shared block.
  * Returns true if AP became ready within timeout. */
 static bool ap_startup(u32 apic_id, u32 cpu_id, u64 pml4_phys)
 {

@@ -26,10 +26,10 @@ static u64 order_bit_size[MAX_ORDER]; /* actual bytes per order bitmap */
 #define BITS_BASE 0x10000UL
 
 /* PMM_WINDOW_TOP (include/mm/mm.h) caps the managed window at the size of
- * the identity map / high-half alias.  See the comment there: the old 4 GiB
- * clamp sent the seeding loop straight into unmapped VA 0x40000000 on any
+ * the identity map / high-half alias.  See the comment there: a 4 GiB
+ * clamp would send the seeding loop straight into unmapped VA 0x40000000 on any
  * real machine with >= ~1.1 GiB of RAM, and with no IDT yet installed that
- * was a triple fault, not a panic. */
+ * is a triple fault, not a panic. */
 
 static u64 base_addr, top_addr;      /* managed window */
 static u64 reserved_lo, reserved_hi; /* [lo,hi) excluded (kernel image etc.) */
@@ -149,7 +149,7 @@ void pmm_init(void)
     u64 kern_end = ALIGN_UP(VIRT_TO_PHYS((uptr)__bss_end), PAGE_SIZE);
 
     /* Not enough low RAM for the kernel image + the 16 MiB heap: say so and
-     * stop.  Falling through used to underflow kheap_place()'s subtraction,
+     * stop.  Falling through would underflow kheap_place()'s subtraction,
      * wrap top_addr to ~2^64, and then memset() the bitmap below with a
      * wrapped-around length -- wiping the live page tables at 0x50000 and
      * triple-faulting one line after the e820 dump. */
@@ -202,7 +202,7 @@ void pmm_init(void)
             (top_addr - base_addr) >> 10);
 }
 
-/* T-004 fault injection, used only by the boot self-test: while armed, the
+/* fault injection, used only by the boot self-test: while armed, the
  * next `n` frame allocations fail exactly as an empty buddy would, so every
  * OOM branch (kmalloc's two, the page-table refill, the aspace root) can be
  * driven to its error return on a machine that has plenty of memory.
@@ -280,7 +280,7 @@ static inline void irq_restore(u64 f)
 
 u64 pmm_alloc_order(int order)
 {
-    /* T-004 fault injection bypasses the stash so the OOM self-test still sees
+    /* fault injection bypasses the stash so the OOM self-test still sees
      * a dry allocator even when the per-CPU cache is warm. */
     if (__atomic_load_n(&oom_inject, __ATOMIC_RELAXED) > 0) {
         __atomic_fetch_sub(&oom_inject, 1, __ATOMIC_RELAXED);
@@ -360,7 +360,6 @@ void pmm_free_order(u64 pa, int order)
     __atomic_fetch_add(&free_pg, 1UL << order, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&pmm_lock, flags);
 }
-
 
 u64 pmm_free_bytes(void)
 { return free_pg << MIN_ORDER_BITS; }

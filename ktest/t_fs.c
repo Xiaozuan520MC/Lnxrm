@@ -38,7 +38,7 @@ static void test_abs_path(void)
     K_EXPECT(r == given);
     K_EXPECT_EQ((u8)buf[0], 0xEE);
 
-    /* overlong: refused with NULL, never cut short (C46).  A truncated
+    /* overlong: refused with NULL, never cut short. A truncated
      * path is a different path, so the caller answers LNXRM_ENAMETOOLONG
      * instead of letting the kernel look up a file nobody named.  buf
      * must not be left holding a plausible-looking shorter path and the

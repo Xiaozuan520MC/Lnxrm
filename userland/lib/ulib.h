@@ -13,7 +13,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 
 /* ---- syscall stubs ---------------------------------------------------- *
- * S3.2: every stub issues `syscall`, not `int 0x80`.  The kernel's
+ * Every stub issues `syscall`, not `int 0x80`.  The kernel's
  * entry_SYSCALL_64 takes the number from rax and the arguments from
  * rdi rsi rdx r10 r8 r9 -- the Linux six-register layout -- and `syscall`
  * itself overwrites rcx (it parks RIP there) and r11 (RFLAGS), so both are
@@ -211,7 +211,7 @@ static inline long klstat(const char *path, struct lnxrm_stat *st)
 static inline long kgettimeofday(struct lnxrm_timeval *tv, struct lnxrm_timezone *tz)
 { return syscall2(SYS_gettimeofday, (long)tv, (long)tz); }
 
-/* C27: every cached dirty sector reaches its device before this answers. */
+/* every cached dirty sector reaches its device before this answers. */
 static inline long ksync(void)
 { return syscall1(SYS_sync, 0); }
 
@@ -251,7 +251,7 @@ static inline long kgetcwd(char *buf, size_t len)
 static inline long kpipe(int fds[2])
 { return syscall1(SYS_pipe, (long)fds); }
 
-/* arch_prctl(39): the TLS door (S3.4).  `code` is one of the LNXRM_ARCH_* * values from lnxrm_abi.h -- Linux's own numbering -- and `addr` is the
+/* arch_prctl(39): the TLS door.  `code` is one of the LNXRM_ARCH_* * values from lnxrm_abi.h -- Linux's own numbering -- and `addr` is the
  * segment base to install (SET_*) or a user buffer that receives the
  * current one (GET_*), which is exactly Linux arch_prctl's shape.
  *
@@ -267,7 +267,7 @@ static inline long karch_prctl(int code, u64 addr)
 
 /* Drop (or, as root, set) this process's uid.  Root may name any uid;
  * naming a uid other than 0 clears the tier to user and every capability
- * with it -- irreversible from there, which is what makes the T-031
+ * with it irreversible from there, which is what makes the
  * checkpoints below reachable from a test. */
 static inline long ksetuid(u32 uid)
 { return syscall1(SYS_setuid, (long)uid); }

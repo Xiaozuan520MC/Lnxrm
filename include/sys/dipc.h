@@ -1,29 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* dipc_open(53) / dipc_recv(54) / dipc_send(55): driver inter-process
- * communication channels.
- *
- * A channel is a name in the kernel's own table (never a path) bound to ONE
- * struct file plus a byte ring in a shared frame.  Every open hands out a
- * reference to that same file, so mm/filepage.c's pointer-keyed cache maps
- * all openers onto one physical frame.  Channels are deliberately absent
- * from shm's namespace: no process can shm_open() its way to a driver's raw
- * stream.  The vnode is a synthesised V_REG behind file->priv, so the
- * ordinary mmap/demand-pager doors work untouched.
- *
- * The ring is one order-0 frame: a struct dipc_hdr (rd, wr) followed by the
- * payload.  The indices live in the frame so a mapping consumer can see how
- * much is waiting without a syscall; only the kernel writes them.  One
- * producer and one consumer; full is ring_next(wr) == rd, and a push into a
- * full ring drops the byte and counts it (an IRQ handler cannot block).
- *
- * A consumer finding the ring empty parks on the channel's wait list
- * (task->wait_next), guarded by dipc_lock; every wake happens outside it.
- * dipc_send uses no ring: it copies the caller's bytes into a kernel buffer
- * and calls the channel's sink, installed at create time.
- *
- * All three calls are GATE_ADMIN: speaking to a driver channel is
- * administrative, exactly like the raw key bytes and the event queue. */
+/* dipc_open() / dipc_recv() / dipc_send(): driver IPC channels.  A
+ * channel is a kernel-table name (never a path) bound to ONE struct file
+ * plus an order-0 ring frame (dipc_hdr rd/wr, then payload) that only the
+ * kernel writes.  One producer, one consumer; full means ring_next(wr) ==
+ * rd, and a push into a full ring drops the byte. */
 #pragma once
 #include <types.h>
 #include <sys/spinlock.h>

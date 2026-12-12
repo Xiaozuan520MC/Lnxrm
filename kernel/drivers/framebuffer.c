@@ -324,12 +324,12 @@ static void fb_copy_fwd(volatile void *dst, const volatile void *src, size_t n)
          * d64/s64 moved on while d/s stood still, and the tail below would
          * then re-copy already-copied bytes from the wrong offset and leave
          * the last (n % 8) bytes of the row -- the box's right edge --
-         * stale.  (2026-10-21) */
+         * stale. */
         d = (volatile u8 *)(void *)d64;
         s = (const volatile u8 *)(const void *)s64;
     }
     while (n--)
-        *d++ = *s++;
+            *d++ = *s++;
 }
 
 /* ---- double buffering ----
@@ -407,8 +407,8 @@ static void fb_mark_dirty(u32 x, u32 y, u32 w, u32 h)
  *
  * The copy runs with console_out_lock HELD: every back-surface writer
  * takes that lock for its whole write, so the surface cannot change
- * under the copy (the tear window the old lockless copy left open --
- * a scroll racing the present = two frames stacked on screen).  Callers
+ * under the copy (a scroll racing the present would stack two frames on
+ * screen).  Callers
  * that do not already hold it take it here; the console batch paths
  * (fb_console_flush, fb_present_due) already do and call the _held form
  * directly -- console_out_lock is not reentrant. */
@@ -457,7 +457,7 @@ void fb_flip(void)
 
 /* Present without taking console_out_lock.  panic() only: its caller may
  * already hold the lock (a BUG inside the console path -- taking it again
- * would spin forever with interrupts off, the T-002 self-deadlock), and if
+ * would spin forever with interrupts off, the self-deadlock), and if
  * some other CPU holds it the frame may tear -- on a machine that is dying
  * anyway, a torn last frame beats none. */
 void fb_flip_unlocked(void)
@@ -549,9 +549,8 @@ void fb_console_putc(char c)
         fbc_esc_process(fbc_ansi.buf, fbc_ansi.len);
         fbc_cursor(1); /* redraw at wherever the sequence left the cursor */
         /* This is where double buffering pays for itself on the console:
-         * ESC[H + ESC[2J used to blank the screen in front of the reader
-         * and repaint it afterwards; now the whole sequence lands as one
-         * present. */
+         * the whole sequence lands as one present instead of blanking the
+         * screen in front of the reader and repainting it afterwards. */
         fb_present_due();
         return;
     }
@@ -861,8 +860,8 @@ void fb_memtype_program(void)
 
 /* PTE cache bits for the LFB, plus a line saying what came of it.
  *
- * This used to be a flat UC (PG_PCD|PG_PWT = PAT[3]), justified by "WC would
- * mean reprogramming IA32_PAT".  It does not have to: a PTE reaches all
+ * A flat UC (PG_PCD|PG_PWT = PAT[3]) would be justified only by "WC would
+ * mean reprogramming IA32_PAT", and it does not have to: a PTE reaches all
  * eight PAT slots (index = PG_PAT*4 + PG_PCD*2 + PG_PWT), and
  * fb_memtype_program() runs first, on this CPU, so the read below is
  * guaranteed to find a WC slot (PAT[7] on firmware that rewrote the MSR,
@@ -1201,7 +1200,7 @@ void fb_puts(u32 x, u32 y, const char *s, u32 fg, u32 bg)
     }
 }
 
-/* ---- ownership (T-033): one surface, one owner ----
+/* ---- ownership: one surface, one owner ----
  * A single pid: the holder, or 0 for "free".
  *
  * fb_claim is the only path that writes it, and it has to be atomic:

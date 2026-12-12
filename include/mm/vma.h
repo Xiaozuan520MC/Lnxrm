@@ -44,7 +44,7 @@ struct vma *vma_find(const struct task *t, u64 va);
 bool vma_overlaps(const struct task *t, u64 start, u64 end);
 /* Record a fresh range.  No overlap check by design: sys_mmap has just checked
  * it on this same list, so re-scanning is only a second chance to disagree
- * (C24).  `file` is a reference the CALLER already owns that this takes over
+ *. `file` is a reference the CALLER already owns that this takes over
  * -- a failure path must drop it itself.  Returns 0 or LNXRM_ENOMEM. */
 int vma_insert(struct task *t, u64 start, u64 end, u32 prot, u32 flags,
                u64 file_off, struct file *file);

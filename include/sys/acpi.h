@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* Minimal ACPI discovery: RSDP -> RSDT/XSDT -> MADT.
- * Only what SMP + the IOAPIC need: which local APIC IDs exist, and where
- * the IOAPIC sits.
- *
- * The RSDP lives below 1 MiB and is read through the identity map.  The
- * tables it points at do NOT: real firmware parks them at the top of low
- * RAM — routinely above the identity window entry64.S lays down, where a
- * plain dereference either faults or (past 2 GiB, via the linear alias)
- * reads an unrelated frame.  acpi_init() therefore runs after vmm_init()
- * and copies every table through the one-page bounce window below. */
+/* Minimal ACPI discovery: RSDP -> RSDT/XSDT -> MADT, only what SMP and the
+ * IOAPIC need.  The RSDP is below 1 MiB and read through the identity map;
+ * the tables it points at are not, so acpi_init() copies each one through
+ * the one-page bounce window at ACPI_SCRATCH_VA, whose VA MUST stay in
+ * PD_HI[108] (see the static assert below). */
 #pragma once
 #include <types.h>
 

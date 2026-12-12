@@ -195,7 +195,7 @@ static void test_copy_to_user_readonly(void)
  * contract: always terminate the destination, never write past max, and
  * on any unreadable byte answer failure with kdst[0] == 0 instead of
  * handing back a half-string.  A source with no NUL within max keeps the
- * first max-1 bytes and forces the last to NUL. (2026-10-20) */
+ * first max-1 bytes and forces the last to NUL. */
 static void test_copy_user_str_boundaries(void)
 {
     u8 kbuf[16];

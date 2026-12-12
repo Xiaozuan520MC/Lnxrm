@@ -2,39 +2,9 @@
 
 /* ext2 namespace and file layer: path resolution, directory-entry editing,
  * the twelve fs_ops callbacks, and the mount that validates a volume.
- *
- * Shape of the driver, and why:
- *
- *  - One global lock (ext2_fs_lock, fat32.h's fat_fs_lock in another
- *    spelling) wraps every MUTATING callback.  Allocation, directory editing
- *    and the inode table all move together; without the lock two creates
- *    could pick the same free bit.
- *
- *  - C7 (2026-12-04): the pure-read callbacks (lookup, getdent, read, size,
- *    freespace, close_node) take NO lock.  They touch no shared RAM state the
- *    lock protects -- the mount geometry is immutable after mount and a
- *    vnode is per-descriptor -- so their device I/O runs with ext2_fs_lock
- *    free.  A concurrent mutation can make such a read see the state before
- *    or after its block writes (never a torn block: one ext2 block is one
- *    device request), which is the same window a reader serialised before
- *    the mutation would have been in.  Mutations keep the lock across their
- *    whole read-modify-write sequence; splitting that is what would need a
- *    validation/retry per sequence and is not what C7 asks for.
- *
- *  - A node is only "{ino, is_dir}".  Every operation re-reads the inode
- *    from disk, which is what makes two descriptors of one file agree about
- *    its length -- the coherence rule fat_size_impl() already follows.
- *
- *  - Each MUTATING callback ends in ext2_finish(): persist the free-space
- *    counters if anything was allocated.  ext2's block layer writes straight
- *    to the device, so a successful callback has no staged tail to flush;
- *    FAT32 gets the same guarantee from its journal commit, which is where
- *    this shape comes from.
- *
- * Directory entries follow Linux's ext2/dir.c exactly, because e2fsck is the
- * judge of everything here: rec_len splits when an entry is claimed and
- * merges into the previous entry when one is deleted, so the chain in a
- * block always lands exactly on the block's last byte. */
+ * Mutating callbacks hold the global ext2_fs_lock and end in ext2_finish()
+ * (persists the free-space counters); pure reads take no lock.  Directory
+ * entry rec_len split/merge follows Linux ext2/dir.c so e2fsck accepts it. */
 #include <ext2.h>
 #include <sys/rtc.h> /* wall_clock(): the timestamps a fresh inode gets */
 
@@ -732,8 +702,7 @@ static int ext2_fill_vnode(struct ext2_mount *fs, u32 ino, struct vnode *out)
     out->ino = ino;
     out->nlink = in.i_links_count;
     /* st_mode's permission bits come from the file's own mode: a 0444 file
-     * on an ext2 volume really is read-only, which FAT32's ATTR_READONLY
-     * used to be the only way to express. */
+     * on an ext2 volume really is read-only. */
     out->ro = (in.i_mode & 0222) == 0;
     out->ops = &ext2_ops;
     out->mnt_data = fs;
@@ -950,7 +919,7 @@ static int ext2_resolve_dir(struct ext2_mount *fs, const char *path, u32 *ino)
 
 /* ======================= fs_ops callbacks ======================= */
 
-/* C7 read door: no ext2_fs_lock -- see the header comment.  A lookup is a
+/* read door: no ext2_fs_lock see the header comment. A lookup is a
  * chain of block reads and one kmalloc; nothing here is state another CPU
  * owns, so holding the mutation lock across it would only make a slow disk
  * stall the whole machine. */
@@ -974,7 +943,7 @@ static int ext2_lookup_nofollow(void *mnt, const char *path, struct vnode *out)
     return ext2_fill_vnode(fs, ino, out);
 }
 
-/* C7 read door: the directory walk reads blocks; the cursor is the caller's
+/* read door: the directory walk reads blocks; the cursor is the caller's
  * own `cookie`, so no lock. */
 static int ext2_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_out *d)
 {
@@ -985,7 +954,7 @@ static int ext2_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_out
  * hole reads as zeroes -- a sparse file has no bytes on disk to return, and
  * the alternative (stale block contents) would be a disclosure.
  *
- * C7 read door: no ext2_fs_lock.  The inode is re-read from disk (the node is
+ * read door: no ext2_fs_lock. The inode is re-read from disk the node is
  * only {ino, is_dir}), so this observes whichever version the last complete
  * inode write published; a write racing the read may be missed, never torn. */
 static int ext2_read(void *mnt, void *node, u64 off, void *ubuf, size_t n)
@@ -1033,7 +1002,7 @@ static int ext2_read(void *mnt, void *node, u64 off, void *ubuf, size_t n)
         done += chunk;
     }
     kfree(tmp);
-    /* T-005: a read that died is not EOF.  `done` bytes already handed over
+    /* a read that died is not EOF. `done` bytes already handed over
      * stay handed over; with nothing delivered the error is the answer. */
     rc = err ? (done ? (int)done : err) : (int)done;
 out:
@@ -1044,7 +1013,7 @@ out:
  * link itself; the copy is truncated to `bufsz` (readlink has no
  * terminator and no "too small" error) while the return value stays the
  * full target length, which is what lets a caller detect truncation.
- * C7 read door: inode + blocks only, no ext2_fs_lock. */
+ * read door: inode + blocks only, no ext2_fs_lock. */
 static int ext2_readlink(void *mnt, void *node, char *buf, size_t bufsz)
 {
     struct ext2_mount *fs = mnt;
@@ -1147,7 +1116,7 @@ out:
     return rc;
 }
 
-/* C7 read door: one inode read, no FS lock. */
+/* read door: one inode read, no FS lock. */
 static u64 ext2_size(void *mnt, void *node)
 {
     struct ext2_mount *fs = mnt;
@@ -1166,7 +1135,7 @@ static void ext2_close_node(void *mnt, void *node)
     kfree(node); /* a node is {ino, is_dir}: nothing on disk to release */
 }
 
-/* C7 read door: a snapshot of an in-memory counter, no FS lock.  Racing a
+/* read door: a snapshot of an in-memory counter, no FS lock. Racing a
  * mutation can answer the pre- or post-operation count; either is a valid
  * answer for a free-space query that was never atomic anyway. */
 static u64 ext2_freespace(void *mnt)

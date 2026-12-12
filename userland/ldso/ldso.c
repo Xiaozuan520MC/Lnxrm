@@ -1,20 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/* ld.so -- this system's dynamic linker (userland/ldso).
- *
- * The kernel maps a PT_INTERP image beside the program, fills an auxiliary
- * vector and jumps here.  This file reads the program's PT_DYNAMIC, loads
- * every DT_NEEDED object at a chosen base, applies every relocation, and
- * returns the program's entry for entry.S.
- *
- * Two choices keep it small: it carries no PT_DYNAMIC of its own, so it
- * needs no self-relocation before it can work; and binding is eager, so the
- * PLT's lazy resolver is never entered and no link_map state exists.
- * Objects are mapped straight from their files -- only the ELF header and
- * phdrs are read here.
- *
- * It must not link libulib.so (it is what ld.so loads); ulib's static
- * inline syscall wrappers are all it uses. */
+/* ld.so -- this system's dynamic linker.  The kernel maps a PT_INTERP image
+ * beside the program and jumps here; this file reads the program's PT_DYNAMIC,
+ * maps every DT_NEEDED object at a chosen base, applies relocations eagerly
+ * and returns the entry for entry.S.  It has no PT_DYNAMIC of its own, so no
+ * self-relocation is needed, and must not link libulib.so. */
 #include "ulib.h"
 #include <types.h> /* PAGE_SIZE and the alignment macros: the same values
                     * the kernel maps with, so a segment cannot be placed
@@ -1424,8 +1414,8 @@ static struct object *handle_object(void *handle)
     return o;
 }
 
-/* Constructors run after the transaction commits: they are the loaded
- * program's own code, and a failure in one must not make ld.so unmap
+    /* Constructors run after the transaction commits: they are the loaded
+     * program's own code, and a failure in one must not make ld.so unmap
  * objects the program already holds handles to.  Dependencies run before
  * dependents (reverse BFS). */
 static void init_group(struct object *root)

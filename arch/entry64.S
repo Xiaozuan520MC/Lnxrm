@@ -620,8 +620,8 @@ sysret_ok:
                                  ; to *compatibility* mode -- i.e. wrong CS.L.
 
 ; IPI vectors 0xF0..0xF2 — must push the real vector number, not 19.
-; (idt_init used to alias 49..255 onto isr19, so a reschedule IPI was
-; delivered as #XM and panicked the idle CPU.)
+; (if the IDT aliased 49..255 onto isr19, a reschedule IPI would be
+; delivered as #XM and panic the idle CPU.)
 global isr240
 isr240:                                 ; 0xF0 reschedule
     push QWORD 0

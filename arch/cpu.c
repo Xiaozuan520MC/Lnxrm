@@ -89,7 +89,7 @@ void tss_set_rsp0(u64 rsp)
          * RSP from here instead of from the TSS.  The two are the same
          * number by construction: keeping them together in this one
          * function is what stops a future second rsp0 writer from leaving
-         * the `syscall` door pointed at a stale stack. (2026-11-27) */
+         * the `syscall` door pointed at a stale stack. */
         ci->entry_stack_top = rsp;
     }
 }
@@ -188,7 +188,7 @@ static void pit_handler(struct intr_frame *f)
          * BSP advances -- one present per couple of ticks, not one per
          * CPU.  It is a couple of instructions when nothing drew. */
         fb_tick_flush();
-        /* C27: once a second, hand every cached dirty sector of every
+        /* once a second, hand every cached dirty sector of every
          * device to its device.  BSP-only like the rest of this branch:
          * the machine has one durability clock, not one per CPU.  The
          * function itself stays silent during the boot self-tests (no
@@ -224,13 +224,13 @@ void pit_init(u32 hz)
 }
 
 /* ---- shared LAPIC timer calibration + TSC rate ----
- *
+     *
  * One measurement window serves both consumers:
  *   - s_lapic_period: LAPIC ticks per HZ period, loaded by EVERY CPU's
  *     timer (calibrating per-AP would race the BSP for the PIT latch).
  *   - s_tsc_per_ms:   TSC ticks per millisecond, used by mdelay().
  *     Measured across the same PIT window instead of assuming ~2 GHz.
- *
+     *
  * Must run on the BSP before smp_init() — see main.c. */
 static u32 s_lapic_period;
 static u64 s_tsc_per_ms;
