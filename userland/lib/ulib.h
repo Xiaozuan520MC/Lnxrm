@@ -300,6 +300,123 @@ static inline long kfb_puts(int fd, struct lnxrm_fb_str *s)
 static inline long kfb_flip(int fd)
 { return kioctl(fd, LNXRM_FBIO_FLIP, 0); }
 
+/* ---- mmap + direct write: the blit path -------------------------------
+ *
+ * The kernel describes the stored pixel once (kfb_layout) and never assumes
+ * a colour format; a program maps the back surface and packs 0x00RRGGBB
+ * into that description itself.  kfb_pack_px() is that packing for any
+ * layout the descriptor can name -- truecolour of any channel order, or the
+ * paletted 8bpp cube.
+ *
+ *   long fd = kfb_open();
+ *   struct lnxrm_fb_layout l;
+ *   if (kfb_layout(fd, &l) < 0) ...
+ *   void *fb = kfb_map(fd, (long)l.pitch * l.height);
+ *   kfb_blit(fd, fb, &l, rgb, x, y, w, h, w);  // src rows hold w u32 each
+ *   kfb_unmap(fb, (long)l.pitch * l.height);
+ *
+ * 0x00RRGGBB -> the stored pixel.  Everything comes from the descriptor:
+ * channel position/width in `l`, and the cube table for paletted modes. */
+static inline u32 kfb_pack_px(const struct lnxrm_fb_layout *l, u32 rgb)
+{
+    u32 r = (rgb >> 16) & 0xff, g = (rgb >> 8) & 0xff, b = rgb & 0xff;
+    if (l->kind == LNXRM_FB_KIND_INDEXED) {
+        /* nearest of {0,55,95,135,175,215}, first wins a tie -- the same
+         * quantisation fb_rgb_px() uses for the text console's pixels. */
+        static const u8 lv[6] = {0, 55, 95, 135, 175, 215};
+        u32 rl = 0, gl = 0, bl = 0;
+        int rd = 0x7fffffff, gd = 0x7fffffff, bd = 0x7fffffff;
+        for (u32 i = 0; i < 6; i++) {
+            int d = (int)lv[i] - (int)r; if (d < 0) d = -d;
+            if (d < rd) { rd = d; rl = i; }
+            d = (int)lv[i] - (int)g; if (d < 0) d = -d;
+            if (d < gd) { gd = d; gl = i; }
+            d = (int)lv[i] - (int)b; if (d < 0) d = -d;
+            if (d < bd) { bd = d; bl = i; }
+        }
+        return 16u + 36u * rl + 6u * gl + bl;
+    }
+    u32 px = 0;
+    if (l->r_size)
+        px |= ((r >> (8 - l->r_size)) & ((1u << l->r_size) - 1)) << l->r_pos;
+    if (l->g_size)
+        px |= ((g >> (8 - l->g_size)) & ((1u << l->g_size) - 1)) << l->g_pos;
+    if (l->b_size)
+        px |= ((b >> (8 - l->b_size)) & ((1u << l->b_size) - 1)) << l->b_pos;
+    return px;
+}
+
+static inline long kfb_layout(int fd, struct lnxrm_fb_layout *l)
+{ return kioctl(fd, LNXRM_FBIO_LAYOUT, (u64)l); }
+static inline long kfb_present(int fd, struct lnxrm_fb_rect *r)
+{ return kioctl(fd, LNXRM_FBIO_PRESENT, (u64)r); }
+/* Map the whole back surface (MAP_SHARED, read/write) or NULL.  NULL also
+ * means single-buffered mode: there is no back surface to map. */
+void *kfb_map(int fd, long bytes);
+long kfb_unmap(void *fb, long bytes);
+/* Write the `w`x`h` 0x00RRGGBB block at (x,y) into the mapping and present
+ * that box.  `src` rows are `src_pitch` u32 apart (0 = tight, w).  Refuses a
+ * box outside the mode rather than clipping it.  Returns 0 or a negative
+ * errno (EINVAL from either check, or whatever PRESENT answered). */
+long kfb_blit(int fd, void *fb, const struct lnxrm_fb_layout *l, const u32 *src,
+              u32 x, u32 y, u32 w, u32 h, u32 src_pitch);
+
+/* ---- driver metadata (.km) ---------------------------------------------
+ *
+ * A module describes itself with one fixed-layout record in its own
+ * section, so the record travels with the binary and cannot drift from it
+ * (no side file to forget).  init finds it by scanning the file for
+ * LNXRM_KMOD_MAGIC -- section order is the linker's business, so it may sit
+ * anywhere in the image, and no ELF parsing is needed.
+ *
+ * The fields are hints for the service manager: what to call this module,
+ * which device nodes must exist before it is started, extra argv words, and
+ * ordering.  They are NOT an authority: the kernel still decides whether an
+ * open succeeds (claim, role gate, command whitelist). */
+#define LNXRM_KMOD_MAGIC "LKMOD001"
+#define LNXRM_KMOD_VERSION 1
+
+/* flags */
+#define LNXRM_KMOD_MANAGED 0x0001u /* init restarts this process if it dies */
+
+struct lnxrm_kmod_meta {
+    char magic[sizeof(LNXRM_KMOD_MAGIC)]; /* the 8 bytes plus their NUL */
+    u16 version;
+    u16 size;          /* sizeof this record: a mismatch means "untrusted" */
+    char name[24];     /* module identity; defaults to the file name */
+    char requires[96]; /* comma-separated /dev paths that must exist */
+    char args[64];     /* whitespace-separated extra argv words */
+    int16_t priority;  /* lower starts first; equal keeps directory order */
+    u16 flags;         /* LNXRM_KMOD_MANAGED */
+};
+
+/* One module's declaration.  Invoke once at file scope; the length checks
+ * are compile-time so a too-long string is a build error, not a silently
+ * truncated requirement. */
+#define LNXRM_KMOD_META(nm, req, av, prio, fl)                                 \
+    _Static_assert(sizeof(nm) <= sizeof(((struct lnxrm_kmod_meta *)0)->name),   \
+                   "kmod name too long");                                      \
+    _Static_assert(sizeof(req) <= sizeof(((struct lnxrm_kmod_meta *)0)->requires), \
+                   "kmod requires too long");                                  \
+    _Static_assert(sizeof(av) <= sizeof(((struct lnxrm_kmod_meta *)0)->args),   \
+                   "kmod args too long");                                      \
+    static const struct lnxrm_kmod_meta lnxrm_kmod_meta_                       \
+        __attribute__((used, section(".kmod_meta"))) = {                       \
+            .magic = LNXRM_KMOD_MAGIC,                                         \
+            .version = LNXRM_KMOD_VERSION,                                     \
+            .size = (u16)sizeof(struct lnxrm_kmod_meta),                       \
+            .name = nm,                                                        \
+            .requires = req,                                                   \
+            .args = av,                                                        \
+            .priority = (int16_t)(prio),                                       \
+            .flags = (u16)(fl),                                                \
+    }
+
+/* Read the record of an open .km file.  1: valid record copied to `out`;
+ * 0: no record (a module that predates the manifest -- still spawnable);
+ * -1: a record exists but cannot be trusted (version/size/termination). */
+int kmod_meta_read(int fd, struct lnxrm_kmod_meta *out);
+
 /* ---- mini libc ---- */
 size_t xstrlen(const char *);
 void xputs(const char *);

@@ -38,6 +38,18 @@ struct dev_ops {
      * it.  A refusal answers NULL and writes the negative errno to *err;
      * the `open` hook is not run in that case. */
     struct file *(*backing)(struct dev *d, int flags, long *err);
+    /* Optional: map device memory into user space.  Called once, from
+     * mmap(), with the page-aligned byte range the caller asked for and the
+     * MAP_* word; the hook validates the range (and claims whatever the
+     * device owns) and answers 0, or a negative errno.  From then on
+     * mmap_pa() below answers every faulting page.  NULL = not mappable,
+     * and mmap() on the node answers EINVAL. */
+    long (*mmap)(struct dev *d, u64 off, u64 len, u32 flags);
+    /* Physical address of the page holding byte `off`, or 0 when `off` is
+     * outside the range mmap() accepted (that fault is fatal).  Only called
+     * for pages inside an accepted range; the frames stay the device's, so
+     * the mapping is never written back and never freed on unmap. */
+    u64 (*mmap_pa)(struct dev *d, u64 off);
 };
 
 struct dev {

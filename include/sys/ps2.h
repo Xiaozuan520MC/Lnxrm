@@ -25,6 +25,14 @@ long sys_ps2_write(u64 role, u64 val);
 long sys_ps2_read(u64 role);
 long sys_ps2_irq(u64 role, u64 on);
 
+/* The /dev doors' command whitelist.  vfs.c calls ps2_cmd_allowed() before
+ * forwarding a byte from /dev/ps2-kbd or /dev/ps2-mouse (write, and CMD
+ * ioctl); false means -EINVAL and nothing reaches the controller.  A
+ * command that takes a parameter arms the NEXT byte, which is validated by
+ * kind.  ps2_cmd_reset() drops that pending state on open/close. */
+bool ps2_cmd_allowed(int role, u8 byte);
+void ps2_cmd_reset(int role);
+
 /* IRQ door: consume and route at most one byte for `role`; answers whether
  * a byte was consumed.  IRQ1 calls it once, IRQ12 loops it.  A pending byte
  * of the other role, or a role still in its claim window, answers false and

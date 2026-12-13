@@ -20,7 +20,7 @@
 static bool sig_default_terminates(int sig)
 {
     return sig == SIGINT || sig == SIGTERM || sig == SIGQUIT || sig == SIGILL ||
-           sig == SIGABRT || sig == SIGSEGV;
+           sig == SIGABRT || sig == SIGSEGV || sig == SIGKILL;
 }
 
 /* True when `sig` is currently a no-op for task `t`: either the caller

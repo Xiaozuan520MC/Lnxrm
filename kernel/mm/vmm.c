@@ -285,7 +285,11 @@ void vmm_destroy_user_aspace(u64 root)
                 }
                 u64 *pt = ptable_ptr(pd[i2] & ~0xfff);
                 for (int i1 = 0; i1 < 512; i1++)
-                    if (pt[i1] & PG_P) pmm_free(pt[i1] & PTE_PA_MASK);
+                    /* PG_DEV: the frame is the device's (a /dev/fb0 mapping
+                     * of the back surface), so tearing this aspace down only
+                     * drops the PTE -- freeing it would hand the console's
+                     * drawing buffer to the buddy mid-frame. */
+                    if ((pt[i1] & PG_P) && !(pt[i1] & PG_DEV)) pmm_free(pt[i1] & PTE_PA_MASK);
                 pmm_free(pd[i2] & ~0xfff);
             }
             pmm_free(pdpt[i3] & ~0xfff);

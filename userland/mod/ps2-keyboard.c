@@ -12,6 +12,12 @@
 #define ROLE_PATH "/dev/ps2-kbd"
 #define CHAN_PATH "/dev/dipc-kbd"
 
+/* What init needs before this module may start: the role node it claims and
+ * the channel it writes decoded keys to.  Names only -- the kernel still
+ * decides whether the opens succeed. */
+LNXRM_KMOD_META("ps2-keyboard", "/dev/ps2-kbd,/dev/dipc-kbd", "", 10,
+                LNXRM_KMOD_MANAGED);
+
 static long read_byte(int pfd, int budget_ms)
 {
     for (int ms = 0; ms < budget_ms; ms++) {

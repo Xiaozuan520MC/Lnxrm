@@ -7,6 +7,7 @@
  * the same struct intr_frame, which is why nothing below knows or cares
  * which one it was entered from. (S3.2) */
 #include <sys/vfs.h>
+#include <sys/dev.h>
 #include <sys/pipe.h>
 #include <sys/shm.h>
 #include <sys/sched.h>
@@ -150,21 +151,44 @@ static long sys_mmap(u64 addr, u64 len, u64 prot, u64 flags, long fd, u64 offset
      * say no is knowable from the descriptor alone, and a refusal must not
      * have cost a VMA node. */
     struct file *ff = NULL;
+    struct dev *dmap = NULL;
     if (fd >= 0) {
         if (fd >= NR_FDS || !current->fds[fd]) return LNXRM_EBADF;
         ff = current->fds[fd];
-        if (ff->is_dir || !ff->priv) return LNXRM_EINVAL;
-        struct vnode *vn = ff->priv;
-        if (vn->type != V_REG) return LNXRM_EINVAL; /* no device, no directory */
-        int mode = ff->flags & (O_RDONLY | O_WRONLY | O_RDWR);
-        /* Every mapping READS its file -- that is what fills a page -- so
-         * O_WRONLY is not enough, exactly as read() on it would fail. */
-        if (mode != O_RDONLY && mode != O_RDWR) return LNXRM_EBADF;
-        /* ...and a shared range with PROT_WRITE will be written back
-         * through this same descriptor, so it must be open for writing. */
-        if ((flags & LNXRM_MAP_SHARED) && (prot & LNXRM_PROT_WRITE) &&
-            mode != O_RDWR)
-            return LNXRM_EACCES;
+        if (ff->is_dir) return LNXRM_EINVAL;
+        /* A device descriptor carries the device itself (`drv`), not a
+         * vnode copy -- see file_alloc().  Only a device whose ops table has
+         * an mmap door can turn into device memory; every other fd is the
+         * regular-file path below. */
+        struct dev *d = (struct dev *)ff->drv;
+        if (d && d->ops->mmap) {
+            /* Device memory.  There is nothing to read into a frame and
+             * nothing to write back: the pages ARE the device's, so only a
+             * shared, non-executable mapping makes sense, and the
+             * descriptor must be writable because writing the mapping is
+             * the whole point.  The hook validates the range and claims the
+             * device; the descriptor reference below keeps the open count
+             * -- and with it the claim -- alive until the last VMA goes. */
+            if (!(flags & LNXRM_MAP_SHARED)) return LNXRM_EINVAL;
+            if (prot & LNXRM_PROT_EXEC) return LNXRM_EINVAL;
+            if ((ff->flags & (O_RDONLY | O_WRONLY | O_RDWR)) != O_RDWR)
+                return LNXRM_EACCES;
+            long r = d->ops->mmap(d, offset, size, (u32)flags);
+            if (r < 0) return r;
+            dmap = d;
+        } else {
+            struct vnode *vn = ff->priv;
+            if (!vn || vn->type != V_REG) return LNXRM_EINVAL;
+            int mode = ff->flags & (O_RDONLY | O_WRONLY | O_RDWR);
+            /* Every mapping READS its file -- that is what fills a page -- so
+             * O_WRONLY is not enough, exactly as read() on it would fail. */
+            if (mode != O_RDONLY && mode != O_RDWR) return LNXRM_EBADF;
+            /* ...and a shared range with PROT_WRITE will be written back
+             * through this same descriptor, so it must be open for writing. */
+            if ((flags & LNXRM_MAP_SHARED) && (prot & LNXRM_PROT_WRITE) &&
+                mode != O_RDWR)
+                return LNXRM_EACCES;
+        }
         __sync_fetch_and_add(&ff->refcnt, 1); /* owned by the VMA from here */
     }
 
@@ -200,7 +224,7 @@ static long sys_mmap(u64 addr, u64 len, u64 prot, u64 flags, long fd, u64 offset
     }
 
     int rc = vma_insert(current, start, start + size, (u32)(prot & 0x7),
-                        (u32)flags, offset, ff);
+                        (u32)flags, offset, ff, dmap);
     if (rc < 0) {
         if (ff) vfs_close_file(ff); /* the insert never took the reference */
         return rc;
@@ -241,9 +265,15 @@ static long sys_munmap(u64 addr, u64 len)
     if (rc < 0) return rc;
 
     for (u64 va = addr; va < end; va += PAGE_SIZE) {
+        /* Read the flags BEFORE the entry goes: a PG_DEV page is the device's
+         * own frame (the framebuffer back surface), not one this address space
+         * ever owned -- unmapping drops the PTE and nothing else.  Handing it
+         * to pmm_free() is how the buddy ended up with frames the console was
+         * still drawing into. */
+        u64 pte = vmm_user_pte(current->pml4, va);
         u64 pa = vmm_unmap_user(current->pml4, va);
         if (!pa) continue;
-        pmm_free(pa);
+        if (!(pte & PG_DEV)) pmm_free(pa);
         /* the frame may have been the last in its 2 MiB region: hand the
          * now-empty tables back too, or every mmap into a fresh region
          * permanently costs two frames (t_mmap's buddy-exact teardown
@@ -287,6 +317,18 @@ static long sys_mprotect(u64 addr, u64 len, u64 prot)
     u64 end = addr + size;
     if (end < addr || !vmm_is_user_range(addr, end)) return LNXRM_EINVAL;
     prot &= 0x7; /* forward-compatible: unknown bits mean nothing today */
+
+    /* Device memory is data the process writes into a surface it claimed;
+     * it is never a code page, so asking for EXEC over one is refused
+     * rather than silently mapped NX. */
+    if (prot & LNXRM_PROT_EXEC) {
+        for (u64 pg = addr; pg < end;) {
+            struct vma *v = vma_find(current, pg);
+            if (!v) { pg += PAGE_SIZE; continue; }
+            if (v->dev) return LNXRM_EACCES;
+            pg = v->end;
+        }
+    }
 
     /* Coverage first, changes second.  Walk in strides: a page inside a VMA
      * is covered whatever its state (untouched is fine -- the VMA will speak

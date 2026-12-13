@@ -13,6 +13,7 @@
  * whole frame or the previous one, never a half-drawn one.  See FB_DB_*
  * in framebuffer.h for the window the back surface lives in. */
 #include <framebuffer.h>
+#include <abi/lnxrm_abi.h>
 #include <console.h>
 #include <boot.h>
 #include <mm/mm.h>
@@ -467,6 +468,51 @@ void fb_flip_unlocked(void)
 }
 
 int fb_double_buffered(void) { return fb_back != NULL; }
+
+/* ---- the mmap door on /dev/fb0 ---------------------------------------- *
+ *
+ * The back surface is built from single buddy frames (fb_back_init), so
+ * there is no base physical address to hand out; this table is the page
+ * list the demand pager asks for.  Only meaningful while fb_back is set:
+ * single-buffered mode answers 0 from fb_back_bytes() and mmap() refuses. */
+static u64 fb_back_pa_tab[FB_DB_MAX_BYTES / 4096];
+static u32 fb_back_npages;
+
+u64 fb_back_bytes(void) { return fb_back ? (u64)fb_pitch * fb_height : 0; }
+
+u64 fb_back_page_pa(u64 off)
+{
+    u64 bytes = fb_back_bytes();
+    if (!bytes || off >= bytes) return 0;
+    u32 i = (u32)(off / PAGE_SIZE);
+    if (i >= fb_back_npages) return 0;
+    return fb_back_pa_tab[i];
+}
+
+/* The mmap door's dirty notification: the caller wrote the pixels itself,
+ * so only it knows the box; mark it and let the present copy it. */
+void fb_mark_dirty_rect(u32 x, u32 y, u32 w, u32 h) { fb_mark_dirty(x, y, w, h); }
+
+/* Everything ring3 needs to turn 0x00RRGGBB into stored pixels itself.  The
+ * kernel keeps no opinion here: it reports the mode it is in, and the channel
+ * fields are exactly what fb_pack() uses for its own drawing. */
+void fb_layout_describe(struct lnxrm_fb_layout *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->width = fb_width;
+    out->height = fb_height;
+    out->pitch = fb_pitch;
+    out->bpp = fb_bpp;
+    out->pxsz = fb_pxsz;
+    out->r_pos = fb_r_pos;
+    out->r_size = fb_r_size;
+    out->g_pos = fb_g_pos;
+    out->g_size = fb_g_size;
+    out->b_pos = fb_b_pos;
+    out->b_size = fb_b_size;
+    out->kind = fb_pxsz == 1 ? LNXRM_FB_KIND_INDEXED : LNXRM_FB_KIND_TRUECOLOR;
+    out->flags = fb_back ? LNXRM_FB_LAYOUT_MAPPABLE : 0;
+}
 
 /* The gate on every console-initiated present: the printer owns the
  * screen only while jiffies is still 0 (before the first tick no tick is
@@ -938,6 +984,7 @@ static u64 fb_lfb_pte_flags(u64 pa, u64 len)
 static void fb_back_init(void)
 {
     u64 size = (u64)fb_pitch * fb_height;
+    fb_back_npages = 0; /* not mappable until the whole surface exists */
     if (!size || size > FB_DB_MAX_BYTES) {
         /* !size cannot happen (fb_init() rejected zero-pitch and
          * zero-height modes first) -- but fb_ptr would become an
@@ -965,9 +1012,11 @@ static void fb_back_init(void)
          * drawing into WB RAM is the point: the slow aperture gets one
          * wide copy per flip instead of one uncached store per pixel. */
         vmm_map_kernel_page(FB_DB_VMA + off, pa, PG_P | PG_W);
+        fb_back_pa_tab[off / PAGE_SIZE] = pa;
     }
     fb_back = (volatile u8 *)FB_DB_VMA;
     fb_ptr = fb_back;
+    fb_back_npages = (u32)(need / PAGE_SIZE); /* mmap may hand these out now */
     kprintf("[fb] double buffered: back %p (%lu KiB, WB RAM) -> LFB on flip\n",
             (void *)fb_back, (unsigned long)(need >> 10));
 }

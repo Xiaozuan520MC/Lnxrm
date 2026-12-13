@@ -378,14 +378,37 @@ struct lnxrm_fb_str {
     const char *str;
 };
 
+/* What a mapped pixel actually looks like.  The kernel never assumes a
+ * colour format: it describes the stored pixel -- bit position and width per
+ * channel, bytes per pixel, row stride -- and ring3 packs 0x00RRGGBB into it
+ * itself before writing into the mapped surface.  `kind` selects the packing
+ * family: 0 = truecolour with the six channel fields below, 1 = paletted
+ * 8bpp whose index is 16 + 36*L(r) + 6*L(g) + L(b), where L() picks the
+ * nearest of the 6 cube levels {0,55,95,135,175,215}.  `flags` bit0 says the
+ * back surface exists and can be mapped. */
+struct lnxrm_fb_layout {
+    uint32_t width, height;  /* pixels */
+    uint32_t pitch;          /* bytes per row, >= width * pxsz */
+    uint32_t bpp, pxsz;      /* depth, and bytes per STORED pixel */
+    uint32_t r_pos, r_size;  /* channel: bit offset in the stored pixel, width */
+    uint32_t g_pos, g_size;
+    uint32_t b_pos, b_size;
+    uint32_t kind;           /* LNXRM_FB_KIND_* */
+    uint32_t flags;          /* LNXRM_FB_LAYOUT_* */
+};
+#define LNXRM_FB_KIND_TRUECOLOR 0
+#define LNXRM_FB_KIND_INDEXED   1
+#define LNXRM_FB_LAYOUT_MAPPABLE 1u
+
 LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_info) == 16, "fb_info ABI");
+LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_layout) == 52, "fb_layout ABI");
 LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_rect) == 20, "fb_rect ABI");
 LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_char) == 20, "fb_char ABI");
 LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_str) == 24, "fb_str ABI");
 
 /* ioctl(70) request codes for the /dev/fb0 character device.  The device
  * owns its whole command space (the dispatcher interprets neither scalar),
- * so these six are the drawing surface: a
+ * so these eight are the drawing surface: a
  * program opens /dev/fb0 once -- CAP_FB is checked there -- and then draws
  * through the descriptor.  Arguments:
  *   INFO  -> struct lnxrm_fb_info *   (kernel fills, draws nothing)
@@ -393,13 +416,18 @@ LNXRM_STATIC_ASSERT(sizeof(struct lnxrm_fb_str) == 24, "fb_str ABI");
  *   FILL  -> struct lnxrm_fb_rect *
  *   CHAR  -> struct lnxrm_fb_char *
  *   PUTS  -> struct lnxrm_fb_str *
- *   FLIP  -> no argument (publishes what was drawn) */
+ *   FLIP  -> no argument (publishes what was drawn)
+ *   LAYOUT-> struct lnxrm_fb_layout * (describes the stored pixel; no owner gate)
+ *   PRESENT -> struct lnxrm_fb_rect * (mark that box dirty, then flip: the
+ *              mapped-surface door -- the caller wrote the pixels itself) */
 #define LNXRM_FBIO_INFO  0xFB00
 #define LNXRM_FBIO_CLEAR 0xFB01
 #define LNXRM_FBIO_FILL  0xFB02
 #define LNXRM_FBIO_CHAR  0xFB03
 #define LNXRM_FBIO_PUTS  0xFB04
 #define LNXRM_FBIO_FLIP  0xFB05
+#define LNXRM_FBIO_LAYOUT  0xFB06
+#define LNXRM_FBIO_PRESENT 0xFB07
 
 /* input-stack device requests. Each /dev character device owns its
  * own command space exactly like /dev/fb0, and every multi-field request

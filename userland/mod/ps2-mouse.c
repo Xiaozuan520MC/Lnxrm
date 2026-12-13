@@ -12,6 +12,12 @@
 #define ROLE_PATH "/dev/ps2-mouse"
 #define CHAN_PATH "/dev/dipc-mouse"
 
+/* What init needs before this module may start: the role node it claims and
+ * the channel it writes packets to.  Names only -- the kernel still decides
+ * whether the opens succeed. */
+LNXRM_KMOD_META("ps2-mouse", "/dev/ps2-mouse,/dev/dipc-mouse", "", 20,
+                LNXRM_KMOD_MANAGED);
+
 /* One reply byte, polling briefly before sleeping: a normal device
  * answers in well under a millisecond, a reset may take ~750 ms. */
 static long read_byte(int pfd, int budget_ms)

@@ -10,6 +10,7 @@
 #include <mm/filepage.h>
 #include <mm/pagefault.h>
 #include <sys/vfs.h>
+#include <sys/dev.h>
 #include <console.h>
 
 /* How far the stack may grow below its initial mapping.  Below the growth
@@ -155,6 +156,21 @@ static bool demand_page(struct intr_frame *f, u64 cr2)
     if (quota && t->mem_pages + 1 > quota) return false;
 
     u64 pa;
+    if (v->dev) {
+        /* Device memory: the page is the device's own frame, so it is never
+         * freed here and never metered against the memory budget -- the
+         * mapping does not own it.  W and NX come from the VMA; EXEC was
+         * refused at mmap() time.  A 0 answer means the offset fell outside
+         * the range the device accepted, which is a fatal fault. */
+        pa = v->dev->ops->mmap_pa(v->dev, v->file_off + (page - v->start));
+        if (!pa) return false;
+        if (vmm_map_user(t->pml4, page, pa, (v->prot & LNXRM_PROT_WRITE) != 0, true, false) < 0)
+            return false;
+        /* PG_DEV is what tells munmap and aspace teardown that this frame is
+         * the device's: neither pmm_free() it. */
+        u64 pte = vmm_user_pte(t->pml4, page);
+        return vmm_user_pte_write(t->pml4, page, pte | PG_DEV) == 0;
+    }
     if (v->file) {
         /* File-backed: the bytes come from the file at the offset this VMA
          * names, not from the zero page.  MAP_SHARED asks the cache for THE

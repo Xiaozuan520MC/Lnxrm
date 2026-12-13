@@ -784,6 +784,64 @@ static void test_input_waitlist_atomicity(void)
     task_free_slot(t2);
 }
 
+/* The /dev command whitelist: ps2_dev_write()/LNXRM_PS2IO_CMD refuse any
+ * byte ps2_cmd_allowed() rejects, so this table is the whole command
+ * surface a ring3 owner has.  Pure function -- no controller traffic, so
+ * this case cannot disturb the ring/IRQ counts the cases above pin. */
+static void test_ps2_cmd_whitelist(void)
+{
+    ps2_cmd_reset(LNXRM_PS2_KBD);
+    ps2_cmd_reset(LNXRM_PS2_MOUSE);
+
+    /* the keyboard module's own sequence */
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0xFF)); /* reset */
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0xF6)); /* set defaults */
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0xF4)); /* enable scanning */
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0xEE)); /* echo */
+    /* controller escapes are not a device command the owner may send */
+    K_EXPECT(!ps2_cmd_allowed(LNXRM_PS2_KBD, 0xD4)); /* next byte to AUX */
+    K_EXPECT(!ps2_cmd_allowed(LNXRM_PS2_KBD, 0x60)); /* write config byte */
+    K_EXPECT(!ps2_cmd_allowed(LNXRM_PS2_KBD, 0x20)); /* read config byte */
+    K_EXPECT(!ps2_cmd_allowed(LNXRM_PS2_KBD, 0xA7)); /* disable aux port */
+
+    /* 0xF3 takes any typematic byte, 0xED only the three LED bits */
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0xF3));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0xAB));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0xF3));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0x00));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0xED));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0x07));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0xED));
+    K_EXPECT(!ps2_cmd_allowed(LNXRM_PS2_KBD, 0x08)); /* bit 3 is not an LED */
+    /* a refused parameter disarms: the next byte is read as a command */
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_KBD, 0xEE));
+
+    /* the mouse module's own sequence, plus the two checked parameters */
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 0xFF));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 0xF6));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 0xF4));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 0xF3));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 200)); /* wheel-probe triple */
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 0xF3));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 80));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 0xF2));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 0xF0));
+    K_EXPECT(!ps2_cmd_allowed(LNXRM_PS2_MOUSE, 201)); /* not one of the ten */
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 0xE8));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 3));
+    K_EXPECT(ps2_cmd_allowed(LNXRM_PS2_MOUSE, 0xE8));
+    K_EXPECT(!ps2_cmd_allowed(LNXRM_PS2_MOUSE, 4)); /* resolution stops at 3 */
+    K_EXPECT(!ps2_cmd_allowed(LNXRM_PS2_MOUSE, 0xD4)); /* no AUX switch */
+
+    /* a role number outside the two devices has no table at all */
+    K_EXPECT(!ps2_cmd_allowed(-1, 0xEE));
+    K_EXPECT(!ps2_cmd_allowed(2, 0xEE));
+
+    /* leave no armed parameter behind for the next case */
+    ps2_cmd_reset(LNXRM_PS2_KBD);
+    ps2_cmd_reset(LNXRM_PS2_MOUSE);
+}
+
 KTEST("input", KTEST_LATE, test_input_syscall_surface);
 KTEST("input", KTEST_LATE, test_input_keyboard_events);
 KTEST("input", KTEST_LATE, test_input_keycodes);
@@ -792,3 +850,4 @@ KTEST("input", KTEST_LATE, test_input_ps2_deferred_restore);
 KTEST("input", KTEST_LATE, test_input_mouse_events);
 KTEST("input", KTEST_LATE, test_input_queue_fill_drop_order);
 KTEST("input", KTEST_LATE, test_input_waitlist_atomicity);
+KTEST("input", KTEST_LATE, test_ps2_cmd_whitelist);

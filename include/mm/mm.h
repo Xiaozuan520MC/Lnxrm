@@ -129,6 +129,14 @@ u64 vmm_count_user_pages(u64 root);
  * WITHOUT PG_COW is a genuinely read-only page (text/.rodata) and stays a
  * SIGSEGV.  Lives here so the page-table vocabulary stays in one header. */
 #define PG_COW 0x200
+/* Software bit 10 of a 4 KiB PTE: DEVICE memory.  The frame came from
+ * dev->ops->mmap_pa() -- it belongs to the device, not to this address
+ * space -- so nothing that drops user mappings may hand it back to the
+ * buddy: munmap and address-space teardown clear the mapping and leave the
+ * memory alone (the framebuffer's back surface is still being drawn into and
+ * presented from after its client goes away).  Bits 9..11 are ignored by the
+ * CPU. */
+#define PG_DEV 0x400
 /* In a PDE this bit means "big page"; in a 4 KiB PTE it is the third PAT index
  * bit, which is how a mapping reaches a memory type outside PAT slots 0-3. */
 #define PG_PAT PG_PS

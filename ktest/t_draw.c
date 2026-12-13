@@ -11,6 +11,7 @@
  * raw snapshot so the console underneath stays readable. */
 #include <sys/ktest.h>
 #include <framebuffer.h>
+#include <abi/lnxrm_abi.h>
 
 struct corners {
     u32 tl, tr, bl, br;
@@ -123,5 +124,93 @@ static void test_draw_char_clipping(void)
     K_EXPECT(same(&before, &after));
 }
 
+/* Packing a 0x00RRGGBB by the descriptor alone -- deliberately a second
+ * implementation of what ring3 will do, so the test fails if the descriptor
+ * and fb_rgb_px() ever drift apart. */
+static u32 pack_by_layout(const struct lnxrm_fb_layout *l, u32 rgb)
+{
+    u32 r = (rgb >> 16) & 0xff, g = (rgb >> 8) & 0xff, b = rgb & 0xff;
+    if (l->kind == LNXRM_FB_KIND_INDEXED) {
+        static const u8 lv[6] = {0, 55, 95, 135, 175, 215};
+        u32 ri = 0, gi = 0, bi = 0;
+        int rd = 1 << 20, gd = 1 << 20, bd = 1 << 20;
+        for (u32 i = 0; i < 6; i++) {
+            int d = (int)lv[i] - (int)r; if (d < 0) d = -d;
+            if (d < rd) { rd = d; ri = i; }
+            d = (int)lv[i] - (int)g; if (d < 0) d = -d;
+            if (d < gd) { gd = d; gi = i; }
+            d = (int)lv[i] - (int)b; if (d < 0) d = -d;
+            if (d < bd) { bd = d; bi = i; }
+        }
+        return 16u + 36u * ri + 6u * gi + bi;
+    }
+    u32 px = 0;
+    if (l->r_size)
+        px |= ((r >> (8 - l->r_size)) & ((1u << l->r_size) - 1)) << l->r_pos;
+    if (l->g_size)
+        px |= ((g >> (8 - l->g_size)) & ((1u << l->g_size) - 1)) << l->g_pos;
+    if (l->b_size)
+        px |= ((b >> (8 - l->b_size)) & ((1u << l->b_size) - 1)) << l->b_pos;
+    return px;
+}
+
+/* The mmap door's kernel half.  The descriptor must name the mode the kernel
+ * actually draws in, packing by the descriptor must equal fb_rgb_px(), and
+ * the page list must cover exactly the back surface -- nothing before it,
+ * nothing past it.  Together those three are what let ring3 write pixels it
+ * packed itself without the kernel knowing any colour format. */
+static void test_fb_layout_and_map(void)
+{
+    u32 probe;
+    if (!fb_read_px(0, 0, &probe)) {
+        ktest_skip("no framebuffer mapped");
+        return;
+    }
+
+    struct lnxrm_fb_layout l;
+    struct fb_layout want;
+    fb_layout_describe(&l);
+    fb_layout_get(&want);
+
+    K_EXPECT_EQ((long)l.width, (long)fb_width);
+    K_EXPECT_EQ((long)l.height, (long)fb_height);
+    K_EXPECT_EQ((long)l.pitch, (long)fb_pitch);
+    K_EXPECT_EQ((long)l.pxsz, (long)want.pxsz);
+    K_EXPECT_EQ((long)l.r_pos, (long)want.r_pos);
+    K_EXPECT_EQ((long)l.r_size, (long)want.r_size);
+    K_EXPECT_EQ((long)l.g_pos, (long)want.g_pos);
+    K_EXPECT_EQ((long)l.g_size, (long)want.g_size);
+    K_EXPECT_EQ((long)l.b_pos, (long)want.b_pos);
+    K_EXPECT_EQ((long)l.b_size, (long)want.b_size);
+    K_EXPECT_EQ((long)l.kind, want.pxsz == 1 ? LNXRM_FB_KIND_INDEXED
+                                             : LNXRM_FB_KIND_TRUECOLOR);
+    K_EXPECT_EQ((long)(l.flags & LNXRM_FB_LAYOUT_MAPPABLE),
+                (long)fb_double_buffered());
+
+    /* Every corner of the colour cube, plus greys, through both packers. */
+    static const u32 samples[] = {
+        0x000000, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff,
+        0x123456, 0x808080, 0x00ffff, 0xff00ff, 0xffff00, 0x010203,
+    };
+    for (u32 i = 0; i < sizeof(samples) / sizeof(samples[0]); i++)
+        K_EXPECT_EQ((long)pack_by_layout(&l, samples[i]),
+                    (long)fb_rgb_px(samples[i]));
+
+    u64 bytes = fb_back_bytes();
+    if (!fb_double_buffered()) {
+        K_EXPECT_EQ((long)bytes, 0);
+        K_EXPECT_EQ((long)fb_back_page_pa(0), 0);
+        return;
+    }
+    K_EXPECT_EQ((long)bytes, (long)((u64)l.pitch * l.height));
+    u64 p0 = fb_back_page_pa(0);
+    K_EXPECT(p0 != 0);
+    K_EXPECT_EQ((long)(p0 & 0xfff), 0);      /* a frame, not an offset */
+    K_EXPECT(fb_back_page_pa(bytes - 1) != 0); /* last byte is inside */
+    K_EXPECT_EQ((long)fb_back_page_pa(bytes), 0); /* one past the end is not */
+    if (bytes > 4096) K_EXPECT(fb_back_page_pa(4096) != p0);
+}
+
 KTEST("draw", KTEST_LATE, test_fill_rect_clipping);
 KTEST("draw", KTEST_LATE, test_draw_char_clipping);
+KTEST("draw", KTEST_LATE, test_fb_layout_and_map);

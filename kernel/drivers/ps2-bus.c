@@ -3,8 +3,9 @@
 /* ps2-bus.c -- ring0 half of the user-space PS/2 drivers.  The i8042 OBF
  * holds one byte, so ring0 keeps IRQ1/IRQ12 and ports 0x60/0x64 and hands
  * each byte to the owning role's dipc ring (else the kernel fallback).
- * Broker syscalls 60..65; every 0x60 reader goes through take_byte_locked()
- * under ps2_lock, and only one role at a time may run a command/reply. */
+ * The /dev doors in vfs.c are the only user-facing entry; every 0x60 reader
+ * goes through take_byte_locked() under ps2_lock, and only one role at a
+ * time may run a command/reply. */
 #include <sys/ps2.h>
 #include <sys/spinlock.h>
 #include <sys/apic.h>
@@ -41,6 +42,101 @@ static bool ps2_dirty[2];
 /* Bytes dropped because the owner's dipc ring was full / gone. */
 static volatile u32 ps2_drop[2];
 static bool ps2_drop_warned[2];
+
+/* ---- the /dev command whitelist ----
+ *
+ * A ring3 owner drives its device one byte at a time through /dev, so this
+ * table is all that stands between it and the 8042: without it a write
+ * could switch the AUX port (0xD4) or rewrite the controller's own
+ * configuration (0x20/0x60).  Only the commands the two modules need are
+ * listed; anything else is refused with -EINVAL before a byte reaches the
+ * controller.  Commands that take a parameter arm `ps2_param` for the NEXT
+ * byte, which is then checked by kind instead of against the table. */
+enum {
+    PS2_PARAM_NONE = 0,
+    PS2_PARAM_ANY,
+    PS2_PARAM_LED,
+    PS2_PARAM_RATE,
+    PS2_PARAM_RES, /* resolution: 0..3 */
+};
+
+struct ps2_cmd_rule { u8 cmd; u8 param; };
+
+static const struct ps2_cmd_rule ps2_kbd_cmds[] = {
+    {0xFF, PS2_PARAM_NONE}, /* reset: 0xFA, 0xAA, 0x00 */
+    {0xF6, PS2_PARAM_NONE}, /* set defaults */
+    {0xF5, PS2_PARAM_NONE}, /* disable scanning */
+    {0xF4, PS2_PARAM_NONE}, /* enable scanning */
+    {0xF3, PS2_PARAM_ANY},  /* typematic: next byte is rate/delay */
+    {0xED, PS2_PARAM_LED},  /* LEDs: next byte is the mask */
+    {0xF2, PS2_PARAM_NONE}, /* identify */
+    {0xEE, PS2_PARAM_NONE}, /* echo */
+};
+
+static const struct ps2_cmd_rule ps2_mouse_cmds[] = {
+    {0xFF, PS2_PARAM_NONE}, {0xF6, PS2_PARAM_NONE},
+    {0xF5, PS2_PARAM_NONE}, {0xF4, PS2_PARAM_NONE},
+    {0xF3, PS2_PARAM_RATE}, /* sample rate via the F3 quirk */
+    {0xF0, PS2_PARAM_RATE}, /* set sample rate */
+    {0xF2, PS2_PARAM_NONE}, {0xEE, PS2_PARAM_NONE},
+    {0xE6, PS2_PARAM_NONE}, /* set scaling 1:1 */
+    {0xE7, PS2_PARAM_NONE}, /* set scaling 2:1 */
+    {0xE8, PS2_PARAM_RES},  /* set resolution: next byte is 0..3 */
+    {0xE9, PS2_PARAM_NONE}, /* status request */
+    {0xEB, PS2_PARAM_NONE}, /* read data */
+    {0xEC, PS2_PARAM_NONE}, /* reset wrap mode */
+};
+
+static u8 ps2_param[2];
+
+/* The ten legal samples for 0xF0 (value 0 keeps the current rate). */
+static bool ps2_rate_ok(u8 b)
+{
+    switch (b) {
+    case 0: case 1: case 2: case 3: case 5:
+    case 10: case 20: case 40: case 60: case 80:
+    case 100: case 200:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void ps2_cmd_reset(int role)
+{
+    if (role == LNXRM_PS2_KBD || role == LNXRM_PS2_MOUSE)
+        ps2_param[role] = PS2_PARAM_NONE;
+}
+
+bool ps2_cmd_allowed(int role, u8 byte)
+{
+    if (role != LNXRM_PS2_KBD && role != LNXRM_PS2_MOUSE) return false;
+
+    if (ps2_param[role] != PS2_PARAM_NONE) {
+        u8 kind = ps2_param[role];
+        ps2_param[role] = PS2_PARAM_NONE; /* a bad parameter must not poison */
+        if (kind == PS2_PARAM_LED) return (byte & (u8)~0x07u) == 0;
+        if (kind == PS2_PARAM_RATE) return ps2_rate_ok(byte);
+        if (kind == PS2_PARAM_RES) return byte <= 3;
+        return true; /* PS2_PARAM_ANY */
+    }
+
+    const struct ps2_cmd_rule *t;
+    size_t n;
+    if (role == LNXRM_PS2_KBD) {
+        t = ps2_kbd_cmds;
+        n = sizeof(ps2_kbd_cmds) / sizeof(ps2_kbd_cmds[0]);
+    } else {
+        t = ps2_mouse_cmds;
+        n = sizeof(ps2_mouse_cmds) / sizeof(ps2_mouse_cmds[0]);
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (t[i].cmd != byte) continue;
+        ps2_param[role] = t[i].param;
+        return true;
+    }
+    return false;
+}
 
 /* A held role's byte that drain pulled out of OBF.  One slot is enough:
  * OBF itself holds one byte, and drain refuses to pull another while this

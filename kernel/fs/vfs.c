@@ -1159,6 +1159,36 @@ static long fb_io_owner(const char *what)
     return LNXRM_EACCES;
 }
 
+/* The mmap door: only the surface owner may map it, only the back surface
+ * exists to map, and only a whole-page range inside the surface.  The
+ * MAP_* / PROT rules (shared only, never executable, O_RDWR) were settled by
+ * sys_mmap before this hook runs. */
+static long fb_dev_mmap(struct dev *d, u64 off, u64 len, u32 flags)
+{
+    (void)d;
+    (void)flags;
+    long err = fb_io_owner("fb_mmap");
+    if (err) return err;
+    u64 bytes = fb_back_bytes();
+    if (!bytes) return LNXRM_ENODEV; /* single buffered: nothing to map */
+    /* `len` arrives page-aligned (sys_mmap rounds it up before the door), so
+     * the bound has to be page-aligned too: a mode whose pitch*height is not
+     * a multiple of 4 KiB (most of them) otherwise looks "too big" by the
+     * fraction of a page the rounding added, and a perfectly valid mapping of
+     * the whole surface would be refused.  The surface itself is allocated in
+     * whole frames (fb_back_init ALIGN_UPs), so every byte up to that bound is
+     * a real page of it. */
+    u64 limit = ALIGN_UP(bytes, PAGE_SIZE);
+    if (off + len < off || off + len > limit) return LNXRM_EINVAL;
+    return 0;
+}
+
+static u64 fb_dev_mmap_pa(struct dev *d, u64 off)
+{
+    (void)d;
+    return fb_back_page_pa(off); /* 0 = past the surface: the fault is fatal */
+}
+
 static long fb_dev_ioctl(struct dev *d, u64 req, u64 arg)
 {
     (void)d;
@@ -1221,6 +1251,28 @@ static long fb_dev_ioctl(struct dev *d, u64 req, u64 arg)
         fb_flip();
         return 0;
 
+    case LNXRM_FBIO_LAYOUT: {
+        /* Describes the stored pixel; reads and draws nothing, so like INFO
+         * it needs no owner.  This is the whole colour contract: the kernel
+         * names the layout once and ring3 does the packing. */
+        struct lnxrm_fb_layout l;
+        fb_layout_describe(&l);
+        return copy_to_user((void *)arg, &l, sizeof(l)) < 0 ? LNXRM_EFAULT : 0;
+    }
+
+    case LNXRM_FBIO_PRESENT:
+        /* The mapped-surface present: the caller already wrote the pixels,
+         * so the box it names is the only dirty information there is. */
+        if ((err = fb_io_owner("fb_present")) != 0) return err;
+        if (!user_ptr_ok(arg, sizeof(r))) return LNXRM_EFAULT;
+        if (copy_from_user(&r, (void *)arg, sizeof(r)) < 0) return LNXRM_EFAULT;
+        if (!r.w || !r.h || r.x >= fb_width || r.y >= fb_height ||
+            r.w > fb_width - r.x || r.h > fb_height - r.y)
+            return LNXRM_EINVAL;
+        fb_mark_dirty_rect(r.x, r.y, r.w, r.h);
+        fb_flip();
+        return 0;
+
     default:
         /* A request this device does not implement: the same answer a
          * descriptor with no request door gives. */
@@ -1232,6 +1284,8 @@ static const struct dev_ops fb_dev_ops = {
     .open = fb_dev_open,
     .ioctl = fb_dev_ioctl,
     .close = fb_dev_close,
+    .mmap = fb_dev_mmap,
+    .mmap_pa = fb_dev_mmap_pa,
 };
 
 /* ---- input stack as /dev character devices ----
@@ -1399,13 +1453,18 @@ static long ps2_dev_open(struct dev *d, int flags)
     if (rc < 0) return rc;
     /* A second opener answers -EBUSY and a role still resetting answers
      * -EAGAIN, which the ring3 module retries on its own open(). */
-    return sys_ps2_claim((u64)role);
+    long rc2 = sys_ps2_claim((u64)role);
+    /* A fresh owner must not inherit the previous one's half-sent command
+     * (a pending parameter byte would swallow its first command). */
+    if (rc2 == 0) ps2_cmd_reset(role);
+    return rc2;
 }
 
 static int ps2_dev_close(struct dev *d)
 {
     int role = *(int *)d->priv;
     (void)sys_ps2_release((u64)role); /* a non-owner (fork child) is refused */
+    ps2_cmd_reset(role); /* drop a pending parameter byte */
     return 0;
 }
 
@@ -1423,7 +1482,12 @@ static long ps2_dev_write(struct dev *d, const void *buf, size_t n)
 {
     int role = *(int *)d->priv;
     if (n != 1) return LNXRM_EINVAL; /* one device byte per write */
-    long rc = sys_ps2_write((u64)role, ((const u8 *)buf)[0]);
+    u8 b = ((const u8 *)buf)[0];
+    /* The whitelist lives here, at the device boundary: a refused byte never
+     * reaches the controller, so /dev cannot switch the AUX port (0xD4) or
+     * rewrite the 8042's own configuration. */
+    if (!ps2_cmd_allowed(role, b)) return LNXRM_EINVAL;
+    long rc = sys_ps2_write((u64)role, b);
     return rc < 0 ? rc : 1; /* POSIX write returns the byte count */
 }
 
@@ -1431,7 +1495,10 @@ static long ps2_dev_ioctl(struct dev *d, u64 req, u64 arg)
 {
     int role = *(int *)d->priv;
     switch (req) {
-    case LNXRM_PS2IO_CMD: return sys_ps2_cmd((u64)role, arg);
+    case LNXRM_PS2IO_CMD:
+        /* Same gate as write(): CMD is the second door onto the controller. */
+        if (arg > 0xFF || !ps2_cmd_allowed(role, (u8)arg)) return LNXRM_EINVAL;
+        return sys_ps2_cmd((u64)role, arg);
     case LNXRM_PS2IO_IRQ: return sys_ps2_irq((u64)role, arg);
     default: return LNXRM_ENOTTY;
     }

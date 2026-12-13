@@ -19,6 +19,7 @@ static void vma_file_inherit(struct vma *dst, const struct vma *src, u64 new_sta
     dst->flags = src->flags;
     dst->file_off = src->file_off + (new_start - src->start);
     dst->file = src->file;
+    dst->dev = src->dev; /* device memory: no reference, dev is static */
     if (dst->file) __sync_fetch_and_add(&dst->file->refcnt, 1);
 }
 
@@ -47,7 +48,7 @@ bool vma_overlaps(const struct task *t, u64 start, u64 end)
 }
 
 int vma_insert(struct task *t, u64 start, u64 end, u32 prot, u32 flags,
-               u64 file_off, struct file *file)
+               u64 file_off, struct file *file, struct dev *dev)
 {
     if (!t || start >= end) return LNXRM_EINVAL;
     struct vma *v = kmalloc(sizeof(*v));
@@ -58,6 +59,7 @@ int vma_insert(struct task *t, u64 start, u64 end, u32 prot, u32 flags,
     v->flags = flags;
     v->file_off = file_off;
     v->file = file; /* takes over the caller's reference (see vma.h) */
+    v->dev = dev;
 
     /* insert in start order (ascending), keeping `head` on the task */
     struct vma **link = &t->vmas;
@@ -220,6 +222,9 @@ int vma_dup(const struct task *src, struct task *dst)
 
     struct vma **link = &dst->vmas;
     for (const struct vma *s = src->vmas; s; s = s->next) {
+        /* Device memory is the mapping process's own: the child has not
+         * claimed the device, so it must not inherit the window either. */
+        if (s->dev) continue;
         struct vma *n = kmalloc(sizeof(*n));
         if (!n) {
             vma_free_all(dst);
@@ -256,6 +261,7 @@ u64 vma_writeback(struct task *t, u64 pml4, u64 lo, u64 hi)
     for (struct vma *v = t->vmas; v; v = v->next) {
         if (v->start >= hi) break;        /* sorted: nothing past the range */
         if (v->end <= lo) continue;       /* stops before the range */
+        if (v->dev) continue;             /* device memory: nothing to write back */
         if (!v->file || !(v->flags & LNXRM_MAP_SHARED)) continue;
 
         u64 from = v->start > lo ? v->start : lo;
@@ -299,6 +305,7 @@ void vma_fork_shared(struct task *t, u64 parent_pml4, u64 child_pml4)
     if (!t || !parent_pml4 || !child_pml4) return;
 
     for (struct vma *v = t->vmas; v; v = v->next) {
+        if (v->dev) continue; /* not COW'd, so nothing to undo */
         if (!v->file || !(v->flags & LNXRM_MAP_SHARED)) continue;
         for (u64 va = v->start; va < v->end; va += PAGE_SIZE) {
             /* Only pages that exist can have been converted: an untouched

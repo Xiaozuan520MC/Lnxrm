@@ -517,6 +517,60 @@ static void t_path_limits(void)
  * child's lines are on the console before its parent's waitpid can
  * return -- nothing here can be asserted out of order, on any
  * number of CPUs. */
+/* The mmap door, end to end.  The kernel describes the stored pixel and
+ * never names a colour format; this side packs 0x00RRGGBB by that
+ * description, writes into the mapped surface and presents the box.  The
+ * check is byte-level: recompute the expected pixels from the SAME
+ * descriptor and compare with what landed in the mapping. */
+static void t_fb_blit(void)
+{
+    struct lnxrm_fb_layout l;
+    say("fb.blit.layout", kfb_layout(fb_fd, &l));
+    say("fb.blit.pxsz", l.pxsz);
+    say("fb.blit.mappable", (l.flags & LNXRM_FB_LAYOUT_MAPPABLE) != 0);
+    if (l.width == 0 || !l.pxsz || !(l.flags & LNXRM_FB_LAYOUT_MAPPABLE)) {
+        say("fb.blit.skip", 1); /* headless or single buffered */
+        return;
+    }
+
+    long bytes = (long)l.pitch * l.height;
+    void *map = kfb_map(fb_fd, bytes);
+    say("fb.blit.map", map != NULL);
+    if (!map) return;
+
+    /* keep clear of the prompt text: a 4x4 block near the bottom-right */
+    u32 w = 4, h = 4;
+    u32 x = l.width > w + 8 ? l.width - w - 8 : 0;
+    u32 y = l.height > h + 8 ? l.height - h - 8 : 0;
+    static const u32 rgb[16] = {
+        0x00ff0000, 0x0000ff00, 0x000000ff, 0x00ffffff,
+        0x00000000, 0x00808080, 0x00ffff00, 0x0000ffff,
+        0x00ff00ff, 0x00123456, 0x00abcdef, 0x00f0f0f0,
+        0x00c03030, 0x0030c030, 0x003030c0, 0x00010203,
+    };
+    long ret = kfb_blit(fb_fd, map, &l, rgb, x, y, w, h, w);
+
+    /* Recompute every stored byte from the descriptor and compare.  This
+     * happens before the next console line: printing scrolls the screen,
+     * which moves the very pixels just written. */
+    int same = 1;
+    for (u32 row = 0; row < h; row++) {
+        for (u32 col = 0; col < w; col++) {
+            const u8 *p = (const u8 *)map + (u64)(y + row) * l.pitch +
+                          (u64)(x + col) * l.pxsz;
+            u32 want = kfb_pack_px(&l, rgb[row * w + col]);
+            for (u32 b = 0; b < l.pxsz; b++)
+                if (p[b] != (u8)(want >> (8 * b))) same = 0;
+        }
+    }
+    say("fb.blit.ret", ret);
+    say("fb.blit.bytes", same);
+
+    /* a box outside the mode is refused, not clipped */
+    say("fb.blit.oob", kfb_blit(fb_fd, map, &l, rgb, l.width, l.height, 1, 1, 1));
+    say("fb.blit.unmap", kfb_unmap(map, bytes));
+}
+
 static void t_fb_owner(void)
 {
     int st = 0;
@@ -1675,6 +1729,7 @@ int main(int argc, char **argv)
     t_path_limits();
     t_fb_owner();
     t_fb_draw();
+    t_fb_blit();
     t_cap_gates();
     t_enosys();
     t_environ();

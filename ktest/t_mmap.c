@@ -364,9 +364,9 @@ static void test_vma_list(void)
 
     /* Anonymous inserts: flags 0, no file, no offset (the three fields
      * file mappings add -- see mm/vma.h). */
-    K_EXPECT_EQ(vma_insert(&fake, 0x1000, 0x3000, LNXRM_PROT_READ, 0, 0, NULL), 0);
-    K_EXPECT_EQ(vma_insert(&fake, 0x8000, 0x9000, LNXRM_PROT_WRITE, 0, 0, NULL), 0);
-    K_EXPECT_EQ(vma_insert(&fake, 0x4000, 0x7000, LNXRM_PROT_READ, 0, 0, NULL),
+    K_EXPECT_EQ(vma_insert(&fake, 0x1000, 0x3000, LNXRM_PROT_READ, 0, 0, NULL, NULL), 0);
+    K_EXPECT_EQ(vma_insert(&fake, 0x8000, 0x9000, LNXRM_PROT_WRITE, 0, 0, NULL, NULL), 0);
+    K_EXPECT_EQ(vma_insert(&fake, 0x4000, 0x7000, LNXRM_PROT_READ, 0, 0, NULL, NULL),
                 0); /* out of order */
     u64 prev = 0;
     for (struct vma *v = fake.vmas; v; v = v->next) { /* kept sorted */

@@ -27,14 +27,22 @@ extern "C" {
 
 struct task;
 struct file;
+struct dev;
 
 struct vma {
     u64 start, end;   /* page-aligned, [start, end) */
     u32 prot;         /* LNXRM_PROT_* bits (abi/lnxrm_abi.h) */
     u32 flags;        /* LNXRM_MAP_* bits; 0 is never stored (sys_mmap
                        * normalises it to MAP_PRIVATE before inserting) */
-    u64 file_off;     /* byte offset in `file` of `start` */
+    u64 file_off;     /* byte offset in `file` (or in `dev`'s memory) of `start` */
     struct file *file; /* NULL = anonymous; one reference when non-NULL */
+    /* Device memory: when non-NULL the range is the device's own physical
+     * pages (dev->ops->mmap_pa answers each one) instead of anonymous or
+     * file-backed memory.  Never written back, never freed on unmap, never
+     * COW'd, and not inherited across fork.  `file` is still the descriptor
+     * the mapping was made through (the reference keeps the open count, and
+     * with it the device's ownership, alive for the mapping's whole life). */
+    struct dev *dev;
     struct vma *next; /* ascending by start */
 };
 
@@ -47,7 +55,7 @@ bool vma_overlaps(const struct task *t, u64 start, u64 end);
  *. `file` is a reference the CALLER already owns that this takes over
  * -- a failure path must drop it itself.  Returns 0 or LNXRM_ENOMEM. */
 int vma_insert(struct task *t, u64 start, u64 end, u32 prot, u32 flags,
-               u64 file_off, struct file *file);
+               u64 file_off, struct file *file, struct dev *dev);
 /* Drop [start, end): erase whole VMAs, cut partial ones, SPLIT one the range
  * punches through.  0 if anything intersected, LNXRM_EINVAL if nothing did,
  * LNXRM_ENOMEM if a split node could not be allocated -- nothing changed. */

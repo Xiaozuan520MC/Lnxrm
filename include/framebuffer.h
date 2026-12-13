@@ -76,6 +76,21 @@ void fb_flip_unlocked(void);
  * of ap_main() before it can touch the screen. */
 void fb_memtype_program(void);
 int fb_double_buffered(void); /* 1 = a back surface is in use */
+
+/* ---- /dev/fb0 mmap (the blit path) ----
+ * The back surface is what ring3 maps: it composes with everything else on
+ * the same surface, and fb_flip()/FBIO_PRESENT publishes what it wrote.
+ * fb_back_bytes() answers 0 in single-buffered mode (nothing to map);
+ * fb_back_page_pa() answers the physical address of the 4 KiB page holding
+ * `off`, or 0 when `off` is outside the surface.  fb_mark_dirty_rect() is the
+ * box a direct writer must declare, because a store through user space
+ * cannot mark itself. */
+u64 fb_back_bytes(void);
+u64 fb_back_page_pa(u64 off);
+void fb_mark_dirty_rect(u32 x, u32 y, u32 w, u32 h);
+/* Fill `out` with the stored-pixel description ring3 packs against. */
+struct lnxrm_fb_layout;
+void fb_layout_describe(struct lnxrm_fb_layout *out);
 /* The BSP tick calls this: present the back surface if anything drew into
  * it, at most once per couple of ticks.  Console and drawing-syscall
  * output mark the region they touched; nobody has to remember to flip for

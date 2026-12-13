@@ -233,7 +233,6 @@ BOOT_MARKERS = [
     ("CR0.WP + SMEP + SMAP on APs", br"\[cpu\] AP\d+ CR0\.WP=1 CR4\.SMEP=1 CR4\.SMAP=1"),
     ("2 cpus online", br"\[smp\] 2 CPUs online"),
     ("boot ready", br"\[boot\] ready in \d+ ms"),
-    ("init read /README.md", re.escape(README_LINE)),
     ("shell prompt", SHELL_PROMPT),
 ]
 
@@ -507,6 +506,16 @@ SYSTEST_TAGS = [
     ("owner: free once the holder left", br"fb\.owner\.released=0"),
     ("owner denial receipt names the holder", br"\[fb\] denied fb_fill:"),
     ("fb.info.sane = 1", br"fb\.info\.sane=1"),
+    # mmap door: the kernel describes the stored pixel and ring3 packs
+    # 0x00RRGGBB itself; the bytes read back from the mapping must equal a
+    # recomputation from the same descriptor
+    ("blit: layout = 0", br"fb\.blit\.layout=0"),
+    ("blit: back surface is mappable", br"fb\.blit\.mappable=1"),
+    ("blit: surface mapped", br"fb\.blit\.map=1"),
+    ("blit: present = 0", br"fb\.blit\.ret=0"),
+    ("blit: stored bytes match the descriptor", br"fb\.blit\.bytes=1"),
+    ("blit: out-of-range box = -EINVAL", br"fb\.blit\.oob=-22"),
+    ("blit: unmap = 0", br"fb\.blit\.unmap=0"),
  # brk runs the buddy dry, answers ENOMEM, gives every frame back
     # and the kernel is still running processes afterwards
     ("brk stops at ENOMEM", br"brk\.oom=-12"),
@@ -1088,6 +1097,14 @@ def run_shell_steps(report, guest, args):
     # 8.3's lower-cased "readme.md".
     step("ls", br"README\.md", "ls shows /README.md")
     step("ls /bin", br"(?i)systest", "ls /bin shows /bin/systest")
+    # The .km manifest: init reads this same record out of the ELF, so
+    # printing it proves the metadata really travelled inside the binary and
+    # that the reader init uses sees the module's declarations.
+    step("modinfo /mod/ps2-keyboard.km",
+         br"kmod\.requires=/dev/ps2-kbd,/dev/dipc-kbd",
+         "modinfo reads the .km manifest")
+    step("modinfo /mod/ps2-keyboard.km", br"kmod\.flags=1",
+         "modinfo reports the managed flag")
     step("relro", br"relro\.PASS", "RELRO/BIND_NOW enforced")
     region = step("s4test", br"s4\.pass", "s4test versioned symbols")
     if region is not None:

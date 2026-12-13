@@ -71,6 +71,7 @@ pci_scan → 映射 ABAR → 复位控制器 → 逐端口探测 → blk_registe
 - 逐行拷贝全程持 `console_out_lock` 防撕裂，拷贝尾 `mfence`；绕过 `fb_store_px` 的写必须自己补脏标记。
 - 呈现节流：首 tick 前按写批次边界 present，之后 BSP 每若干 tick 一次；批次门随后永久关闭。
 - 写合并：`fb_memtype_program` 每 CPU 配一次 PAT WC/MTRR；固件覆盖则退回 UC。
+- 缓存属性只属于前端。后台面是 `pmm_alloc` 的普通 WB RAM，ring3 经 `/dev/fb0` mmap 的就是它：**不要加 PCD**——同一物理帧的多个可缓存映射由硬件保持一致，不存在"CPU 读到缓存里的旧像素"；加 PCD 只会让每次写像素都绕过缓存。`wbinvd` 是全系统缓存刷新，单次成本远大于一帧拷贝，**不进 `fb_flip` 路径**。需要缓存属性的是 LFB（`FB_VMA`），由 `fb_memtype_program` 定 WC/PAT（固件覆盖则 UC），呈现拷贝尾部已有 `mfence` 兜底。
 - 归属：`fb_owner` 用 CAS 抢占；拒绝时打印持有者；释放只在 `sys_exit`。
 
 ## 7.8 改代码前必须记住

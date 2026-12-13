@@ -59,6 +59,70 @@ const char *dlerror(void)
     return __lnxrm_dl_api.error();
 }
 
+/* ---- .km metadata scan -------------------------------------------------
+ *
+ * One 512-byte window is enough: the record is ~200 bytes, so a scan only
+ * has to keep the last size-1 bytes between reads and never needs to seek.
+ * The magic is compared as 8 raw bytes -- the field has no terminator -- and
+ * the record is copied out whole so the caller sees the same layout the
+ * compiler emitted. */
+#define KMOD_SCAN_BUF 512
+
+static int meta_bytes_eq(const char *a, const char *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+static void meta_bytes_copy(void *dst, const void *src, size_t n)
+{
+    char *d = dst;
+    const char *s = src;
+    while (n--) *d++ = *s++;
+}
+
+/* A field is usable only if its NUL lives inside its own array; a record
+ * that fills the array has no terminator and would make every reader run
+ * off the end. */
+static int meta_field_terminated(const char *s, size_t cap)
+{
+    for (size_t i = 0; i < cap; i++)
+        if (!s[i]) return 1;
+    return 0;
+}
+
+int kmod_meta_read(int fd, struct lnxrm_kmod_meta *out)
+{
+    char buf[KMOD_SCAN_BUF];
+    const size_t rec = sizeof(struct lnxrm_kmod_meta);
+    size_t keep = 0;
+
+    for (;;) {
+        long r = kread(fd, buf + keep, sizeof(buf) - keep);
+        if (r <= 0) return 0; /* EOF or a dead read: no record either way */
+        size_t have = keep + (size_t)r;
+
+        for (size_t i = 0; i + rec <= have; i++) {
+            if (!meta_bytes_eq(buf + i, LNXRM_KMOD_MAGIC,
+                               sizeof(LNXRM_KMOD_MAGIC) - 1))
+                continue;
+            meta_bytes_copy(out, buf + i, rec);
+            if (out->version != LNXRM_KMOD_VERSION) return -1;
+            if (out->size != rec) return -1;
+            if (!meta_field_terminated(out->name, sizeof(out->name)) ||
+                !meta_field_terminated(out->requires, sizeof(out->requires)) ||
+                !meta_field_terminated(out->args, sizeof(out->args)))
+                return -1;
+            return 1;
+        }
+
+        keep = rec - 1;
+        if (keep > have) keep = have;
+        meta_bytes_copy(buf, buf + have - keep, keep);
+    }
+}
+
 void xprinti(long v)
 {
     char buf[24];
@@ -126,4 +190,50 @@ void xprintf(const char *fmt, ...)
         }
     }
     va_end(ap);
+}
+
+/* ---- /dev/fb0 mmap + direct write (the blit path) ---------------------- */
+
+void *kfb_map(int fd, long bytes)
+{
+    if (bytes <= 0) return NULL;
+    long a = kmmap_file(bytes, LNXRM_PROT_READ | LNXRM_PROT_WRITE,
+                        LNXRM_MAP_SHARED, fd, 0);
+    return a < 0 ? NULL : (void *)a;
+}
+
+long kfb_unmap(void *fb, long bytes)
+{
+    if (!fb || bytes <= 0) return LNXRM_EINVAL;
+    return kmunmap((long)fb, bytes);
+}
+
+long kfb_blit(int fd, void *fb, const struct lnxrm_fb_layout *l, const u32 *src,
+              u32 x, u32 y, u32 w, u32 h, u32 src_pitch)
+{
+    if (!fb || !l || !src || !w || !h || !l->pxsz) return LNXRM_EINVAL;
+    if (l->pxsz > 4) return LNXRM_EINVAL; /* a layout the kernel cannot emit */
+    if (!src_pitch) src_pitch = w;
+    if (x >= l->width || y >= l->height || w > l->width - x || h > l->height - y)
+        return LNXRM_EINVAL;
+
+    u8 *base = (u8 *)fb;
+    for (u32 row = 0; row < h; row++) {
+        const u32 *s = src + (u64)row * src_pitch;
+        u8 *d = base + (u64)(y + row) * l->pitch + (u64)x * l->pxsz;
+        for (u32 col = 0; col < w; col++) {
+            u32 px = kfb_pack_px(l, s[col]);
+            /* Store the packed value; pxsz is the only width the kernel and
+             * this code must agree on, and it is 1..4 by construction. */
+            for (u32 b = 0; b < l->pxsz; b++) d[b] = (u8)(px >> (8 * b));
+            d += l->pxsz;
+        }
+    }
+    struct lnxrm_fb_rect r;
+    r.x = x;
+    r.y = y;
+    r.w = w;
+    r.h = h;
+    r.color = 0;
+    return kfb_present(fd, &r);
 }
