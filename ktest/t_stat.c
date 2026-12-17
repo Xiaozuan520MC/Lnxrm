@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* stat(45) and gettimeofday(46).  stat is checked at two layers:
  * vfs_stat_path() for filesystem semantics, syscall_probe() for the
@@ -9,7 +23,7 @@
 #include <console.h>
 #include <mm/mm.h>
 #include <sys/sched.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/vfs.h>
 #include <sys/rtc.h>
 #include <string.h>
@@ -45,14 +59,14 @@ static void map_page(u64 va, u64 *pa)
 {
     *pa = pmm_alloc();
     K_ASSERT(*pa != 0);
-    K_ASSERT_EQ(vmm_map_user(current->pml4, va, *pa, true, true, false), 0);
+    K_ASSERT_EQ(vmm_map_user(current->mm->pml4, va, *pa, true, true, false), 0);
 }
 static void unmap_page(u64 va, u64 *pa)
 {
-    K_EXPECT_EQ(vmm_unmap_user(current->pml4, va), *pa);
+    K_EXPECT_EQ(vmm_unmap_user(current->mm->pml4, va), *pa);
     pmm_free(*pa);
     *pa = 0;
-    K_EXPECT_EQ(vmm_translate_in(current->pml4, va), 0);
+    K_EXPECT_EQ(vmm_translate_in(current->mm->pml4, va), 0);
 }
 
 /* ---- filesystem semantics, called with kernel strings ---- */
@@ -105,7 +119,7 @@ static void test_stat_paths(void)
     K_ASSERT(fd >= 0);
     char payload[100];
     memset(payload, 's', sizeof(payload));
-    K_ASSERT_EQ(vfs_pwrite(current->fds[fd], payload, sizeof(payload), 0),
+    K_ASSERT_EQ(vfs_pwrite(current->files->fds[fd], payload, sizeof(payload), 0),
                 (long)sizeof(payload));
     K_EXPECT_EQ(sys_close(fd), 0);
     K_EXPECT_EQ(vfs_stat_path("/SSTAT.T", &a), 0);

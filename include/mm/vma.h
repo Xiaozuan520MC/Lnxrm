@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* VMA list: the [start,end) ranges a task claimed with mmap(), and what backs
  * each one.  Nothing is mapped at mmap() time -- the first access #PFs, and
@@ -9,12 +23,13 @@
  * Anonymous if `file == NULL` (page arrives zeroed); otherwise `file` and
  * `file_off` name the byte at `start`.  `flags` says what a WRITE means:
  * MAP_SHARED writes are the file's (one frame per (file, offset) system-wide,
- * mm/filepage.c), MAP_PRIVATE writes are the process's own.
+ * kernel/mm/filepage.c), MAP_PRIVATE writes are the process's own.
  *
- * One kmalloc'd list per task, sorted by start, single owner and unlocked:
- * only that task's own context edits it.  fork deep-copies it (vma_dup),
- * execve drops it (vma_free_all).  A node carrying `file` holds EXACTLY ONE
- * reference, so the file lives as long as any piece of the range exists.
+ * One kmalloc'd list per address space, sorted by start, guarded by
+ * mm->lock: a thread group shares the list, and the #PF path walks it from
+ * interrupt context.  fork deep-copies it (vma_dup), execve drops it
+ * (vma_free_all).  A node carrying `file` holds EXACTLY ONE reference, so the
+ * file lives as long as any piece of the range exists.
  *
  * The window lives in types.h: [MMAP_LO, MMAP_TOP), top-down, MMAP_TOP pinned
  * to the stack growth floor so the two can never collide. */
@@ -48,6 +63,11 @@ struct vma {
 
 /* VMA covering `va`, or NULL. */
 struct vma *vma_find(const struct task *t, u64 va);
+/* Locked snapshot for the #PF path: copies the fields a fault needs out of
+ * the covering VMA and takes a file reference on the caller's behalf (drop it
+ * with vfs_close_file), so the fault can run with the mm lock released --
+ * it allocates frames and may read the file. */
+bool vma_snapshot(struct task *t, u64 va, struct vma *out);
 /* Any VMA intersecting [start, end)?  (mmap's overlap gate.) */
 bool vma_overlaps(const struct task *t, u64 start, u64 end);
 /* Record a fresh range.  No overlap check by design: sys_mmap has just checked
@@ -72,8 +92,11 @@ int vma_protect(struct task *t, u64 start, u64 end, u32 prot);
 int vma_dup(const struct task *src, struct task *dst);
 /* Release the whole list (execve, slot recycle).  NULL-safe.  Drops one file
  * reference per node -- the LAST one closes the file, which is what drops its
- * cached shared frames (mm/filepage.c). */
+ * cached shared frames (kernel/mm/filepage.c). */
 void vma_free_all(struct task *t);
+/* Same, for a bare list: the mm_struct owns the nodes, so its last put
+ * releases them without a task to hang them on. */
+void vma_free_list(struct vma *v);
 
 /* Write back the MAP_SHARED pages of `t` that the hardware marked dirty (PG_D)
  * inside [lo, hi), through the VMA owning each one.  `pml4` is explicit

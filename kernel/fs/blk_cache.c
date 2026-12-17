@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Block cache: LRU sector cache for disk I/O.
  *
@@ -13,11 +27,11 @@
  * the bytes to a bounce buffer -- so no reader, victim selection or purge
  * can touch it while the device runs.  The lock is dropped for the I/O and
  * re-taken to publish the result; only dev->io_lock spans the transfer. */
-#include <disk.h>
+#include <fs/disk.h>
 #include <console.h>
 #include <mm/mm.h>
 #include <sys/spinlock.h>
-#include <sys/cpu.h>   /* jiffies, HZ (tick door) */
+#include <cpu.h>   /* jiffies, HZ (tick door) */
 #include <sys/sched.h> /* current                 */
 
 static struct cache_entry cache[CACHE_ENTRIES];
@@ -97,12 +111,11 @@ static int io_fault_hit(struct blkdev *dev, u64 lba, u32 count, int op)
  * either still in blk_io_* (node alive) or the machine is in panic() (the
  * dangling node is never walked again).
  *
- * io_lock is the ONLY lock around a transfer now -- the drivers' own
- * ide_lock/ahci_lock are gone with. Merge/cancel still
- * are not done: a merged request waits on somebody else's completion, and
- * no path here can sleep -- FS callers hold fat_fs_lock the whole way
- * down, and everything runs at IF=0 for the whole syscall anyway moved
- * cache_lock out of the transfer, not the caller's own context). */
+ * io_lock is the ONLY lock around a transfer.  Requests are never merged or
+ * cancelled: a merged request would wait on somebody else's completion.  No
+ * path here can sleep -- FS callers hold fat_fs_lock the whole way down, and
+ * everything runs at IF=0 for the whole syscall -- so cache_lock stays out of
+ * the transfer and covers only the cache itself. */
 static void blk_enqueue_locked(struct blkdev *dev, struct blk_req *r)
 {
     r->next = NULL;
@@ -314,8 +327,7 @@ static void wb_take_idx_locked(struct wb_job *j, int idx)
 /* Same, but by search: the first dirty resident of `dev` (NULL = any
  * device) that this pass has not already attempted.  `tried` is the pass's
  * bitmask of failures -- a refused writeback goes back on the dirty list,
- * and without the mask the search would pick it again forever where the
- * old single for-loop simply walked past it to the next slot. */
+ * and without the mask the search would pick it again forever. */
 static bool wb_take_locked(struct wb_job *j, struct blkdev *dev, u64 tried)
 {
     for (int i = 0; i < CACHE_ENTRIES; i++) {

@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* End-to-end coverage of every callable number in
  * include/abi/lnxrm_syscalls.def, printing tag=value for an out-of-tree
@@ -16,12 +30,27 @@
  * bases to 0 so later calls see the state they would have without it.
  * Numbers above LNXRM_SYSCALL_LAST must answer -ENOSYS, checked at the end. */
 #include "ulib.h"
+#include "tlib/tlib.h"
+
+/* argv[1] dispatch: the test suites in /bin are built into this one and
+ * chosen by name.  A plain `systest` runs the syscall/fs/ipc suite below;
+ * `systest ptest|relro|s4test|dltest` runs that suite alone.  Unknown words
+ * fall through to the plain run so a mistyped argument cannot silently do
+ * nothing. */
+static int arg_is(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
 
 static volatile int got_sig;
 static volatile int got_no;
 
 /* /dev/fb0 opened once by main (as root) and shared with the fb tests
- * below; every fb call is an ioctl on this descriptor now. */
+ * below; every fb call is an ioctl on this descriptor. */
 static int fb_fd = -1;
 
 static void on_sigusr1(int sig)
@@ -681,7 +710,7 @@ static void t_cap_gates(void)
         say("user.kill.all", kkill(-1, SIGTERM)); /* -13 */
         say("user.kill.all.probe", kkill(-1, 0)); /* -13 */
 
-        /* The raw input devices are /dev character nodes now: the open
+        /* The raw input devices are /dev character nodes: the open
          * itself is the CAP_SYS_ADMIN gate, so a demoted tier never gets a
          * descriptor to read, write or ioctl. */
         say("user.kbd.open", kopen("/dev/kbd0", 2));   /* -13 */
@@ -790,10 +819,10 @@ static void t_nx_brk(void)
 }
 
 /* ---- CR0.WP / W^X: a read() into a read-only segment must be refused
- * copy_to_user() now checks the destination's R/W bit instead of
- * storing through it: under CR0.WP that store would #PF in ring 0, and
- * before WP it silently overwrote the process's own segments.  The
- * buffer is const -> .rodata -> mapped read-only by the ELF loader. */
+ * copy_to_user() checks the destination's R/W bit instead of storing
+ * through it: under CR0.WP that store would #PF in ring 0, and without WP
+ * it silently overwrote the process's own segments.  The buffer is
+ * const -> .rodata -> mapped read-only by the ELF loader. */
 static void t_wx_readonly(void)
 {
     static const volatile char rodst[8] = {'A', 'A', 'A', 'A', 'A', 'A', 'A', 0};
@@ -868,7 +897,7 @@ static void t_brk_oom(void)
 }
 
 /* brk quota + per-task memory accounting
- * Four claims, one per acceptance item on the card:
+ * Four claims:
  *   (a) ps reports exactly the pages brk maps -- 8 MiB in is 8192 KiB
  *       out, and the number returns to where it started on a shrink;
  *   (b) mem_peak remembers the high-water mark after the heap is back
@@ -1102,13 +1131,12 @@ static void t_input(void)
 }
 
 /* ---- 42/43/44 + 32: the four mmap doors and the flip, from ring 3 ----
- * kmmap/kmprotect/kmunmap/kfb_flip had no caller anywhere, so their
- * framing was an untested claim: that mmap records a range and lets the
- * first touch demand the frame in, that mprotect can revoke write on a
- * page that is already present, and that munmap leaves a HOLE -- the
- * same address protected afterwards must answer ENOMEM rather than
- * quietly succeed over nothing.  The flip is the owner gate's happy
- * path: this pid already holds the surface, so it must land. */
+ * What the framing claims: that mmap records a range and lets the first
+ * touch demand the frame in, that mprotect can revoke write on a page that
+ * is already present, and that munmap leaves a HOLE -- the same address
+ * protected afterwards must answer ENOMEM rather than quietly succeed over
+ * nothing.  The flip is the owner gate's happy path: this pid already holds
+ * the surface, so it must land. */
 /* ---- /dev/ps2-kbd, /dev/ps2-mouse: broker contract ----
  *
  * open() claims the role (masking its IRQ), close() releases it, read/write
@@ -1441,7 +1469,7 @@ static void t_pipe(void)
     say("pipe.rdclose2", kclose(pf[0]));
 }
 
-/* ---- M3: hard links and symlinks ----
+/* ---- hard links and symlinks ----
  *
  * One inode under two names, and a name whose bytes are another path.
  * The tags are split into the three claims a filesystem can get wrong:
@@ -1693,8 +1721,179 @@ static void t_fb_swatch(void)
     }
 }
 
+/* ---- 48 clone: a second execution context in the SAME address space ----
+ * What proves CLONE_VM was honoured is not the pid but the store: the child
+ * writes a global and the parent reads it back through its own mapping of
+ * the same frame.  A forked copy (separate address space) would leave the
+ * parent's copy at zero.
+ *
+ * The child runs on a stack from this image rather than the process stack:
+ * with CLONE_VM there is no COW copy of the caller's stack to hand it, and
+ * reusing the live one would overwrite the parent's frames.  It exits at
+ * once; the tid word is the join condition (a futex wake would retire it,
+ * polling does here). */
+static volatile long thr_shared;
+static volatile int thr_tid_word;
+static volatile int thr_go;
+static char thr_stack[8192] __attribute__((aligned(16)));
+
+static void t_clone(void)
+{
+    thr_shared = 0;
+    thr_tid_word = 0;
+    thr_go = 0;
+    long pid = kclone(LNXRM_CLONE_VM | LNXRM_CLONE_FS | LNXRM_CLONE_FILES |
+                          LNXRM_CLONE_SIGHAND | LNXRM_CLONE_THREAD |
+                          LNXRM_CLONE_CHILD_SETTID | LNXRM_CLONE_CHILD_CLEARTID,
+                      thr_stack + sizeof(thr_stack), 0, (int *)&thr_tid_word, 0);
+    if (pid == 0) {
+        thr_shared = 0x5A5A;
+        /* stay alive until the parent has seen the tid word, so both halves
+         * of CLONE_*SETTID/CLEARTID are observable in a fixed order */
+        while (!thr_go) ksleep_ms(2, 0);
+        kexit(0);
+    }
+    say("clone.pid", pid);
+
+    int seen = 0;
+    for (int i = 0; i < 300; i++) {
+        if (thr_shared == 0x5A5A) {
+            seen = 1;
+            break;
+        }
+        ksleep_ms(5, 0);
+    }
+    say("clone.shared", seen);
+    say("clone.tidword", thr_tid_word == (int)pid);
+
+    thr_go = 1;
+    /* A joiner's real protocol: park on the tid word.  Exit zeroes it and
+     * wakes that word (CLONE_CHILD_CLEARTID), so this returns instead of
+     * polling; EAGAIN is the "already zero before we slept" answer. */
+    long jr = kfutex((int *)&thr_tid_word, LNXRM_FUTEX_WAIT, (int)pid);
+    say("clone.join.futex", jr == 0 || jr == LNXRM_EAGAIN);
+    /* exit must zero the CLEARTID word: that is what a joiner waits on. */
+    int cleared = 0;
+    for (int i = 0; i < 300; i++) {
+        if (thr_tid_word == 0) {
+            cleared = 1;
+            break;
+        }
+        ksleep_ms(5, 0);
+    }
+    say("clone.cleartid", cleared);
+}
+
+/* ---- 49 futex: the sleep a userspace lock naps in ----
+ * The child parks in WAIT with the word still 0; the parent flips it and
+ * WAKEs.  What must hold is that the child's loop finishes (it either slept
+ * and was woken, or found the word already set and never slept) -- and that
+ * a stale expected value answers EAGAIN instead of sleeping forever. */
+static volatile int fut_word;
+static volatile int fut_done;
+static volatile int fut_started;
+static char fut_stack[8192] __attribute__((aligned(16)));
+
+/* REQUEUE phase: the sleeper parks on req_a, gets moved to req_b without a
+ * wake, and is then released by a wake on req_b. */
+static volatile int req_a;
+static volatile int req_b;
+static volatile int req_done;
+static volatile int req_started;
+static char req_stack[8192] __attribute__((aligned(16)));
+
+static void t_futex(void)
+{
+    fut_word = 0;
+    fut_done = 0;
+    fut_started = 0;
+    long pid = kclone(LNXRM_CLONE_VM | LNXRM_CLONE_FS | LNXRM_CLONE_FILES |
+                          LNXRM_CLONE_SIGHAND | LNXRM_CLONE_THREAD,
+                      fut_stack + sizeof(fut_stack), 0, 0, 0);
+    if (pid == 0) {
+        fut_started = 1;
+        while (fut_word == 0) {
+            long r = kfutex((int *)&fut_word, LNXRM_FUTEX_WAIT, 0);
+            if (r == 0) break;      /* woken: the word is ours to re-read */
+            if (r == -11) continue; /* EAGAIN: value changed under us */
+        }
+        fut_done = 1;
+        kexit(0);
+    }
+    say("futex.pid", pid);
+
+    int started = 0;
+    for (int i = 0; i < 300; i++) {
+        if (fut_started) {
+            started = 1;
+            break;
+        }
+        ksleep_ms(5, 0);
+    }
+    say("futex.started", started);
+
+    /* the wait must refuse a value that is not the word's: no sleep, EAGAIN */
+    say("futex.eagain", kfutex((int *)&fut_word, LNXRM_FUTEX_WAIT, 0x1234));
+
+    fut_word = 1;
+    say("futex.wake", kfutex((int *)&fut_word, LNXRM_FUTEX_WAKE, 1));
+
+    int done = 0;
+    for (int i = 0; i < 300; i++) {
+        if (fut_done) {
+            done = 1;
+            break;
+        }
+        ksleep_ms(5, 0);
+    }
+    say("futex.done", done);
+
+    /* ---- REQUEUE: hand a sleeper from one word to another, wake it there ---- */
+    req_a = 0;
+    req_b = 0;
+    req_done = 0;
+    req_started = 0;
+    long rq = kclone(LNXRM_CLONE_VM | LNXRM_CLONE_FS | LNXRM_CLONE_FILES |
+                         LNXRM_CLONE_SIGHAND | LNXRM_CLONE_THREAD,
+                     req_stack + sizeof(req_stack), 0, 0, 0);
+    if (rq == 0) {
+        req_started = 1;
+        long r = kfutex((int *)&req_a, LNXRM_FUTEX_WAIT, 0);
+        /* Woken on B: the word it was moved to was the one that woke, and A
+         * never changed. */
+        req_done = (r == 0 && req_a == 0 && req_b == 0x77);
+        kexit(0);
+    }
+    say("futex.requeue.pid", rq);
+
+    for (int i = 0; i < 300 && !req_started; i++) ksleep_ms(5, 0);
+
+    req_b = 0x77;
+    int moved = 0;
+    for (int i = 0; i < 500 && !req_done; i++) {
+        /* nr_wake = 0: the move itself must not wake anybody.  The retry is
+         * for the window where the child has not parked yet -- a requeue of
+         * an empty queue moves nobody, and the next pass catches it. */
+        kfutex6((int *)&req_a, LNXRM_FUTEX_REQUEUE, 0, 1, (int *)&req_b, 0);
+        if (kfutex((int *)&req_b, LNXRM_FUTEX_WAKE, 1) == 1) {
+            moved = 1;
+            break;
+        }
+        ksleep_ms(1, 0);
+    }
+    say("futex.requeue.wake", moved);
+    for (int i = 0; i < 300 && !req_done; i++) ksleep_ms(2, 0);
+    say("futex.requeue", req_done);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 2) {
+        if (arg_is(argv[1], "ptest")) return run_ptest();
+        if (arg_is(argv[1], "relro")) return run_relro();
+        if (arg_is(argv[1], "s4test")) return run_s4test();
+        if (arg_is(argv[1], "dltest")) return run_dltest();
+    }
     if (argc >= 2 && argv[1][0] == 'e') {
         /* child re-entered via execve with a populated envp */
         xputs("envchild environ[0]=");
@@ -1704,7 +1903,7 @@ int main(int argc, char **argv)
         xputs("\n");
         kexit(0);
     }
-    /* The framebuffer is one device now: open it once, as root, and every
+    /* The framebuffer is one device: open it once, as root, and every
      * fb call below is an ioctl on this descriptor. */
     fb_fd = (int)kfb_open();
     t_uname();
@@ -1731,6 +1930,8 @@ int main(int argc, char **argv)
     t_fb_draw();
     t_fb_blit();
     t_cap_gates();
+    t_clone();
+    t_futex();
     t_enosys();
     t_environ();
     t_nx_brk();

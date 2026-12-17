@@ -7,8 +7,8 @@
 ## 6. 调试
 
 - **串口**（最常用）：所有 `kprintf` 走这里，`-serial stdio` 直看 / `file:` 存档 / `null` 让给 gdb。
-- **debugcon 早期标记**（最快的分诊）：`arch/entry64.S` 向端口 `0xE9` 打单字符，`-debugcon stdio` 才可见——`K`(进 `_start64`) `b`(段寄存器) `c`(主页表) `d`(.activate) `f`(CR4.PAE) `e`(load_cr3) `M`(bss 清完、进 C)。`KbcdfeM` 全有 = 已到 C 世界门口；串口要 `console_init()` 之后才有。
-- **解压 stub 串口标记**：`arch/decompress_head.S` 在 COM1 直接打 `D`(进 stub) `1`(inflate blob 搬到 `0x200000`) `2`(gzip 搬到 `0x300000`) `I`(即将跳 `inflate_main`)，`-serial stdio` 即可见。`D12I` 之后无输出 = 解压失败或入口跳转失败，按第 7 节对应行排查。
+- **debugcon 早期标记**（最快的分诊）：`arch/x86_64/boot/entry64.S` 向端口 `0xE9` 打单字符，`-debugcon stdio` 才可见——`K`(进 `_start64`) `b`(段寄存器) `c`(主页表) `d`(.activate) `f`(CR4.PAE) `e`(load_cr3) `M`(bss 清完、进 C)。`KbcdfeM` 全有 = 已到 C 世界门口；串口要 `console_init()` 之后才有。
+- **解压 stub 串口标记**：`arch/x86_64/boot/decompress_head.S` 在 COM1 直接打 `D`(进 stub) `1`(inflate blob 搬到 `0x200000`) `2`(gzip 搬到 `0x300000`) `I`(即将跳 `inflate_main`)，`-serial stdio` 即可见。`D12I` 之后无输出 = 解压失败或入口跳转失败，按第 7 节对应行排查。
 - **GDB**：构建带 `-O2 -g` / nasm `-F dwarf -g`。
   ```sh
   qemu-system-x86_64 ... -serial null -S -s   # 冻结 + TCP 1234 stub
@@ -29,7 +29,7 @@
 | 链接报 `undefined symbol: trampoline_start` | **`BUILD=` 被覆盖到别处**：`Makefile` 的 `--redefine-sym _binary_build_trampoline_bin_*` 写死了默认路径，而 `llvm-objcopy -I binary` 的符号名由输入路径导出 | 用默认 `BUILD=build`（唯一受支持的用法）；或手工按实际路径重新 `--redefine-sym` 生成 `$(OBJDIR)/trampoline.o` |
 | 光盘启动停在 `Stop!`，`cannot open /bin/init` | `disk.img` 损坏/过期（`imageiso` 不重建） | `rm build/disk.img && make build/disk.img`，`e2fsck -n` 复核 |
 | `e2fsck -n` 报错（计数对不上、目录记录越界等） | 上一轮 QEMU 被杀在写盘中途——**QEMU 直接写 `build/disk.img`，没有快照**；或驱动留了不一致的元数据 | `rm build/disk.img && make build/disk.img` 重建；若是稳定复现，那是驱动的 bug 不是镜像的 |
-| `bzimage.py patch-setup` 找不到 `jmp 0x18:0xF00DFACE` | `setup.asm` 里的哨兵被改或删了（脚本已不查内核符号） | `grep -n F00DFACE arch/setup.asm` |
+| `bzimage.py patch-setup` 找不到 `jmp 0x18:0xF00DFACE` | `setup.asm` 里的哨兵被改或删了（脚本已不查内核符号） | `grep -n F00DFACE arch/x86_64/boot/setup.asm` |
 | `bzimage.py patch` 断言失败 | `HdrS`/`0x55AA` 被破坏或 setup 补零逻辑被改 | `xxd -s 0x1f0 -l 32 build/bzImage` |
 | `bzimage check: vmlinux.bin is …` / `vmlinux.bin.gz is …` | 内核或 gzip 超出解压预算：输出区 `0x100000..0x200000`（压到正执行的 inflate 代码）或输入区 `0x300000..0x3F0000`（撞 `0x400000` 的栈）装不下 | 这是**预期内的护栏**，不是环境问题：把 stub 三个固定区（inflate `0x200000`、gzip `0x300000`、栈 `0x400000`）与页表 `0x60000`/GDT `0x63000` 一起重新布局后再放行 |
 | `undefined reference to '__stack_chk_fail'` | 某文件没继承 `-fno-stack-protector` | 检查是否走 `KERNFLAGS`/`USERFLAGS` |
@@ -42,7 +42,7 @@
 | 无 framebuffer | GRUB 没设 `gfxpayload` | 内核回退 VGA；要 32 bpp 补 5.2 配置 |
 | `imageiso` 报 `grub-mkrescue not found` | 缺工具 | 装 `grub-pc-bin` + `xorriso` |
 | smoke 阶段 4 卡在 AP 标记 | 用 `--qemu-args "-smp 1"` 关了 CPU 但标记仍是双 CPU 集 | 用 `SMOKE_FLAGS="--smp 1"` 换标记集 |
-| smoke 在 enospc 填盘段撞等待超时（阶段 4 等 `late selftest` 超时、阶段 6 forged 无 prompt），串口停在 `[t-enspc] wrote=3819 hit=1 bad=0` 之后 | `test_enospc_on_full_volume` 静默填满整个根卷（S2 起 ext2，15295 块）再 unlink 释放；**2026-11-24 实证真因是 ext2 块层按 512 B 逐扇区发 `blk_io_*`，而 `ahciBlkWrite` 每次写请求收尾发一次 `0xE7` FLUSH**——两个循环合计约 50 万次 flush 直接烧满 420 s（被杀在 free 的 64% 处，镜像留下孤儿 `ENOSPC.T` + 位图半释放），已改整块单请求（账见 `kernel/fs/ext2/block/block.c` 的 `ext2_read_data_block` 注释；2026-11-24 修后实测 **270/270**）；主机高负载时 TCG 仍可能慢（FAT32 时代 62 MiB 实测 load≈6.7 需 504 s） | 有残留先 `rm build/disk.img && make build/disk.img`（被杀轮的镜像是脏的，`e2fsck -n` 必红、不重建必挂），`e2fsck -n` 应报「没有问题」；仍慢则主机降载或 `SMOKE_FLAGS="--timeout 900"`（判据不变、只放宽等待） |
+| smoke 在 enospc 填盘段撞等待超时（阶段 4 等 `late selftest` 超时、阶段 6 forged 无 prompt），串口停在 `[t-enspc] wrote=3819 hit=1 bad=0` 之后 | `test_enospc_on_full_volume` 静默填满整个根卷（S2 起 ext2，15295 块）再 unlink 释放；**2026-11-24 实证真因是 ext2 块层按 512 B 逐扇区发 `blk_io_*`，而 `ahciBlkWrite` 每次写请求收尾发一次 `0xE7` FLUSH**——两个循环合计约 50 万次 flush 直接烧满 420 s（被杀在 free 的 64% 处，镜像留下孤儿 `ENOSPC.T` + 位图半释放），已改整块单请求（账见 `kernel/fs/ext2/block.c` 的 `ext2_read_data_block` 注释；2026-11-24 修后实测 **270/270**）；主机高负载时 TCG 仍可能慢（FAT32 时代 62 MiB 实测 load≈6.7 需 504 s） | 有残留先 `rm build/disk.img && make build/disk.img`（被杀轮的镜像是脏的，`e2fsck -n` 必红、不重建必挂），`e2fsck -n` 应报「没有问题」；仍慢则主机降载或 `SMOKE_FLAGS="--timeout 900"`（判据不变、只放宽等待） |
 | smoke 复跑挂死改点（停在 `[ahci] port 2: device present`、QEMU 被 SIGTERM、`serial.log` 只有 82 行无 mount 标记） | `serial.log` 与 `serial-fail-1.log` 内容不同：前者是本轮的、`serial-fail-1.log` 是上一轮旧记录 | 看 `serial.log`（本轮）；若抓现场，用 `-monitor tcp:127.0.0.1:4444,server,nowait` 起同一 QEMU，停住后 `info cpus` / `info registers` 抓 RIP（QEMU monitor 的 `x/16i $rip` 在此版本不认 `$rip`，改用 `x/16i <RIP 数值>`） |
 | smoke 阶段 1 报缺 `g++` | 工具链检查仍列了它 | 装 `g++`（不影响构建） |
 | gdb 与串口抢终端 | 都用 stdio | 调试时 `-serial null` |

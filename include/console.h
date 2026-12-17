@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 #pragma once
 #include <types.h>
@@ -33,7 +47,7 @@ int in_panic(void);
 
 void panic(const char *fmt, ...) __attribute__((noreturn));
 
-/* Frame-pointer backtrace (kernel/core/backtrace.c): fills `frames` with
+/* Frame-pointer backtrace (kernel/backtrace.c): fills `frames` with
  * return addresses, newest first, and returns how many (0 = no walkable
  * chain here).  Raw kernel text addresses -- resolve against
  * `nm build/vmlinux.elf`.  Requires -fno-omit-frame-pointer (BASEFLAGS);
@@ -93,7 +107,7 @@ size_t vsnprintf(char *buf, size_t size, const char *fmt, __builtin_va_list ap);
 int ring_get_count(void);
 char ring_get_char(int i);
 
-/* ---- ANSI (CSI) escape tokenizer (lib/.. ansi.c) ----
+/* ---- ANSI (CSI) escape tokenizer (kernel/lib/.. ansi.c) ----
  * Both console backends (VGA text in print.c, framebuffer in framebuffer.c)
  * consume character streams that may contain sequences like "ESC [ 3 2 m".
  * Only the tokenizing state machine lives here; interpreting the sequence is
@@ -120,7 +134,7 @@ int ansi_feed(struct ansi_seq *s, char c);
 /* ANSI colour code (30-37 foreground / 40-47 background) to palette index. */
 int ansi_color_index(int code);
 
-/* string (lib/string.c) */
+/* string (kernel/lib/string.c) */
 void *memset(void *d, int c, size_t n);
 void *memcpy(void *d, const void *s, size_t n);
 size_t strlen(const char *s);

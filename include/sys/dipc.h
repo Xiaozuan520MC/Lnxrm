@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* dipc_open() / dipc_recv() / dipc_send(): driver IPC channels.  A
  * channel is a kernel-table name (never a path) bound to ONE struct file
@@ -89,7 +103,7 @@ struct dipc *dipc_from_fd(int fd);
  * POSIX read/write/mmap doors and the legacy calls share one ring. */
 struct file *dipc_open_file(const char *name, long *err);
 
-/* ---- syscall bodies (kernel/core/syscall.c only copies the name) ---- */
+/* ---- syscall bodies (kernel/syscall.c only copies the name) ---- */
 long sys_dipc_open(const char *name, u64 flags);
 long sys_dipc_recv(int fd, void *ubuf, u64 len, u64 flags);
 long sys_dipc_send(int fd, const void *ubuf, u64 len, u64 flags);

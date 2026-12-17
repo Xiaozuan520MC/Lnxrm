@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* pipe(47) -- the ring, both doors, EOF/EPIPE and the wait queue.  NOTHING
  * HERE MAY PARK (the LAPIC timer does not run at KTEST_LATE), so every path
@@ -9,7 +23,7 @@
 #include <sys/pipe.h>
 #include <sys/sched.h>
 #include <sys/vfs.h>
-#include <sys/cpu.h>  /* smap_enter/leave: kernel access to a user page */
+#include <cpu.h>  /* smap_enter/leave: kernel access to a user page */
 #include <console.h>  /* memcpy / memcmp */
 #include <mm/mm.h>    /* pmm_alloc, vmm_map_user */
 
@@ -29,9 +43,9 @@ static bool pipe_pages(void)
     u64 pa0 = pmm_alloc(), pa1 = pmm_alloc(), pa2 = pmm_alloc();
     K_EXPECT(pa0 != 0 && pa1 != 0 && pa2 != 0);
     if (!pa0 || !pa1 || !pa2) return false;
-    K_EXPECT_EQ(vmm_map_user(current->pml4, PFDS_VA, pa0, true, true, false), 0);
-    K_EXPECT_EQ(vmm_map_user(current->pml4, SRC_VA, pa1, true, true, false), 0);
-    K_EXPECT_EQ(vmm_map_user(current->pml4, DST_VA, pa2, true, true, false), 0);
+    K_EXPECT_EQ(vmm_map_user(current->mm->pml4, PFDS_VA, pa0, true, true, false), 0);
+    K_EXPECT_EQ(vmm_map_user(current->mm->pml4, SRC_VA, pa1, true, true, false), 0);
+    K_EXPECT_EQ(vmm_map_user(current->mm->pml4, DST_VA, pa2, true, true, false), 0);
     pages_ready = true;
     return true;
 }
@@ -90,11 +104,11 @@ static void test_pipe_ring_wraps(void)
     K_EXPECT(f[0] >= 0 && f[0] < NR_FDS);
     K_EXPECT(f[1] >= 0 && f[1] < NR_FDS);
     K_EXPECT(f[0] != f[1]);
-    K_EXPECT(current->fds[f[0]] != NULL);
-    K_EXPECT(current->fds[f[1]] != NULL);
-    struct pipe *p = pipe_of(current->fds[f[0]]);
+    K_EXPECT(current->files->fds[f[0]] != NULL);
+    K_EXPECT(current->files->fds[f[1]] != NULL);
+    struct pipe *p = pipe_of(current->files->fds[f[0]]);
     K_ASSERT(p != NULL); /* every other assertion below needs the object */
-    K_EXPECT_EQ(pipe_of(current->fds[f[1]]), p); /* both ends, one pipe */
+    K_EXPECT_EQ(pipe_of(current->files->fds[f[1]]), p); /* both ends, one pipe */
     K_EXPECT_EQ(p->nreaders, 1);
     K_EXPECT_EQ(p->nwriters, 1);
     K_EXPECT(p->rwait.head == NULL);
@@ -138,8 +152,8 @@ static void test_pipe_ring_wraps(void)
     K_EXPECT_EQ(sys_close(f[1]), 0);
     K_EXPECT_EQ(p->nwriters, 0);
     K_EXPECT_EQ(sys_close(f[0]), 0);
-    K_EXPECT(current->fds[f[0]] == NULL);
-    K_EXPECT(current->fds[f[1]] == NULL);
+    K_EXPECT(current->files->fds[f[0]] == NULL);
+    K_EXPECT(current->files->fds[f[1]] == NULL);
 }
 
 /* ---- EOF and EPIPE: what a close on each side promises ---- */
@@ -177,19 +191,19 @@ static void test_pipe_dup_shares_end(void)
 
     int dupfd = -1;
     for (int i = 0; i < NR_FDS; i++)
-        if (i != f[0] && i != f[1] && !current->fds[i]) {
+        if (i != f[0] && i != f[1] && !current->files->fds[i]) {
             dupfd = i;
             break;
         }
     K_ASSERT(dupfd >= 0);
     K_EXPECT_EQ(sys_dup2(f[1], dupfd), dupfd);
-    K_EXPECT(current->fds[dupfd] == current->fds[f[1]]); /* one object */
-    K_EXPECT_EQ(current->fds[f[1]]->refcnt, 2);
+    K_EXPECT(current->files->fds[dupfd] == current->files->fds[f[1]]); /* one object */
+    K_EXPECT_EQ(current->files->fds[f[1]]->refcnt, 2);
 
     /* Closing the ORIGINAL descriptor only drops the count: the pipe still
      * counts one write end, so nothing is closed from its point of view */
     K_EXPECT_EQ(sys_close(f[1]), 0);
-    K_EXPECT_EQ(current->fds[dupfd]->refcnt, 1);
+    K_EXPECT_EQ(current->files->fds[dupfd]->refcnt, 1);
     uput(SRC_VA, "xy", 2);
     K_EXPECT_EQ(sys_write(dupfd, (const void *)SRC_VA, 2), 2);
 
@@ -206,7 +220,7 @@ static void test_pipe_wait_queue(void)
     if (!pipe_pages()) return;
     int f[2];
     K_EXPECT(fresh_pipe(f));
-    struct pipe *p = pipe_of(current->fds[f[0]]);
+    struct pipe *p = pipe_of(current->files->fds[f[0]]);
     K_ASSERT(p != NULL);
     K_EXPECT(p->rwait.head == NULL);
     K_EXPECT(p->wwait.head == NULL);

@@ -1,16 +1,30 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* lnxrm C entry point: subsystem bring-up in dependency order. */
 #include <boot.h>
 #include <console.h>
 #include <mm/mm.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/sched.h>
 #include <sys/vfs.h>
 #include <pci.h>
 #include <io.h>
-#include <sys/apic.h>
-#include <sys/acpi.h>
+#include <apic.h>
+#include <acpi.h>
 #include <sys/percpu.h>
 #include <sys/smp.h>
 #include <sys/klog.h>
@@ -30,8 +44,7 @@ static void do_global_ctors(void)
     for (size_t i = 0; &__init_array_start[i] < __init_array_end; i++) __init_array_start[i]();
 }
 
-/* Spawn a task from a kernel path (defined in task.c; was once also the
- * hook Rust's lib.rs called the Rust component is gone as of ) */
+/* Spawn a task from a kernel path (defined in task.c). */
 int kernel_spawn(const char *path);
 
 bool kern_text_ptr(u64 p)
@@ -48,7 +61,7 @@ bool kern_text_ptr(u64 p)
 /* setup.asm stores VBE framebuffer info here (phys) */
 #define VBE_FB_INFO_ADDR 0x8C00UL
 
-/* arch/decompress_head.S publishes the EFI loader's 64-bit boot_params (and
+/* arch/x86_64/boot/decompress_head.S publishes the EFI loader's 64-bit boot_params (and
  * the EFI system table, when the loader passes one) here before it inflates
  * the kernel.  Under EFI boot_params may live above 4 GiB, which the 0x6F00
  * dword sentinel cannot represent.  Layout:
@@ -158,7 +171,7 @@ static void boot_collect_e820(void)
 
 /* Read the LFB descriptor the boot loader left behind.  Two sources:
  *   setup.asm path (QEMU -kernel, and loaders that run the real-mode setup):
- *       arch/setup.asm programmed a VBE mode and described it at 0x8C00.
+ *       arch/x86_64/boot/setup.asm programmed a VBE mode and described it at 0x8C00.
  *   GRUB `linux` path (the normal way to boot on real hardware): the setup
  *       code never runs, GRUB itself sets the mode requested by gfxpayload
  *       and describes it in boot_params.screen_info (struct screen_lfb).
@@ -435,6 +448,12 @@ void start_kernel(void)
 
     pmm_reserve(108UL << 21, 109UL << 21);
 
+    /* The kstack guard window turns two 2 MiB alias slots (PD 144..145,
+     * phys 288..292 MiB) into 36 KiB stacks with an unmapped hole below
+     * each, so those frames have no high-half alias left and must never be
+     * handed out (same rule as the framebuffer windows above). */
+    pmm_reserve((u64)KSTACK_PD_BASE << 21, ((u64)KSTACK_PD_BASE + 2) << 21);
+
     /* The EFI firmware pages acpi_init() still has to read: pmm_init() below
      * must never hand them out. */
     boot_reserve_firmware();
@@ -483,7 +502,7 @@ void start_kernel(void)
     sched_init();
 
 #ifdef CONFIG_KTEST
-    /* S2 made "/" ext2; the FAT cases still need a FAT32 volume. */
+    /* "/" is ext2; the FAT cases still need a FAT32 volume. */
     ktest_seed_fat_volume();
     ktest_run(KTEST_LATE);
     ktest_summary();

@@ -7,9 +7,9 @@
 | 文件 | 职责 | 关键入口 |
 |---|---|---|
 | `kernel/drivers/uart.c` | 16550 串口、控制台输入 | `lnxrm_uart_init`、`lnxrm_uart_putc`、`lnxrm_uart_irq_enable` |
-| `kernel/core/print.c` | `kprintf/kvprintf`、`console_putc`、控制台锁、panic 呈现 | `kprintf`、`kvprintf`、`console_putc`、`panic` |
-| `kernel/core/klog.c` | 日志等级、崩溃环、dump | `klog_setlevel`、`klog_dump` |
-| `kernel/core/backtrace.c` | 帧指针回溯 | `backtrace` |
+| `kernel/print.c` | `kprintf/kvprintf`、`console_putc`、控制台锁、panic 呈现 | `kprintf`、`kvprintf`、`console_putc`、`panic` |
+| `kernel/klog.c` | 日志等级、崩溃环、dump | `klog_setlevel`、`klog_dump` |
+| `kernel/backtrace.c` | 帧指针回溯 | `backtrace` |
 | `kernel/drivers/ps2-bus.c` | i8042 总线代理、claim/释放、IRQ 路由 | `ps2_irq_pump`、`ps2_take_byte_locked`、`ps2_init_role` |
 | `kernel/drivers/ps2-keyboard.c` | 键盘解码与内核 fallback | `kbd_process_sc`、`kbd_decode_init`、`kbd_sink` |
 | `kernel/drivers/ps2-mouse.c` | 鼠标重组与 fallback | `ms_feed_byte`、`mouse_decode_init`、`mouse_sink` |

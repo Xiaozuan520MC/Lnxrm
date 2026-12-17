@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* /dev/mouse0: the aux ring through a real descriptor.  Headless KTEST_LATE
  * feeds no aux bytes, so the ring starts empty; ms_feed_byte() is the only
@@ -9,7 +23,7 @@
 #include <console.h>
 #include <mm/mm.h>
 #include <sys/sched.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/vfs.h>
 #include <abi/lnxrm_abi.h>
 
@@ -70,7 +84,7 @@ static void test_mouse_syscall_surface(void)
     int native = ms_bytes_per_packet();
 
     K_ASSERT(swpa != 0);
-    K_ASSERT_EQ(vmm_map_user(current->pml4, MS_VA, swpa, true, true, false), 0);
+    K_ASSERT_EQ(vmm_map_user(current->mm->pml4, MS_VA, swpa, true, true, false), 0);
     ms_stats(&s0);
     K_ASSERT_EQ(ms_pending(), 0);
 
@@ -184,9 +198,9 @@ static void test_mouse_syscall_surface(void)
     K_EXPECT_EQ(sys_close((int)g_msfd), 0);
     g_msfd = -1;
     ms_set_packet_bytes(native);
-    K_EXPECT_EQ(vmm_unmap_user(current->pml4, MS_VA), swpa);
+    K_EXPECT_EQ(vmm_unmap_user(current->mm->pml4, MS_VA), swpa);
     pmm_free(swpa);
-    K_EXPECT_EQ(vmm_translate_in(current->pml4, MS_VA), 0);
+    K_EXPECT_EQ(vmm_translate_in(current->mm->pml4, MS_VA), 0);
     K_EXPECT_EQ((long)ms_pending(), 0);
 }
 

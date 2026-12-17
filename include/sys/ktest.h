@@ -1,9 +1,23 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Kernel self-test framework: the kernel proves its invariants on every boot.
  *
  * Each case is one struct ktest_case in the .ktest section (KEEP'd by
- * arch/kernel.ld), so --gc-sections cannot drop it; ktest_run(stage) walks
+ * arch/x86_64/boot/kernel.ld), so --gc-sections cannot drop it; ktest_run(stage) walks
  * the section and calls the matching stage.  A case is `static void f(void)`
  * plus one KTEST("suite", STAGE, f) line -- nothing registers at runtime.
  *
@@ -53,7 +67,7 @@ void ktest_skip(const char *why);
 /* Run every registered case of one stage. */
 void ktest_run(enum ktest_stage stage);
 /* Mount a forged RAM FAT32 volume so the FAT cases have one when "/" is
- * ext2 (S2).  Call once, after the root mount and before KTEST_LATE; a
+ * ext2.  Call once, after the root mount and before KTEST_LATE; a
  * FAT32 root or ktest=off makes it do nothing. */
 void ktest_seed_fat_volume(void);
 /* Print the overall verdict (call once, after the last stage). */

@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xiaozuan520MC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 CROSS   :=
 CC      := $(CROSS)clang
@@ -8,7 +20,7 @@ NASM    := nasm -w-implicit-abs-deprecated
 PYTHON3 := python3
 
 BUILD   := build
-ARCHDIR := arch
+ARCHDIR := arch/x86_64/boot
 
 INSTALL_DIR ?= $(BUILD)/install
 
@@ -32,7 +44,7 @@ MODE_MARK := $(BUILD)/.mode-$(KTEST)
 WARN      := -Wall -Wextra -Wno-unused-parameter
 BASEFLAGS := -ffreestanding -fno-stack-protector -fno-omit-frame-pointer -fno-pic -fno-pie \
              -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mcmodel=kernel \
-             -Os -g $(WARN) -Iinclude -I. -Iktest/include -MMD -MP \
+             -Os -g $(WARN) -Iinclude -I. -Iarch/x86_64/include -Iktest/include -MMD -MP \
              -ffunction-sections -fdata-sections $(KTEST_DEFS)
 KERNFLAGS := $(BASEFLAGS) -std=gnu11
 
@@ -59,7 +71,7 @@ endif
 SMOKE_QEMU_ARGS ?= -machine q35
 
 KASM_ALL := $(shell find arch -name '*.S' 2>/dev/null)
-KASM     := $(filter-out arch/trampoline.S arch/decompress_head.S,$(KASM_ALL))
+KASM     := $(filter-out arch/x86_64/boot/trampoline.S arch/x86_64/boot/decompress_head.S,$(KASM_ALL))
 
 ARCH_SRC_C  := $(shell find arch -name '*.c' 2>/dev/null)
 ARCH_C_OBJS := $(patsubst %.c,$(OBJDIR)/%.o,$(ARCH_SRC_C))
@@ -103,7 +115,7 @@ $(OBJDIR)/arch/%.o: arch/%.S | $(OBJDIR)
 	@printf "  NASM    $(SHORT)\n"
 	@$(NASM) -f elf64 -F dwarf -g -o $@ $<
 
-$(BUILD)/trampoline.bin: arch/trampoline.S | $(BUILD)
+$(BUILD)/trampoline.bin: arch/x86_64/boot/trampoline.S | $(BUILD)
 	@printf "  NASM    $(SHORT)\n"
 	@$(NASM) -f bin -o $@ $<
 

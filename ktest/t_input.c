@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* /dev/input0 surface: the unified queue through a real descriptor (open gate,
  * read/ioctl pointer checks, error codes).  Nothing feeds the queue on a
@@ -9,7 +23,7 @@
 #include <console.h>
 #include <mm/mm.h>
 #include <sys/sched.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/input.h>
 #include <sys/ps2.h>
 #include <sys/vfs.h>
@@ -89,16 +103,16 @@ static u64 page_map(void)
      * failure already made the case unrecoverable (return 0 -> the first
      * use panics), and the normal path is what any reader needs to know. */
     if (!ktest_check(!!(pa != 0), __FILE__, __LINE__, "pa != 0")) return 0;
-    ktest_check_eq(vmm_map_user(current->pml4, EVT_VA, pa, true, true, false),
+    ktest_check_eq(vmm_map_user(current->mm->pml4, EVT_VA, pa, true, true, false),
                    0, __FILE__, __LINE__, "vmm_map_user(EVT_VA)", "0");
     return pa;
 }
 
 static void page_unmap(u64 pa)
 {
-    K_EXPECT_EQ(vmm_unmap_user(current->pml4, EVT_VA), pa);
+    K_EXPECT_EQ(vmm_unmap_user(current->mm->pml4, EVT_VA), pa);
     pmm_free(pa);
-    K_EXPECT_EQ(vmm_translate_in(current->pml4, EVT_VA), 0);
+    K_EXPECT_EQ(vmm_translate_in(current->mm->pml4, EVT_VA), 0);
 }
 
 /* Empty the queue on the kernel side and account for everything that

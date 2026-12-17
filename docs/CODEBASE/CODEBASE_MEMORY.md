@@ -14,7 +14,7 @@
 | 文件 | 职责 | 关键入口 |
 |---|---|---|
 | `kernel/mm/pmm.c` | buddy、保留区、帧引用计数 | `pmm_init`、`pmm_reserve`、`pmm_alloc`、`pmm_free`、`pmm_ref` |
-| `kernel/mm/kheap.c` | 分离空闲链内核堆 | `kheap_init`、`kmalloc`、`kfree`、`kheap_used_bytes` |
+| `kernel/mm/kheap.c` | 分离空闲链内核堆 | `kheap_init`、`kmalloc`、`kfree`、`kheap_used_bytes`、`kheap_cached_bytes` |
 | `kernel/mm/vmm.c` | 页表、三槽地址空间、W^X、映射/解映射 | `vmm_init`、`vmm_new_user_aspace`、`vmm_map_user`、`vmm_unmap_user`、`vmm_kernel_wx` |
 | `kernel/mm/vma.c` | VMA 表、mmap/munmap/mprotect、fork 继承、写回 | `vma_insert`、`vma_erase`、`vma_protect`、`vma_dup`、`vma_writeback` |
 | `kernel/mm/pagefault.c` | #PF 三段分发 | `page_fault_try_fix`、`demand_page`、`stack_grow`、`cow_fault`、`page_cow_break` |
@@ -37,6 +37,9 @@
 
 - 分离空闲链按 2 倍大小分箱（最小 16 B、最大一页，具体箱数见 `kheap.c`），每块 8 字节头带 magic；`kfree` 校验 magic，双重释放会当场炸而不是慢性毒化。
 - 堆的虚拟窗口是固定的（`KHEAP_VMA`），物理帧按需从 pmm 取；`kheap_init` 只建链，不预占全部内存。
+- **扩容页不归还**：某个 bin 的空闲链见底时，`kmalloc` 直接从 buddy 拉一整页切成该箱的 chunk；`kfree` 只把 chunk 挂回空闲链，**永不把腾空的页还给 buddy**。"分配再释放"因此不会让 `pmm_free_bytes()` 回到原值——任何比较前后帧数的代码（ktest 用例最典型）必须把这笔账记进去，见 §9.2。
+- 对测试暴露的两个数：`kheap_used_bytes()` 是已发出去的字节，`kheap_cached_bytes()`（仅 `CONFIG_KTEST`）是躺在空闲链上的字节；两者相加就是堆当前从 buddy 占着的总量。
+- **回收**：`kheap_trim()` 把"整页 chunk 全在空闲链上"的页还给 buddy（页地址经 `VIRT_TO_PHYS` 转换）。它只在缺页压力路径（`mm_reclaim`）里跑，**不在 `kfree` 里跑**——否则测试与普通操作中途的 buddy 总量都会变，遍地"前后相等"的断言无法成立。
 - **`kmalloc` 失败返回 `NULL`，调用者必须检查**；只有启动期不可恢复的路径才用 `kmalloc_or_panic`。
 
 **阅读顺序**：`kheap_init` → `bin_of` → `kmalloc` → `kfree`。
@@ -63,7 +66,7 @@ PML4 三槽布局：
 
 ```
 #PF（CPU 压 err/CR2）
-  → isr_common（arch/entry64.S）→ page_fault_try_fix(f, cr2)
+  → isr_common（arch/x86_64/boot/entry64.S）→ page_fault_try_fix(f, cr2)
       → 读 err：写位？取指位？保护位？
       → demand_page：VMA 存在且权限允许 → 补帧 → 填 PTE
       → stack_grow：地址落在栈增长窗且靠近 RSP → 扩栈
@@ -73,6 +76,8 @@ PML4 三槽布局：
 
 三段顺序是硬约定：**先按 VMA 拒绝越权，再谈补页**。`err` 的每个位都要认：只判断"是不是写"会把 NX 取指误当成 COW，造成无限缺页循环。
 
+并发上：`demand_page` 先在 `mm->lock` 里用 `vma_snapshot()` 复制 VMA 并给文件加引用，**出锁后**才分配帧、读文件；同样要取这把锁的 munmap 因此摘不走它脚下的节点。
+
 **阅读顺序**：`page_fault_try_fix` → `demand_page` → `stack_grow` → `cow_fault` → `page_cow_break`。
 
 ## 3.7 COW 与共享页
@@ -81,21 +86,24 @@ PML4 三槽布局：
 - `page_cow_break` 的顺序是**先复制 → 再换 PTE → 最后放旧引用**；反过来会在换页表前释放唯一副本。
 - `user_ptr_writable` 是内核写用户内存前唯一的 COW 解析门；漏掉它就会直接改到共享帧。
 - `MAP_SHARED` 的文件页由 `filepage.c` 按 `(file, offset)` 全系统共享一帧；`MAP_PRIVATE` 有自己的一份。
-- 写回只发生在 `sys_munmap`、`exec_commit`、`sys_exit` 三处；哪些页脏由硬件 `PG_D` 认定。
+- 写回只发生在 `sys_munmap`、`exec_commit`、`sys_exit` 三处；哪些页脏由硬件 `PG_D` 认定。线程组共享地址空间时，`sys_exit` 的写回**只由最后一个线程**执行（其他线程还在同一地址空间里跑）。
+- **缓存淘汰**：`filepage_reclaim()` 只丢"缓存自己还持有"的条目（`pmm_refcount(pa) == 1`）：没有 PTE 映射、也没有 dipc/shm 通道的自身引用，字节早已在 munmap/exit 写回。`refcnt > 1` 的页是活内存，绝不碰。
 
 ## 3.8 OOM killer
 
 - 触发面只有"用户缺页取不到帧"（以及共享文件页取不到帧）。`brk`/`kmalloc` 能回答 `ENOMEM`/`NULL` 的失败照旧回答，不杀进程。
+- **杀之前先回收**：缺页分配失败时先 `mm_reclaim()`（`kheap_trim` → `pmm_drain_stash` → `filepage_reclaim`），再重试一次；仍失败才 `oom_kill_largest()`。所以"只是占着可回收内存"的机器不会掉进程。
 - 受害者是 `mem_pages` 最大的可杀任务，排除 idle、pid 1、kxld、半初始化/zombie、已带 SIGKILL 的任务。
 - 一次短缺只杀一个；`oom_frame_granted` 在帧真的被交出时重新开闩。被杀任务的帧要等 exit + reap 才回池。
 
 ## 3.9 改代码前必须记住
 
 1. **`vmm_destroy_user_aspace` 必须先 `vmm_unmap_user` 再 `pmm_free`**：反了就是同一帧还两次，空闲链毒化。
-2. 固定虚拟窗（VGA/DEV/ACPI/LFB/双缓冲）与 `pmm_reserve` 必须成对增加或删除。
+2. 固定虚拟窗（VGA/DEV/ACPI/LFB/双缓冲/内核栈窗口）与 `pmm_reserve` 必须成对增加或删除。
 3. 任何"写用户内存"的新路径都要过 `user_ptr_writable`（写侧先解 COW）。
-4. 用户页默认 NX；只有信号 restorer 与 `PROT_EXEC` 的 mmap 允许可执行。
-5. 栈守护区永远不映射；`STACK_GROW_WINDOW == STACK_GUARD` 有静态断言盯着。
+4. VMA 表、`brk`、内存账只经 `mm->lock` 改；缺页路径持锁只取快照，分配与文件 I/O 出锁做。
+5. 用户页默认 NX；只有信号 restorer 与 `PROT_EXEC` 的 mmap 允许可执行。
+6. 栈守护区永远不映射；`STACK_GROW_WINDOW == STACK_GUARD` 有静态断言盯着。
 
 ## 3.10 维护提示
 

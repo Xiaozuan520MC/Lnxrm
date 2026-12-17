@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* ps2-keyboard.c: the keyboard decode, and the ring0 half of the "kbd"
  * channel.
@@ -15,7 +29,7 @@
  * keyboard; sys_kbd_inject 35 pushes ASCII straight into the console ring
  * and never decodes, so the 34/35 contract is untouched.  Each side keeps
  * its own struct lnxrm_kbd_state: one byte reaches one decoder only. */
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/input.h>
 #include <sys/dipc.h>
 #include <sys/ps2.h>
@@ -50,11 +64,10 @@ u8 kbd_led_state(void)
 }
 
 /* One make-code, decoded, pushed to every queue that wants it.  The ASCII
- * product goes to the console and the unified queue's KEY event exactly as
- * before; the keycode event (press/release/repeat + the full modifier
- * state) follows it for compositors.  Order is KEY then KEYCODE: a reader
- * that knows only the old event type sees the same sequence it always
- * did, with new-type events in between that it can skip. */
+ * product goes to the console and the unified queue's KEY event; the keycode
+ * event (press/release/repeat + the full modifier state) follows it for
+ * compositors.  Order is KEY then KEYCODE: a reader that understands only
+ * KEY sees the same sequence, with KEYCODE events in between it can skip. */
 void kbd_process_sc(u8 sc)
 {
     struct lnxrm_kbd_event ev;
@@ -98,8 +111,8 @@ static long kbd_sink(const u8 *buf, u32 len)
         if (c) {
             input_push(c);
             /* Mask to the two bits a KEY event defines: a module that sent
-             * anything else would be inventing recipe bits the old event
-             * type has no name for. */
+             * anything else would be inventing recipe bits the KEY event
+             * has no name for. */
             input_push_key((int)c,
                            mods & (INPUT_MOD_SHIFT | INPUT_MOD_CAPS));
         }

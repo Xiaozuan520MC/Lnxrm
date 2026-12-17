@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Colour packing: fb_pack() must put each channel exactly where this mode's
  * bit layout says it goes, for every layout a VBE/GRUB loader can report.
@@ -568,7 +582,7 @@ static void test_fb_flip_copies_only_marked_region(void)
 /* the surface is held by exactly one pid
  *
  * fb_claim()/fb_disown() are the entire policy behind the owner gate in
- * kernel/core/syscall.c.  The drawing primitives themselves never consult
+ * kernel/syscall.c.  The drawing primitives themselves never consult
  * them -- the console shares those and must never be refused by a user
  * process -- so this small state machine is the whole of what "two
  * privileged processes cannot overwrite each other" rests on, and it is

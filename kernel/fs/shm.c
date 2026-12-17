@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* shm_open(51) / shm_unlink(52): named shared-memory objects.  Each name
  * binds to ONE struct file and every open hands out a reference to it, so
@@ -68,7 +82,7 @@ static u64 shm_size(void *mnt, void *node)
     return ((struct shm_ent *)node)->size;
 }
 
-/* The reader exists for mm/filepage.c, which asks for one page at a
+/* The reader exists for kernel/mm/filepage.c, which asks for one page at a
  * page-aligned offset on the FIRST touch of that offset and never again (a
  * cached frame is served straight from the cache after that).  The frame is
  * zeroed before this is called, so zero-filling the request is what makes an
@@ -169,7 +183,7 @@ static struct file *shm_file_new(struct shm_ent *e)
     }
 
     memset(vn, 0, sizeof(*vn));
-    vn->type = V_REG;      /* sys_mmap's second gate (kernel/core/syscall.c) */
+    vn->type = V_REG;      /* sys_mmap's second gate (kernel/syscall.c) */
     vn->size = e->size;    /* vfs_file_size()'s answer, the open-time snapshot */
     vn->fs_data = e;       /* what close_node receives, back to front */
     vn->ops = &shm_fs_ops; /* ...and what vfs_file_size_now/pread/pwrite use */
@@ -228,7 +242,7 @@ long sys_shm_open(const char *name, int flags, u64 size)
      * the slot found here is still free when it is filled. */
     int slot = -1;
     for (int i = 0; i < NR_FDS; i++)
-        if (!current->fds[i]) {
+        if (!current->files->fds[i]) {
             slot = i;
             break;
         }
@@ -246,11 +260,11 @@ long sys_shm_open(const char *name, int flags, u64 size)
         }
         /* THE descriptor reference.  Every opener of one object holds the
          * same struct file, which is the whole reason two mappings share a
-         * frame: mm/filepage.c keys on this pointer. */
+         * frame: kernel/mm/filepage.c keys on this pointer. */
         struct file *f = e->file;
         __sync_fetch_and_add(&f->refcnt, 1);
         spin_unlock_irqrestore(&shm_lock, iflags);
-        current->fds[slot] = f;
+        current->files->fds[slot] = f;
         return slot;
     }
     spin_unlock_irqrestore(&shm_lock, iflags);
@@ -295,7 +309,7 @@ long sys_shm_open(const char *name, int flags, u64 size)
         kfree(nf->priv);
         kfree(nf);
         kfree(ne);
-        current->fds[slot] = f;
+        current->files->fds[slot] = f;
         return slot;
     }
     if (shm_live >= LNXRM_SHM_MAX_OBJECTS) {
@@ -319,7 +333,7 @@ long sys_shm_open(const char *name, int flags, u64 size)
     shm_live++;
     spin_unlock_irqrestore(&shm_lock, iflags);
 
-    current->fds[slot] = nf;
+    current->files->fds[slot] = nf;
     return slot;
 }
 

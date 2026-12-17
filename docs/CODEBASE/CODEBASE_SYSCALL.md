@@ -6,7 +6,7 @@
 
 | 门 | 入口 | 用在 |
 |---|---|---|
-| `syscall` | `arch/entry64.S:entry_SYSCALL_64` | 用户态实际使用的快路径 |
+| `syscall` | `arch/x86_64/boot/entry64.S:entry_SYSCALL_64` | 用户态实际使用的快路径 |
 | `int 0x80` | `isr128` | 兼容门，保持可用 |
 
 两道门压出的 `intr_frame` 逐字段同构，所以 `syscall_do` 不关心来源；只有出口指令不同：`syscall` 路径走 `sysretq`（目标 RIP 规范性检查失败时退回 `iretq`），`int 0x80` 始终 `iretq`。
@@ -20,8 +20,8 @@
 
 - `include/abi/lnxrm_syscalls.def` 是 X-macro 的唯一列表：编号、名字、入口、门、门名。
 - `include/abi/lnxrm_abi.h` 用编译期断言校验编号与结构体布局；用户态与内核共用这份定义。
-- `kernel/core/syscall.c` 的 `sysents[]` 由 `.def` 展开；新增编号只需改 `.def` + 实现函数 + `lnxrm_syscalls.def` 的末尾计数。
-- **只追加不重排**：编号是 ABI，已发布的编号不能改。`/dev` 抽象（2026-12-06）一次性退役了 23 个私有编号（fb/kbd/mouse/input/dipc/ps2），剩余 48 项压紧为 `0..47`（`ioctl=47`）——这次是唯一一次重排，用户态与内核同批重建。此后恢复"只追加、删除留洞"的规则。
+- `kernel/syscall.c` 的 `sysents[]` 由 `.def` 展开；新增编号只需改 `.def` + 实现函数 + `lnxrm_syscalls.def` 的末尾计数。
+- **只追加不重排**：编号是 ABI，已发布的编号不能改。`/dev` 抽象（2026-12-06）一次性退役了 23 个私有编号（fb/kbd/mouse/input/dipc/ps2），把剩余项压紧重排——这是唯一一次重排，用户态与内核同批重建。此后恢复"只追加、删除留洞"的规则：`clone` 与 `futex` 就是这样追加的（编号见 `include/abi/lnxrm_syscalls.def`）。
 - ABI 结构体（`lnxrm_stat`、`timespec`、`utsname`、`ps_entry`、`dirent`、`fb_info`、`sigaction` 等）都有 `_Static_assert` 锁布局；改字段必须全量重编用户态。
 
 ## 5.3 参数与指针
@@ -30,6 +30,7 @@
 - 写用户内存前必须过 `user_ptr_writable`（先解 COW）；只读路径用 `user_ptr_ok`。
 - 没有"统一前置检查"：每个 syscall 自己校验参数范围/对齐/长度，错误码按 POSIX 习惯。
 - `mmap` 是六参：`addr/len/prot/flags/fd/offset`，后三个从 trap frame 的 `r10/r8/r9` 取。
+- `clone` 是五参：`flags/stack/ptid/ctid/tls`，flags 用 Linux 位值（`LNXRM_CLONE_*`）；第 4 参 `ctid` 在 `r10`（参数顺序照 Linux）。
 
 ## 5.4 权限门
 
@@ -47,21 +48,22 @@
 | 类别 | 代表 | 主要实现 |
 |---|---|---|
 | fd 读写 | `read/write/open/close/lseek/getdent/dup2` | `kernel/fs/vfs.c` |
-| 进程 | `fork/execve/exit/wait4/getpid/getppid/ps` | `kernel/sched/task.c`、`kernel/core/syscall.c` |
+| 进程 | `fork/clone/execve/exit/wait4/getpid/getppid/ps` | `kernel/sched/task.c`、`kernel/syscall.c` |
+| 同步 | `futex`（仅 WAIT/WAKE） | `kernel/sched/futex.c` |
 | 信号 | `kill/sigaction/sigprocmask/sigreturn` | `kernel/sched/signal.c` |
-| 内存 | `brk/mmap/munmap/mprotect` | `kernel/core/syscall.c`、`kernel/mm/vma.c` |
+| 内存 | `brk/mmap/munmap/mprotect` | `kernel/syscall.c`、`kernel/mm/vma.c` |
 | 文件系统 | `mkdir/unlink/rmdir/rename/stat/lstat/symlink/link/readlink/sync/mount/umount/chdir/getcwd` | `kernel/fs/vfs.c` + 根 fs 的 `fs_ops` |
-| 时间 | `nanosleep/gettimeofday` | `kernel/sched/sched.c`、`kernel/core/rtc.c` |
-| IPC | `pipe/shm_open/shm_unlink`（驱动通道走 `/dev/dipc-*`） | `kernel/fs/pipe.c`、`shm.c`、`ipc/dipc.c` |
+| 时间 | `nanosleep/gettimeofday` | `kernel/sched/sched.c`、`kernel/rtc.c` |
+| IPC | `pipe/shm_open/shm_unlink`（驱动通道走 `/dev/dipc-*`） | `kernel/fs/pipe.c`、`shm.c`、`kernel/ipc/dipc.c` |
 | 图形 | `ioctl(/dev/fb0)`：`FBIO_INFO/CLEAR/FILL/CHAR/PUTS/FLIP` | `kernel/fs/vfs.c`、`kernel/drivers/framebuffer.c` |
 | 输入 | `open/read/write/ioctl(/dev/kbd0,mouse0,input0,ps2-*)` | `kernel/fs/vfs.c`、`kernel/drivers/` |
-| 系统 | `uname/setuid/reboot/shutdown/arch_prctl` | `kernel/core/`、`kernel/irq/acpi.c` |
+| 系统 | `uname/setuid/reboot/shutdown/arch_prctl` | `kernel/`、`arch/x86_64/acpi/acpi.c` |
 
 ## 5.6 加一个 syscall 的步骤
 
 1. 在 `include/abi/lnxrm_syscalls.def` 末尾追加一行（编号、名字、入口、门）。
 2. 在对应子系统实现 `long sys_xxx(...)`；参数已由分发层从 trap frame 取出。
-3. 在 `kernel/core/syscall.c` 的表里确认新入口被 `.def` 展开（通常不用手写）。
+3. 在 `kernel/syscall.c` 的表里确认新入口被 `.def` 展开（通常不用手写）。
 4. 用户态在 `userland/lib/ulib.c`/`ulib.h` 加包装（如果需要）。
 5. 在 `userland/bin/systest.c` 加 `tag=value` 检查，并在 `scripts/smoke_test.py` 的 `SYSTEST_TAGS` 里加一条判据。
 6. 跑 `make smoke`：boot 阶段会验证编号连续/门行为，shell 阶段验证实调用。
@@ -77,7 +79,7 @@
 
 ## 5.8 阅读顺序
 
-`arch/entry64.S:entry_SYSCALL_64` → `kernel/core/syscall.c:syscall_do` → `sysents[]` 的一行 → 对应 `sys_xxx` 实现 → `include/abi/lnxrm_syscalls.def`。
+`arch/x86_64/boot/entry64.S:entry_SYSCALL_64` → `kernel/syscall.c:syscall_do` → `sysents[]` 的一行 → 对应 `sys_xxx` 实现 → `include/abi/lnxrm_syscalls.def`。
 
 ## 5.9 维护提示
 

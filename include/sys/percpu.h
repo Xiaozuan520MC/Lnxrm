@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Per-CPU data: accessed via GS segment base. */
 #pragma once
@@ -9,14 +23,14 @@
 extern "C" {
 #endif
 
-/* four.4: per-CPU cache of order-0 (4 KiB) frames.  A small lock-free stash
+/* Per-CPU cache of order-0 (4 KiB) frames.  A small lock-free stash
  * that keeps the single most common allocation off the global buddy lock.
  * Only the owning CPU touches its own entry, always with interrupts off
  * (see pmm.c), so no cross-CPU synchronisation is needed. */
 #define PCACHE_N 32
 
 struct cpu_info {
-    /* SYSCALL entry (arch/entry64.S) reaches these two with a GS-relative
+    /* SYSCALL entry (arch/x86_64/boot/entry64.S) reaches these two with a GS-relative
      * load and nothing else, so they come FIRST: their offsets are pinned
      * by _Static_assert in percpu.c, and putting them ahead of every other
      * member keeps them at 0 and 8 no matter how wide struct task (which
@@ -47,7 +61,15 @@ struct cpu_info {
 
     volatile bool need_resched; /* per-CPU reschedule flag */
 
-    u64 pcache[PCACHE_N]; /* order-0 frame stash (four.4) */
+    /* The task this CPU last switched AWAY from (finish_task_switch seam).
+     * switch_to() parks it here before swtch(); whichever task the switch
+     * lands in -- a resumed one returning from its own swtch(), or a fresh
+     * one entering glue_first -- calls switch_finish() to clear its
+     * cpu_id.  That is what tells a reaper the outgoing kernel stack is no
+     * longer in use.  Only the owning CPU reads or writes this. */
+    struct task *switch_prev;
+
+    u64 pcache[PCACHE_N]; /* order-0 frame stash */
     int pcache_n;         /* frames currently in the stash */
 };
 

@@ -31,14 +31,17 @@
 
 - **LATE 阶段不能阻塞**：LAPIC timer 在该阶段之前可能还没起，`schedule()` 会挂死 boot。需要等待链的用例用假任务直接驱动（参照 `t_pipe.c`/`t_dipc.c`）。
 - **拿到的资源必须自己还**：fork 的卷、`kmalloc` 的缓冲、页表；LATE 用例避免 `K_ASSERT` 早退导致泄漏，像 `t_ext2.c` 那样用 `goto done` 统一清理。
+- **比较 buddy 总数要带上堆缓存**：`kmalloc` 的 bin 见底时会从 buddy 拉一整页，`kfree` 不还页（见 `CODEBASE_MEMORY.md` §3.4）。`pmm_free_bytes()` 前后相等的断言必须写成 `pmm_free_bytes() + kheap_cached_bytes()` 对照基线，再用 `kheap_used_bytes()` 查有没有 chunk 没还；照 `t_dipc.c` 的 `test_dipc_lifecycle` 抄。否则用例自己触发一次扩容就会被记成"泄漏一页"。
 - **没有硬件就 `ktest_skip`**：AHCI/帧缓冲等用例在机型不支持时跳过，不要假装通过。
 - **写完自己跑一次**：`make smoke` 的 boot 阶段会打印每个 case；失败行带文件与行号。
 
 ## 9.3 systest：ring 3 的全量自检
 
-- `userland/bin/systest.c` 按 syscall 分节，覆盖 read/write/open/close、fork/exec/wait、信号、权限、mmap/mprotect/munmap、pipe/shm/dipc、stat/gettimeofday、TLS/arch_prctl 等。
+- `/bin/systest` 是**唯一的测试程序**：`userland/bin/systest.c` 是分发与主套件（按 syscall 分节，覆盖 read/write/open/close、fork/clone/exec/wait、信号、权限、mmap/mprotect/munmap、futex（含 REQUEUE）、pipe/shm/dipc、stat/gettimeofday、TLS/arch_prctl 等）；`systest ptest|relro|s4test|dltest` 按 `argv[1]` 选择 `userland/lib/tlib/` 里的测试套件（`t_ptest.c`、`t_relro.c`、`t_s4.c`、`t_dl.c`），不再有独立的 `/bin/ptest`、`/bin/relro`、`/bin/s4test`、`/bin/dltest`。
 - 输出是 `tag=value` 的稳定格式，smoke 用 `SYSTEST_TAGS` 逐条匹配；最后一行 `systest.done=1` 表示跑完。
 - 加检查时：先在 systest 里打印新 tag，再到 `scripts/smoke_test.py` 的 `SYSTEST_TAGS` 里加一条 `(说明, br"tag=期望")`。**不要**把程序名写进判据；判据只认输出。
+- `tlib` 同时放着测试专用库：`pthread.h`（线程层）、`s4lib.c`/`libs4.map`（符号版本与 TLS 夹具）、`dl1lib.c`（dlopen 夹具）、`m2*.c`（M2 构造/依赖/RPATH 夹具）。它们只服务测试，不属于 ulib。
+- 线程压测（`t_ptest.c`）：mutex 争用、cond signal/broadcast（broadcast 走 futex REQUEUE）、多轮 create/join。它是行为测试而不是输出测试——丢一次唤醒或 REQUEUE 搬错队列，对应的 `ptest.*` 会变成 0。
 
 ## 9.4 smoke：唯一入口
 
@@ -46,7 +49,7 @@
 
 1. **host 构建脚本单测**：`scripts/bzimage.py` 的 `check`/`patch` 单元测试。
 2. **toolchain/build/artifacts**：必需工具、构建、静态产物检查（bzImage 头、ELF 形态、`e2fsck -n`、镜像内文件）。
-3. **默认档**：QEMU 无头启动，按序等串口 marker；驱动 shell 跑 `ls/cat/relro/s4test/dltest` 与 `systest`。
+3. **默认档**：QEMU 无头启动，按序等串口 marker；驱动 shell 跑 `ls/cat`、`systest` 与 `systest relro|s4test|dltest|ptest`。
 4. **伪造 ext2**：坏目录记录/越界数据块必须被驱动报告且 shell 仍返回。
 5. **矩阵**：q35+KVM（可用时）、128/2048 MiB、双盘、GRUB/ISO，每个 flavour 跑完整 boot + shell + systest；缺宿主能力记 SKIP。
 

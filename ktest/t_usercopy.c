@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* The user/kernel copy boundary: user_ptr_ok() decides whether the kernel
  * may touch an address a user space handed it, and copy_from/to_user() are
@@ -12,7 +26,7 @@
 #include <console.h>
 #include <mm/mm.h>
 #include <sys/sched.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 
 /* the page this case works in; a different page from the ELF loader's so
  * the two cases cannot see each other's mappings */
@@ -94,16 +108,16 @@ static void test_copy_user_boundaries(void)
      * what you gave back", not "the boot allocator never spent a frame". */
     u64 w = pmm_alloc();
     K_ASSERT(w != 0);
-    K_EXPECT_EQ(vmm_map_user(current->pml4, TEST_VA, w, true, true, false), 0);
-    back = vmm_unmap_user(current->pml4, TEST_VA);
+    K_EXPECT_EQ(vmm_map_user(current->mm->pml4, TEST_VA, w, true, true, false), 0);
+    back = vmm_unmap_user(current->mm->pml4, TEST_VA);
     K_EXPECT_EQ(back, w);
     pmm_free(w);
-    K_EXPECT_EQ(vmm_translate_in(current->pml4, TEST_VA), 0);
+    K_EXPECT_EQ(vmm_translate_in(current->mm->pml4, TEST_VA), 0);
 
     u64 snap = pmm_free_bytes();
     u64 pa = pmm_alloc();
     K_ASSERT(pa != 0);
-    K_EXPECT_EQ(vmm_map_user(current->pml4, TEST_VA, pa, true, true, false), 0);
+    K_EXPECT_EQ(vmm_map_user(current->mm->pml4, TEST_VA, pa, true, true, false), 0);
     umemset(TEST_VA, 0x33, PAGE_SIZE);
 
     /* ---- one mapped page: positive cases ---- */
@@ -143,10 +157,10 @@ static void test_copy_user_boundaries(void)
     K_EXPECT_EQ(uread8(TEST_VA + 8), 0x33); /* beyond n: untouched */
 
     /* ---- teardown: the frame comes back and the mapping goes away ---- */
-    back = vmm_unmap_user(current->pml4, TEST_VA);
+    back = vmm_unmap_user(current->mm->pml4, TEST_VA);
     K_EXPECT_EQ(back, pa);
     pmm_free(pa);
-    K_EXPECT_EQ(vmm_translate_in(current->pml4, TEST_VA), 0);
+    K_EXPECT_EQ(vmm_translate_in(current->mm->pml4, TEST_VA), 0);
     K_EXPECT_EQ(pmm_free_bytes(), snap);
 }
 
@@ -164,7 +178,7 @@ static void test_copy_to_user_readonly(void)
     memset(ref, 0x44, sizeof(ref));
     u64 w = pmm_alloc();
     K_ASSERT(w != 0);
-    K_EXPECT_EQ(vmm_map_user(current->pml4, TEST_VA, w, false, true, false), 0);
+    K_EXPECT_EQ(vmm_map_user(current->mm->pml4, TEST_VA, w, false, true, false), 0);
     memset((void *)PHYS_TO_VIRT(w), 0x33, PAGE_SIZE);
 
     K_EXPECT(user_ptr_ok(TEST_VA, 1));
@@ -184,10 +198,10 @@ static void test_copy_to_user_readonly(void)
     K_EXPECT(copy_to_user((void *)(TEST_VA + PAGE_SIZE - 4), ref, 8) != 0);
     K_EXPECT_EQ(uread8(TEST_VA + PAGE_SIZE - 4), 0x33);
 
-    back = vmm_unmap_user(current->pml4, TEST_VA);
+    back = vmm_unmap_user(current->mm->pml4, TEST_VA);
     K_EXPECT_EQ(back, w);
     pmm_free(w);
-    K_EXPECT_EQ(vmm_translate_in(current->pml4, TEST_VA), 0);
+    K_EXPECT_EQ(vmm_translate_in(current->mm->pml4, TEST_VA), 0);
 }
 
 /* copy_user_str() is the only sanctioned way a NUL-terminated string
@@ -201,7 +215,7 @@ static void test_copy_user_str_boundaries(void)
     u8 kbuf[16];
     u64 w = pmm_alloc();
     K_ASSERT(w != 0);
-    K_ASSERT_EQ(vmm_map_user(current->pml4, TEST_VA, w, true, true, false), 0);
+    K_ASSERT_EQ(vmm_map_user(current->mm->pml4, TEST_VA, w, true, true, false), 0);
 
     /* page layout: "hello" at 0; 5 non-NUL bytes against the page end;
      * 32 'A's at 8 for the truncation case */
@@ -268,10 +282,10 @@ static void test_copy_user_str_boundaries(void)
     K_EXPECT_EQ(kbuf[7], 0);
     K_EXPECT_EQ(kbuf[8], 0x5A); /* beyond max: untouched */
 
-    u64 back = vmm_unmap_user(current->pml4, TEST_VA);
+    u64 back = vmm_unmap_user(current->mm->pml4, TEST_VA);
     K_EXPECT_EQ(back, w);
     pmm_free(w);
-    K_EXPECT_EQ(vmm_translate_in(current->pml4, TEST_VA), 0);
+    K_EXPECT_EQ(vmm_translate_in(current->mm->pml4, TEST_VA), 0);
 }
 
 KTEST("usercopy", KTEST_LATE, test_user_ptr_ok_bounds);

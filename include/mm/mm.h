@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 #pragma once
 #include <types.h>
@@ -7,7 +21,7 @@
 extern "C" {
 #endif
 
-/* ---- physical frame buddy allocator (mm/pmm.c) ---- */
+/* ---- physical frame buddy allocator (kernel/mm/pmm.c) ---- */
 
 /* Identity map and high-half alias cover exactly 2 GiB: PHYS_TO_VIRT(p) wraps
  * into the low canonical half at p == 2 GiB, so neither the buddy window nor
@@ -19,10 +33,17 @@ void pmm_init(void);
 void pmm_reserve(u64 lo, u64 hi); /* keep [lo,hi) out of the free lists (MMIO) */
 u64 pmm_alloc_order(int order); /* phys addr or 0 */
 void pmm_free_order(u64 pa, int order);
+/* Move this CPU's stashed frames back to the buddy (pressure reclaim).  The
+ * stash already counts as free, so this changes latency, not the total. */
+u32 pmm_drain_stash(void);
+/* One reclaim pass when a fault cannot get a frame: heap pages first, then
+ * the per-CPU stash, then unreferenced MAP_SHARED file pages.  Returns how
+ * many pages/entries were released; zero means "nothing left to give". */
+u32 mm_reclaim(void);
 u64 pmm_free_bytes(void);  /* bytes currently on the buddy free lists */
 int pmm_max_order(void);   /* first refused order (0..max-1 are valid) */
 
-/* ---- order-0 frame reference counts (mm/pmm.c) ----
+/* ---- order-0 frame reference counts (kernel/mm/pmm.c) ----
  *
  * Only order-0 frames are tracked: they are the only ones a user mapping can
  * hold, and a COW page shared by two address spaces is one frame with two
@@ -39,7 +60,7 @@ void pmm_inject_oom(int n);
 #define pmm_alloc()  pmm_alloc_order(0)
 #define pmm_free(pa) pmm_free_order((pa), 0)
 
-/* ---- out-of-memory killer (mm/oom.c) ----
+/* ---- out-of-memory killer (kernel/mm/oom.c) ----
  *
  * No reclaim, no swap: a user fault that cannot get a frame ends the task
  * holding the most user pages.  A failure that can be ANSWERED -- brk's
@@ -51,7 +72,7 @@ struct task *oom_select_victim(void); /* the heuristic, pure: biggest mem_pages 
 bool oom_kill_largest(void);          /* choose + SIGKILL + report + latch */
 void oom_frame_granted(void);         /* a frame went out: the next shortage may kill */
 
-/* ---- kernel heap (mm/kheap.c) ----
+/* ---- kernel heap (kernel/mm/kheap.c) ----
  * NBINS power-of-two free lists: bin 0 serves 16 bytes, bin 8 serves 4096.
  * Both boundaries are pinned by ktest/t_heap.c. */
 #define KHEAP_NBINS 9
@@ -65,8 +86,16 @@ void *kmalloc_or_panic(size_t n);
 void kfree(void *p);
 int kheap_bin_of(size_t n);  /* bin a size maps to; >= KHEAP_NBINS = no bin */
 u64 kheap_used_bytes(void);  /* bytes handed out (test snapshots this) */
+/* Hand back every page whose chunks are all free (empty bins, or pages a
+ * trim finds fully free).  Returns the pages given to the buddy. */
+u32 kheap_trim(void);
+#ifdef CONFIG_KTEST
+/* bytes parked on the free lists (frames the buddy gave the heap and will not
+ * get back); see kernel/mm/kheap.c */
+u64 kheap_cached_bytes(void);
+#endif
 
-/* ---- virtual memory (mm/vmm.c) ----
+/* ---- virtual memory (kernel/mm/vmm.c) ----
  * Master tables are shared by every address space (PML4 entries copied).
  * User space is a per-process tree under PML4[0]. */
 void vmm_init(void); /* fills heap window, switches cr3 */
@@ -158,6 +187,17 @@ u64 vmm_count_user_pages(u64 root);
 /* kernel-only MMIO mapping into the DEV_VMA window (PD slot 128, 2 MiB):
  * DEV_VMA + offset -> phys, one 4 KiB page. */
 void vmm_map_kernel_page(u64 va, u64 pa, u64 flags);
+
+/* Kernel stack guard window (kernel/sched/process.c): two 2 MiB alias
+ * slots are re-cut into 36 KiB stacks (32 KiB of frames behind one unmapped
+ * guard page).  The physical frames those slots named have no high-half
+ * alias left, so main.c keeps them out of the buddy, exactly like the
+ * framebuffer windows. */
+#define KSTACK_PD_BASE 144
+#define KSTACK_VMA     0xffffffff92000000UL
+/* Drop one 4 KiB kernel mapping; answers the frame it named (0 = was not
+ * mapped).  Used by the kstack guard page, which must be a HOLE. */
+u64 vmm_unmap_kernel_page(u64 va);
 
 #ifdef __cplusplus
 }

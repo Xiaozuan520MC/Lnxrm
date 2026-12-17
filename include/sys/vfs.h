@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 #pragma once
 #include <types.h>
@@ -57,7 +71,7 @@ struct fs_ops {
     int (*rmdir)(void *mnt, const char *path);
     int (*rename)(void *mnt, const char *oldpath, const char *newpath);
     u64 (*freespace)(void *mnt);
-    /* M3: symlink-aware path work.  `lookup_nofollow` resolves every
+    /* Symlink-aware path work.  `lookup_nofollow` resolves every
      * component except the last, so lstat/readlink can name a link itself;
      * a filesystem with no links (FAT32) leaves it NULL and lookup doubles
      * for it.  `readlink` copies the target (no NUL) and answers its full
@@ -86,7 +100,7 @@ struct file_ops {
 /* shm_open(51)'s "fail if it already exists".  The value is Linux's, and
  * LNXRM_O_CREAT / LNXRM_O_EXCL in abi/lnxrm_abi.h spell the same two
  * numbers for userland (which cannot include this header) -- kernel/
- * fs/shm.c asserts they agree. */
+ * kernel/fs/shm.c asserts they agree. */
 #define O_EXCL    0200
 #define O_TRUNC   01000
 #define O_APPEND  02000
@@ -177,7 +191,7 @@ long vfs_free_space(const char *path);
 bool vfs_file_exists(const char *path);
 bool vfs_root_ready(void);    /* a filesystem answers at "/" (boot self-test) */
 bool vfs_root_is_fat(void);   /* ...and it is the on-disk FAT32 volume (ENOSPC test) */
-bool vfs_root_is_ext2(void);  /* ...or the on-disk ext2 volume (S2 root) */
+bool vfs_root_is_ext2(void);  /* ...or it is the on-disk ext2 volume */
 /* Prefix a relative path with '/', returning `path` itself when it is already
  * absolute; NULL when the normalised path would not fit `buf` (the caller
  * answers LNXRM_ENAMETOOLONG). Published for the boot self-test. */
@@ -236,6 +250,12 @@ long sys_write(int fd, const void *buf, size_t n);
  * LNXRM_ENOTTY -- the kernel reads neither scalar. */
 long sys_ioctl(int fd, u64 req, u64 arg);
 long sys_close(int fd);
+/* Close every descriptor in `files` (the last reference to a descriptor
+ * table going away: a thread group's last exit, or a reaped task's table).
+ * Same durability rule as sys_close -- one sync for the whole sweep when any
+ * of them was a data file. */
+struct files_struct;
+void files_close_all(struct files_struct *files);
 long sys_lseek(int fd, long off, int whence);
 long sys_getdent(int fd, void *ubuf, size_t len);
 long sys_dup2(int oldfd, int newfd);
@@ -313,7 +333,7 @@ struct blk_req {
 #define BLK_REQ_QUEUED 0
 #define BLK_REQ_DONE   1
 
-/* block devices (drivers/ahci.c registers; fs/fat32.c consumes) */
+/* block devices (kernel/drivers/ahci.c registers; kernel/fs/fat32.c consumes) */
 struct blkdev {
     const char *name;
     u32 sector_size; /* bytes */
@@ -323,7 +343,7 @@ struct blkdev {
     void *drv;
     /* per-device I/O lock + FIFO request queue, the only user of which
      * is blk_cache.c's blk_io_* (phase 1 pushes under it, phase 2 drains).
-     * The drivers keep NO lock of their own, so two disks no longer serialise
+     * The drivers keep NO lock of their own, so two disks do not serialize
      * through one global, and a partition nests part io_lock -> parent
      * io_lock through the same choke point.  Initialized at construction
      * only, never in blk_register(), which could reset a lock in use. */
@@ -334,8 +354,8 @@ struct blkdev {
 /* Capacity of the block registry below: a fixed array rather than a growable
  * list because nothing ever grows it at runtime -- drivers register at init,
  * partitions at probe, and the count is what diskinfo reports.  One disk can
- * publish up to MBR_MAX_PARTITIONS (36) partition devices, so 8 slots no
- * longer covered even a single fully partitioned disk. */
+ * publish up to MBR_MAX_PARTITIONS (36) partition devices, so 8 slots could
+ * not cover even a single fully partitioned disk. */
 #define BLK_MAX 64
 
 /* Publish `b` in the block registry that diskinfo enumerates. Returns

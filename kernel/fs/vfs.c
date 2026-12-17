@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Virtual filesystem: path routing, the mount table, synthesised /dev nodes,
  * and the fd table & surface.  A path is answered by ONE mount entry --
@@ -10,10 +24,10 @@
 #include <mm/mm.h>
 #include <mm/filepage.h> /* MAP_SHARED frames die with their struct file */
 #include <sys/sched.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/cred.h>       /* cred_capable() -- /dev/fb0's open gate */
 #include <framebuffer.h>    /* the drawing primitives /dev/fb0 forwards to */
-#include <disk.h>
+#include <fs/disk.h>
 #include <abi/lnxrm_abi.h> /* device request codes and ABI structs */
 #include <abi/ps2-keyboard.h>   /* LNXRM_KBD_CHANNEL */
 #include <abi/ps2-mouse.h>      /* LNXRM_MOUSE_CHANNEL */
@@ -21,10 +35,10 @@
 #include <sys/dipc.h>           /* channel backing (/dev/dipc-*) */
 #include <sys/ps2.h>            /* role broker doors (/dev/ps2-*) */
 
-/* ---- fat32 backend (fs/fat32.c) ---- */
-#include <fat32.h> /* fat_priv, set here when a volume takes "/" */
-/* ---- ext2 backend (fs/ext2/) ---- */
-#include <ext2.h>  /* ext2_priv, the same role for the S2 root volume */
+/* ---- fat32 backend (kernel/fs/fat32.c) ---- */
+#include <fs/fat32.h> /* fat_priv, set here when a volume takes "/" */
+/* ---- ext2 backend (kernel/fs/ext2/) ---- */
+#include <fs/ext2.h>  /* ext2_priv, the same role for the root volume */
 
 /* Mounted filesystem info */
 struct mounted_fs {
@@ -56,19 +70,18 @@ int copy_to_user(void *, const void *, size_t);
 bool user_ptr_ok(u64 p, u64 n);
 bool user_ptr_writable(u64 p, u64 n);
 
-      /* ---------------- routing ----------------
-       *
-       * a path is answered by ONE mount entry, and the entry not
-       * the ops table -- is what the caller keeps.  ops+priv are a pair: looking
-       * them up separately is what let two mounts of the same filesystem hand
-       * back the wrong volume, which is why vnode.mnt_data names the mount the
-       * path was actually resolved through.
-       *
-       * Longest matching prefix wins.  This is not cosmetic: the root mount "/"
-       * is a prefix of *every* absolute path, so a first-match scan would never
-       * reach "/alt" -- the second mount point could be registered and then be
-       * permanently unreachable, which is the state is about. A prefix only
-       * matches on a component boundary, so "/alt" cannot claim "/alphabet". */
+/* ---------------- routing ----------------
+ *
+ * A path is answered by ONE mount entry, and the entry -- not the ops table --
+ * is what the caller keeps.  ops+priv are a pair: looking them up separately
+ * lets two mounts of the same filesystem hand back the wrong volume, which is
+ * why vnode.mnt_data names the mount the path was resolved through.
+ *
+ * Longest matching prefix wins.  The root mount "/" is a prefix of *every*
+ * absolute path, so a first-match scan would never reach "/alt" and the second
+ * mount point could be registered and then be permanently unreachable.  A
+ * prefix only matches on a component boundary, so "/alt" cannot claim
+ * "/alphabet". */
 static struct mounted_fs *fs_for_path(const char **path)
 {
     struct mounted_fs *best = NULL;
@@ -92,10 +105,9 @@ static struct mounted_fs *fs_for_path(const char **path)
 }
 
 /* "a filesystem answers at /" is a property of the table, not a flag each
- * caller remembers to set: every mount and every umount rederives it
- * from the active entries.  That is what stops a deactivated root from
- * leaving vfs_root_ready() claiming otherwise, and it is why no caller
- * writes disk_ready directly any more. */
+ * caller remembers to set: every mount and every umount rederives it from the
+ * active entries.  A deactivated root therefore cannot leave vfs_root_ready()
+ * claiming otherwise, and no caller writes disk_ready directly. */
 static void refresh_root(void)
 {
     disk_ready = false;
@@ -115,11 +127,11 @@ static int register_mount(struct fs_ops *ops, void *priv, const char *prefix, bo
         if (mounts[i].active && !strcmp(mounts[i].prefix, prefix)) return LNXRM_EFAIL;
         if (slot < 0 && !mounts[i].active) slot = i;
     }
-      /* A deactivated slot is free again: appending unconditionally spent
-       * a slot of a fixed array per mount/umount pair, so the fourth pair would
-       * lock mounting out of a table standing three quarters empty.  Order
-       * carries no meaning -- routing takes the longest matching prefix, and two
-       * mounts may not share a prefix at all (checked above). */
+    /* A deactivated slot is free again: appending unconditionally would spend
+     * one fixed-array slot per mount/umount pair and lock mounting out of a
+     * table standing three quarters empty.  Order carries no meaning --
+     * routing takes the longest matching prefix, and two mounts may not share
+     * a prefix at all (checked above). */
     if (slot < 0) {
         if (mount_count >= MAX_MOUNTS) return LNXRM_EFAIL;
         slot = mount_count++;
@@ -149,13 +161,13 @@ static int register_builtin(struct fs_ops *ops, const char *prefix)
 { return register_mount(ops, NULL, prefix, true); }
 
 /* Deactivate every mount at `prefix`.
-       *
- * Routing is all it does, and that is deliberate: the mount data is *shared*
- * with any other mount of the same volume (the root mount of a disk still
- * holds it), so releasing it here would free memory out from under a mount
- * that stays.  There is no fs-level release hook to call -- unmounting a
- * volume out of the table is a change of namespace, not of ownership.
-       *
+ *
+ * Routing is all it does: the mount data is *shared* with any other mount of
+ * the same volume (the root mount of a disk still holds it), so releasing it
+ * here would free memory out from under a mount that stays.  There is no
+ * fs-level release hook -- unmounting a volume out of the table is a change of
+ * namespace, not of ownership.
+ *
  * Sync first: after this returns the path is gone, so everything written
  * through it has to be durable before the last reference to the route is. */
 static int umount_prefix(const char *prefix, const char *why)
@@ -200,7 +212,7 @@ int vfs_umount(const char *prefix)
 static const char *abs_path(const char *path, char *buf, size_t bufsz)
 {
     if (path[0] == '/') return path;
-    const char *cwd = (current && current->cwd[0]) ? current->cwd : "/";
+    const char *cwd = (current && current->fs->cwd[0]) ? current->fs->cwd : "/";
     if (cwd[0] == '/' && cwd[1] == 0) {
         /* cwd is "/": '/' + path, byte-for-byte what ktest/t_fs.c and
          * t_prop.c pin (they run before any chdir could move a cwd). */
@@ -265,13 +277,13 @@ static long vfs_lookup(const char *path, int flags, struct vnode *vn, bool follo
     if (!follow && ops->lookup_nofollow) lookfn = ops->lookup_nofollow;
     int lrc = lookfn(mnt, p, vn);
     if (lrc < 0) {
-        /* "the disk would not answer" is not "there is no such file"
-         * and not "you may not create it" -- an unreadable directory has to
-         * reach the caller as EIO, or open() hides a dead disk behind ENOENT.
-         * M3 adds the path-shape answers a caller can act on: a component
-         * that is not a directory, a symlink cycle, and a link expansion
-         * that outgrows the walker.  Collapsing those to ENOENT would make
-         * "loop" and "not a directory" indistinguishable from "missing". */
+        /* "the disk would not answer" is not "there is no such file" and not
+         * "you may not create it" -- an unreadable directory has to reach the
+         * caller as EIO, or open() hides a dead disk behind ENOENT.  The
+         * path-shape answers a caller can act on must survive too: a component
+         * that is not a directory, a symlink cycle, and a link expansion that
+         * outgrows the walker.  Collapsing those to ENOENT would make "loop"
+         * and "not a directory" indistinguishable from "missing". */
         if (lrc == LNXRM_EIO || lrc == LNXRM_ENOTDIR ||
             lrc == LNXRM_ELOOP || lrc == LNXRM_ENAMETOOLONG)
             return lrc;
@@ -346,9 +358,9 @@ static struct file *file_alloc(const struct vnode *vn, int flags, const char *pa
     if (vn->type == V_CHR) {
         extern struct file_ops dev_fops;
         /* No devfs record means no device to reach: there is nothing to
-         * hand the caller an fd for.  (Unreachable today -- every V_CHR
-         * node comes from devfs -- but the alternative is a NULL ops
-         * dereference if a filesystem ever grows device files.) */
+         * hand the caller an fd for.  Every V_CHR node comes from devfs, but
+         * the check guards a NULL ops dereference if a filesystem ever grows
+         * device files. */
         if (!vn->devnode) {
             kfree(f);
             return NULL;
@@ -364,7 +376,7 @@ static struct file *file_alloc(const struct vnode *vn, int flags, const char *pa
         f->ops = &dir_fops;
         f->is_dir = true;
         struct dir_iter *it = kmalloc(sizeof(*it));
-        if (!it) { /* NULL is a real answer now, memset(NULL) is not */
+        if (!it) { /* kmalloc may fail; memset(NULL) is not an answer */
             kfree(f);
             return NULL;
         }
@@ -430,16 +442,16 @@ long vfs_open_file(const char *path, int flags, struct file **out)
 
 /* stat's door: one lookup, the four numbers copied out, the node handed
  * straight back.  Deliberately NOT open-then-close -- that would cost a
- * struct file, an fd slot and (on O_CREAT paths) the side effect of
- * creating what was asked about -- and deliberately NOT a size snapshot
- * either: the size comes from the filesystem's own size op, the same
- * source vfs_file_size_now() uses, so a file this process has just
- * written reports the length it has NOW rather than the one the lookup
- * that opened it took (see the header comment on vfs_attr).
-       *
- * flags is 0: a stat never creates and never truncates, so the O_CREAT
- * arm of vfs_lookup() is unreachable from here and asking for a missing
- * path is ENOENT, not an empty file nobody wanted. */
+ * struct file, an fd slot and (on O_CREAT paths) the side effect of creating
+ * what was asked about -- and deliberately NOT a size snapshot either: the
+ * size comes from the filesystem's own size op, the same source
+ * vfs_file_size_now() uses, so a file this process has just written reports
+ * the length it has NOW rather than the one the lookup that opened it took
+ * (see the header comment on vfs_attr).
+ *
+ * flags is 0: a stat never creates and never truncates, so the O_CREAT arm of
+ * vfs_lookup() is unreachable from here and asking for a missing path is
+ * ENOENT, not an empty file nobody wanted. */
 static long stat_path(const char *path, struct vfs_attr *out, bool follow)
 {
     char abuf[128];
@@ -479,7 +491,7 @@ long vfs_stat_path_nofollow(const char *path, struct vfs_attr *out)
 
 size_t vfs_file_size(struct file *f)
 {
-/* a character device carries no backing vnode -- file_alloc
+    /* a character device carries no backing vnode -- file_alloc
      * leaves priv NULL for V_CHR -- so there is no size to report. */
     if (!f || f->is_dir) return 0;
     struct vnode *vn = f->priv;
@@ -520,22 +532,19 @@ long vfs_pwrite(struct file *f, const void *buf, size_t n, u64 off)
     return vn->ops->write(vn->mnt_data, vn->fs_data, off, buf, n);
 }
 
-/* dropping a reference must never take the count below zero.
-       *
+/* Dropping a reference must never take the count below zero.
+ *
  * The plain `fetch_and_sub(...) > 1` form answers "you were the last holder"
- * for *every* value <= 1, so a close that arrived after the count was already
- * 0 -- a double close, or a caller that forgot to pair its dup -- ran the
- * count to -1 and freed a struct file someone might still hold.  Nothing in
- * the fd layer ever produces that state, which is exactly why it went
- * unnoticed: the invariant lived in "sys_close clears the slot first", not
- * here.
-       *
- * The compare-and-swap loop only commits a drop the caller actually owns.
- * A count of 0 or less means there is nothing left to drop: the file is
- * left exactly as it was and the extra close is reported, so the bug shows
- * up as a log line rather than as a use-after-free.  The count can still be
- * *written* negative by a test driving it directly -- it just can never be
- * driven further down from here. */
+ * for *every* value <= 1, so a close that arrived after the count had already
+ * reached 0 -- a double close, or a caller that forgot to pair its dup -- runs
+ * the count to -1 and frees a struct file someone might still hold.
+ *
+ * The compare-and-swap loop only commits a drop the caller actually owns.  A
+ * count of 0 or less means there is nothing left to drop: the file is left
+ * exactly as it is and the extra close is reported, so the bug shows up as a
+ * log line rather than as a use-after-free.  The count can still be *written*
+ * negative by a test driving it directly -- it just can never be driven
+ * further down from here. */
 void vfs_close_file(struct file *f)
 {
     if (!f) return;
@@ -562,10 +571,20 @@ void vfs_close_file(struct file *f)
 }
 
 /* ---------------- fd-level operations ---------------- */
+/* The descriptor table is shared by CLONE_FILES threads, so every lookup and
+ * every slot change takes files->lock.  The lock covers the TABLE, not the
+ * I/O: callers hold a `struct file *` after unlocking, and closing a
+ * descriptor another thread is concurrently reading is the caller's race to
+ * avoid (the same rule Linux's close() has). */
 static struct file *fd_get(int fd)
 {
-    if (fd < 0 || fd >= NR_FDS || !current->fds[fd]) return NULL;
-    return current->fds[fd];
+    struct files_struct *fs = current->files;
+    if (!fs || fd < 0 || fd >= NR_FDS) return NULL;
+    u64 fl;
+    spin_lock_irqsave(&fs->lock, &fl);
+    struct file *f = fs->fds[fd];
+    spin_unlock_irqrestore(&fs->lock, fl);
+    return f;
 }
 
 long sys_open(const char *path, int flags)
@@ -573,33 +592,66 @@ long sys_open(const char *path, int flags)
     struct file *f = NULL;
     long err = vfs_open_file(path, flags, &f);
     if (err < 0) return err;
+    struct files_struct *fs = current->files;
+    if (!fs) {
+        vfs_close_file(f);
+        return LNXRM_EBADF;
+    }
+    u64 fl;
+    spin_lock_irqsave(&fs->lock, &fl);
     for (int i = 0; i < NR_FDS; i++) {
-        if (!current->fds[i]) {
-            current->fds[i] = f;
+        if (!fs->fds[i]) {
+            fs->fds[i] = f;
+            spin_unlock_irqrestore(&fs->lock, fl);
             return i;
         }
     }
+    spin_unlock_irqrestore(&fs->lock, fl);
     vfs_close_file(f);
     return LNXRM_EMFILE;
 }
 
 long sys_close(int fd)
 {
-    struct file *f = fd_get(fd);
+    struct files_struct *fs = current->files;
+    if (!fs || fd < 0 || fd >= NR_FDS) return LNXRM_EBADF;
+    u64 fl;
+    spin_lock_irqsave(&fs->lock, &fl);
+    struct file *f = fs->fds[fd];
+    fs->fds[fd] = NULL;
+    spin_unlock_irqrestore(&fs->lock, fl);
     if (!f) return LNXRM_EBADF;
     /* a read/write file's last fd going away is the natural moment
      * to promise durability -- the door is cheap when nothing is staged.
-     * Directories and character devices have no data to lose. */
+     * Directories and character devices have no data to lose.  Runs outside
+     * the lock: the release path may touch the block cache. */
     bool data = !f->is_dir && f->priv != NULL;
-    current->fds[fd] = NULL;
     vfs_close_file(f);
     if (data) blk_cache_sync_all();
     return 0;
 }
 
+/* Close a whole descriptor table.  The owner is gone, so there is no
+ * `current` to consult: walk the table itself, and sync once at the end if
+ * any descriptor was a data file (the per-fd rule sys_close applies, paid
+ * once instead of once per descriptor). */
+void files_close_all(struct files_struct *files)
+{
+    if (!files) return;
+    bool data = false;
+    for (int i = 0; i < NR_FDS; i++) {
+        struct file *f = files->fds[i];
+        if (!f) continue;
+        files->fds[i] = NULL;
+        if (!f->is_dir && f->priv != NULL) data = true;
+        vfs_close_file(f);
+    }
+    if (data) blk_cache_sync_all();
+}
+
 /* SYS_sync -- hand every cached dirty sector of every device to its
  * device before returning, then report what the last failing one said.
- * Nothing is staged anymore when this answers 0. */
+ * Nothing is staged when this answers 0. */
 long sys_sync(void)
 {
     return blk_cache_sync_all();
@@ -607,12 +659,27 @@ long sys_sync(void)
 
 long sys_dup2(int oldfd, int newfd)
 {
-    if (oldfd == newfd) return fd_get(oldfd) ? newfd : LNXRM_EBADF;
-    struct file *f = fd_get(oldfd);
-    if (!f || newfd < 0 || newfd >= NR_FDS) return LNXRM_EBADF;
-    if (current->fds[newfd]) sys_close(newfd);
-    current->fds[newfd] = f;
+    struct files_struct *fs = current->files;
+    if (!fs || oldfd < 0 || oldfd >= NR_FDS || newfd < 0 || newfd >= NR_FDS)
+        return LNXRM_EBADF;
+    u64 fl;
+    spin_lock_irqsave(&fs->lock, &fl);
+    struct file *f = fs->fds[oldfd];
+    if (!f) {
+        spin_unlock_irqrestore(&fs->lock, fl);
+        return LNXRM_EBADF;
+    }
+    if (oldfd == newfd) {
+        spin_unlock_irqrestore(&fs->lock, fl);
+        return newfd;
+    }
+    struct file *replaced = fs->fds[newfd];
+    fs->fds[newfd] = f;
     __sync_fetch_and_add(&f->refcnt, 1);
+    spin_unlock_irqrestore(&fs->lock, fl);
+    /* Close the displaced descriptor outside the lock: its release may run
+     * device teardown, which must never nest inside the table lock. */
+    if (replaced) vfs_close_file(replaced);
     return newfd;
 }
 
@@ -810,7 +877,7 @@ long sys_chdir(const char *path)
     if (err < 0) return err;              /* ENOENT / EIO, as stat says */
     if (a.type != V_DIR) return LNXRM_ENOTDIR;
 
-    memcpy(current->cwd, nbuf, nl + 1); /* nl counts the text, +1 the NUL */
+    memcpy(current->fs->cwd, nbuf, nl + 1); /* nl counts the text, +1 the NUL */
     return 0;
 }
 
@@ -822,7 +889,7 @@ long sys_chdir(const char *path)
  * fits it. */
 long sys_getcwd(char *ubuf, size_t len)
 {
-    const char *cwd = (current && current->cwd[0]) ? current->cwd : "/";
+    const char *cwd = (current && current->fs->cwd[0]) ? current->fs->cwd : "/";
     size_t n = strlen(cwd);
 
     if (!ubuf) return LNXRM_EFAULT;
@@ -840,15 +907,14 @@ long sys_read(int fd, void *ubuf, size_t n)
      * pipe) says EBADF before any pointer is touched -- the fd gate runs
      * first, exactly as it does for a bad fd. */
     if (!f->ops->read) return LNXRM_EBADF;
-      /* Per-syscall stack buffer: a static kbuf would be shared by all tasks and
-       * break under concurrent reads (SMP + preemption). */
+      /* Per-syscall stack buffer: a static kbuf would be shared by all tasks
+       * and break under concurrent reads (SMP + preemption). */
     char kbuf[4096];
     if (n > sizeof(kbuf)) n = sizeof(kbuf);
     /* Validate the whole (clamped) destination BEFORE reading: a bad
-     * pointer must fail without consuming the file position.  The old
-     * order read first and copied after, so read(fd, bad, 16) answered
-     * EFAULT having already skipped 16 bytes -- data lost on a typo.
-     * */
+     * pointer must fail without consuming the file position, so
+     * read(fd, bad, 16) cannot answer EFAULT having already skipped 16
+     * bytes. */
     if (n && !user_ptr_writable((u64)ubuf, n)) return LNXRM_EFAULT;
     long r = f->ops->read(f, kbuf, n);
     if (r > 0 && copy_to_user(ubuf, kbuf, r) < 0) return LNXRM_EFAULT;
@@ -919,10 +985,10 @@ u64 vfs_file_size_now(struct file *f)
     return vn_size_now(f);
 }
 
-      /* an fd's access mode decides what it serves. An O_RDONLY
-       * descriptor that could be written would hand a stale or foreign record a
-       * silent rewrite, and an ignored O_APPEND would let a write clobber
-       * wherever the descriptor happened to be seeked. */
+    /* an fd's access mode decides what it serves.  An O_RDONLY
+     * descriptor that could be written would hand a stale or foreign record a
+     * silent rewrite, and an ignored O_APPEND would let a write clobber
+     * wherever the descriptor happened to be seeked. */
 static long reg_read(struct file *f, void *buf, size_t n)
 {
     int mode = f->flags & (O_RDONLY | O_WRONLY | O_RDWR);
@@ -1097,7 +1163,7 @@ struct file_ops dev_fops = {
     .close = devf_close,
 };
 
-/* /dev/console: the same byte doors the console has always had. */
+/* /dev/console: the console's byte doors. */
 static long console_dev_read(struct dev *d, void *buf, size_t n)
 {
     (void)d;
@@ -1161,7 +1227,7 @@ static long fb_io_owner(const char *what)
 
 /* The mmap door: only the surface owner may map it, only the back surface
  * exists to map, and only a whole-page range inside the surface.  The
- * MAP_* / PROT rules (shared only, never executable, O_RDWR) were settled by
+ * MAP_* / PROT rules (shared only, never executable, O_RDWR) are settled by
  * sys_mmap before this hook runs. */
 static long fb_dev_mmap(struct dev *d, u64 off, u64 len, u32 flags)
 {
@@ -1637,11 +1703,6 @@ void vfs_init(void)
  * root-path assertions on a diskless boot instead of reporting them failed. */
 bool vfs_root_ready(void) { return disk_ready; }
 
-/* Is that root the on-disk FAT32 volume?  The boot self-test asks before
- * filling the volume to provoke ENOSPC: a volume with no bottom to hit would
- * walk straight into the OOM tests' territory.  A diskless boot answers
- * nothing at "/", so the question still has a false answer worth asking for.
-     * */
 /* The ops table of whatever owns "/", or NULL on a diskless boot.  Both
  * vfs_root_is_*() answers are this one lookup with a different name on the
  * end: "is the root this filesystem" is one question about one mount entry. */
@@ -1655,30 +1716,31 @@ static struct fs_ops *root_ops(void)
     return NULL;
 }
 
+/* Is that root the on-disk FAT32 volume?  The boot self-test asks before
+ * filling the volume to provoke ENOSPC: a volume with no bottom to hit would
+ * walk straight into the OOM tests' territory.  A diskless boot answers
+ * nothing at "/", so the question still has a false answer worth asking for. */
 bool vfs_root_is_fat(void) { return root_ops() == &fat32_ops; }
 
-/* Is that root the on-disk ext2 volume?  The S2 counterpart of
- * vfs_root_is_fat(): the boot self-test asks which filesystem owns "/"
- * before making assertions that hold on only one of them (free-space
- * accounting, mnt_data identity), because "/" has been ext2 since S2 and
- * FAT32 only when some other image says so.  A diskless boot answers false,
- * like the FAT one. */
+/* Is that root the on-disk ext2 volume?  The counterpart of
+ * vfs_root_is_fat(): the boot self-test asks which filesystem owns "/" before
+ * making assertions that hold on only one of them (free-space accounting,
+ * mnt_data identity).  A diskless boot answers false, like the FAT one. */
 bool vfs_root_is_ext2(void) { return root_ops() == &ext2_ops; }
 
-      /* The block registry: every device the system knows about, in the order
-       * diskinfo reports them.  A driver's device and a parsed partition are
-       * registered the same way -- a partition *is* a device, with its own name
-       * and its own bounds.
-       *
-       * The table has a fixed capacity because it is a fixed array, not because
-       * a full table is a usable state: once it fills, blk_register() refuses the
-       * newcomer and says so.  It never accepts a device and then drops it on
-       * the floor.
-       *
-       * Returns 0 when `b` is in the table, LNXRM_EFAIL when it could not be
-       * taken (full or not a device).  Callers that must have their device
-       * visible -- the boot disks -- get a loud refusal instead of silently
-       * having no disk. */
+/* The block registry: every device the system knows about, in the order
+ * diskinfo reports them.  A driver's device and a parsed partition are
+ * registered the same way -- a partition *is* a device, with its own name and
+ * its own bounds.
+ *
+ * The table has a fixed capacity because it is a fixed array, not because a
+ * full table is a usable state: once it fills, blk_register() refuses the
+ * newcomer and says so.  It never accepts a device and then drops it on the
+ * floor.
+ *
+ * Returns 0 when `b` is in the table, LNXRM_EFAIL when it could not be taken
+ * (full or not a device).  Callers that must have their device visible -- the
+ * boot disks -- get a loud refusal instead of silently having no disk. */
 static struct blkdev *blk_list[BLK_MAX];
 static int blk_count;
 
@@ -1696,8 +1758,8 @@ int blk_register(struct blkdev *b)
 }
 
 #ifdef CONFIG_KTEST
-/* test support: hand the registry over to a case the table is emptied
- * and the real devices parked here) and take it back.  A case that drives
+/* test support: hand the registry over to a case (the table is emptied and
+ * the real devices parked here) and take it back.  A case that drives
  * blk_register() to capacity must not leave its dummy devices behind --
  * diskinfo publishes whatever is left in the table.  Never runs while a
  * task exists, so nothing can observe the empty table. */
@@ -1729,9 +1791,9 @@ int blk_list_all(void *ubuf, int max)
 {
     if (max < 0) return LNXRM_EINVAL;
     int n = blk_count < max ? blk_count : max;
-          /* Validate the whole record range up front: the per-entry copy below
-           * would otherwise answer a bad destination with the count written so
-           * far -- 0, indistinguishable from "no devices registered". */
+    /* Validate the whole record range up front: the per-entry copy below
+     * would otherwise answer a bad destination with the count written so
+     * far -- 0, indistinguishable from "no devices registered". */
     if (n && !user_ptr_writable((u64)ubuf, (u64)n * 28)) return LNXRM_EFAULT;
     for (int i = 0; i < n; i++) {
         struct blkdev *b = blk_list[i];
@@ -1748,17 +1810,16 @@ int blk_list_all(void *ubuf, int max)
 }
 
 /* which volume goes where
-       *
+ *
  * Two rules, and the second is the one that makes the first safe:
  *   1. a volume is placed by home_volume(): "/" only to a volume that
  *      carries /bin/init -- the disk this kernel can actually spawn pid 1
  *      from -- and every other volume to the first free /mnt[N];
  *   2. "a filesystem answers at /" is derived from the table
  *      (refresh_root()), never asserted by a caller.
- * Before this, the first mountable volume took "/" whatever was on it: a
- * data disk could not boot anyone (no /bin/init), yet it squatted at the
- * root path, and the home-volume walk then had to work around it to
- * make room for the disk that does carry one. */
+ *
+ * Rule 1 is what keeps a data disk from squatting at the root path and
+ * displacing the disk that does carry pid 1. */
 
 /* Is `prefix` already an active mount? */
 static bool prefix_taken(const char *prefix)
@@ -1982,13 +2043,11 @@ static int find_volume(struct blkdev *bd, struct fs_ops **ops, void **priv,
              * and it lies routinely: Windows puts FAT32 in 0x06 as often as
              * 0x0B, a GPT protective MBR stamps 0xEE over a perfectly good
              * FAT32 partition, and hand-built/USB images carry whatever the
-             * tool felt like.  Restricting to 0x0B/0x0C meant a mountable
-             * disk was rejected on a formality.  What actually decides which
-             * filesystem is on the partition is the probe itself:
-             * ext2_mount() reads the superblock magic at byte 1024,
-             * fat_mount() reads the boot sector and checks the geometry --
-             * so a Linux or NTFS partition fails there in one sector read
-             * instead of by name. */
+             * tool felt like.  What actually decides which filesystem is on
+             * the partition is the probe itself: ext2_mount() reads the
+             * superblock magic at byte 1024, fat_mount() reads the boot
+             * sector and checks the geometry -- so a Linux or NTFS partition
+             * fails there in one sector read instead of by name. */
             kprintf("[vfs]   trying ext2 on partition %d...\n", i);
             void *pm = ext2_mount(part_dev);
             if (pm) {
@@ -2016,7 +2075,7 @@ static int find_volume(struct blkdev *bd, struct fs_ops **ops, void **priv,
 /* Mount one device's first volume where the rules put it.
  * Returns 0 = it became the root, 1 = a data volume, <0 = nothing to mount;
  * `mounted` (optional) receives the mount object so the ktest case behind
- * vfs_probe_home() can release it fs_ops has no release hook. */
+ * vfs_probe_home() can release it -- fs_ops has no release hook. */
 static int vfs_try_mount_one(struct blkdev *bd, void **mounted)
 {
     if (mounted) *mounted = NULL;
@@ -2052,7 +2111,7 @@ static int vfs_try_mount_one(struct blkdev *bd, void **mounted)
      * volume happened to mount first or last.  fat_mount() itself claims the
      * pointer only when it is empty (see fat32.c), so probe order alone
      * cannot decide this on a machine with a data disk enumerated first.
-     * The ops test is load-bearing since S2: an ext2 root's priv is not a
+     * The ops test is load-bearing: an ext2 root's priv is not a
      * struct fat_mount *, and handing it to fat_*_impl would read an ext2
      * mount as a FAT one.  ext2_priv follows the same rule for the other
      * direction -- root slot only, for the self-test's mnt_data check. */
@@ -2072,24 +2131,22 @@ static int vfs_try_mount_one(struct blkdev *bd, void **mounted)
     return where[1] == 0 ? 0 : 1;
 }
 
-      /* Place every registered disk volume, and report whether one of them
-       * became the root: 0 = "/" has a disk on it, negative = it does not.  A
-       * data volume that mounted is not that answer -- main.c tells the two
-       * apart with vfs_data_volume_ready().
-       *
-       * The policy is "every device that actually mounts", each with its own
-       * attempt line: a speculative probe that finds a phantom disk must not
-       * lock out the real one behind it.
-       *
-       * the loop does NOT stop at the device that filled "/" a data disk
-       * behind the boot disk still gets placed at /mnt..., and a boot disk
-       * behind a data disk still wins "/" because only its volume carries
-       * /bin/init.
-       *
-       * The bound is snapshotted because an attempt *grows* the table: the
-       * partitions of disk N are registered while disk N is being tried, and a
-       * bound read fresh each round would then walk into those partitions and try
-       * to parse a partition table on them. */
+/* Place every registered disk volume, and report whether one of them became
+ * the root: 0 = "/" has a disk on it, negative = it does not.  A data volume
+ * that mounted is not that answer -- main.c tells the two apart with
+ * vfs_data_volume_ready().
+ *
+ * The policy is "every device that actually mounts", each with its own attempt
+ * line: a speculative probe that finds a phantom disk must not lock out the
+ * real one behind it.  The loop does NOT stop at the device that filled "/":
+ * a data disk behind the boot disk still gets placed at /mnt..., and a boot
+ * disk behind a data disk still wins "/" because only its volume carries
+ * /bin/init.
+ *
+ * The bound is snapshotted because an attempt *grows* the table: the
+ * partitions of disk N are registered while disk N is being tried, and a bound
+ * read fresh each round would then walk into those partitions and try to parse
+ * a partition table on them. */
 int vfs_try_mount_disk(void)
 {
     int n = blk_count;
@@ -2145,12 +2202,11 @@ bool vfs_file_exists(const char *path)
     return true;
 }
 
-/* Free space of the filesystem that owns `path`, in bytes -- the caller that
- * makes fs_ops->freespace real (it existed and had nobody calling it).
- * Routed through fs_for_path() like every other path operation, so the
- * answer comes from the mount the path resolves to.  Returns a negative
- * LNXRM error when no mount answers the path or the filesystem has no such
- * hook; 0 is a legitimate answer for a volume that is full or read-only. */
+/* Free space of the filesystem that owns `path`, in bytes.  Routed through
+ * fs_for_path() like every other path operation, so the answer comes from the
+ * mount the path resolves to.  Returns a negative LNXRM error when no mount
+ * answers the path or the filesystem has no such hook; 0 is a legitimate
+ * answer for a volume that is full or read-only. */
 long vfs_free_space(const char *path)
 {
     char abuf[128];

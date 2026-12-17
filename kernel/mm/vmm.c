@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Virtual memory: master kernel tables (built by entry64.S) + per-process
  * user address spaces under PML4[255].
@@ -15,7 +29,7 @@
 #include <boot.h>
 #include <console.h>
 #include <framebuffer.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 
 #define PD_M   0x52000UL /* identity 0..1 GiB, 2 MiB pages (entry64.S PDPT_M[0]) */
 #define PD_HI  0x54000UL /* keep in sync with entry64.S */
@@ -213,14 +227,14 @@ bool vmm_is_user_range(u64 lo, u64 hi)
  * range mapped into a fresh 2 MiB region would leave its PD and PT behind
  * forever -- two frames per region that munmap would otherwise strand
  * (and that a ktest "everything back where it was" case rightly fails on).
-                 *
+ *
  * Levels unwind bottom-up while each is all-zero: PT -> PD -> PDPT, and
  * the PDPT's death clears the PML4 slot -- ONLY that slot: PML4[0] and
  * [511] are the kernel's identity map and high-half alias, shared by
  * every address space.  Nothing is reclaimed while ANY present entry
  * remains at that level, so a sibling page two megabytes away keeps its
  * tables alive.
-                 *
+ *
  * The final invlpg matters: the CPU caches intermediate entries too
  * (paging-structure caches), and a freed PT frame may already be another
  * table by the time the next walk happens. */
@@ -301,29 +315,29 @@ void vmm_destroy_user_aspace(u64 root)
 
 extern void load_cr3(u64);
 
-/* ---- W^X for the kernel image (GAP 3.4) -------------------------------
-                 *
+/* ---- W^X for the kernel image -----------------------------------------
+ *
  * entry64.S maps the low GiB twice -- identity (PD_M) and high-half alias
- * (PD_HI) -- as 2 MiB pages of P|W with no NX anywhere, so kernel text was
- * writable AND executable: one stray store into .text was a code-injection
- * point, and every byte after it was runnable.  EFER.NXE and CR0.WP are
- * already on (entry64.S), so the hardware can enforce the split; what was
- * missing was a page table that asked for it.
-                 *
+ * (PD_HI) -- as 2 MiB pages of P|W with no NX anywhere, which leaves kernel
+ * text writable AND executable until this carves it: one stray store into
+ * .text is a code-injection point, and every byte after it is runnable.
+ * EFER.NXE and CR0.WP are already on (entry64.S), so the hardware can enforce
+ * the split; what is needed is a page table that asks for it.
+ *
  * This carves the page-directory slots the image occupies into 4 KiB pages
  * and gives each one the policy of the segment it holds:
-                 *
+ *
  *     text      PG_P              (read+execute, no write)
  *     .rodata   PG_P | PG_NX      (read only)
  *     the rest  PG_P | PG_W|PG_NX (data/.init_array/.ktest/
  *                                  .trampoline/.bss: writable, no execute)
-                 *
+ *
  * ...in BOTH mappings.  Fixing one alias and leaving the other alone would
  * keep the whole hole open from the other direction: writes go through
  * whichever alias a pointer happens to use.
-                 *
- * The boundaries come from arch/kernel.ld (__text_end/__rodata_end, each
- * aligned to a page), so no page ever has to straddle two segments.  The
+ *
+ * The boundaries come from arch/x86_64/boot/kernel.ld (__text_end/__rodata_end,
+ * each aligned to a page), so no page ever has to straddle two segments.  The
  * loop still defends against that case -- an overlapping page takes the
  * executable policy, which costs a page that is writable-free-but-runnable
  * rather than a #PF in the middle of text. */
@@ -526,10 +540,9 @@ void vmm_map_kernel_page(u64 va, u64 pa, u64 flags)
          * writes a frame's physical address down as a list of PTEs and maps
          * whatever those bytes point at -- a silent corruption of whatever
          * the target happened to be, showing up much later as a fault in an
-         * unrelated place.  The old comment ("callers only target fresh
-         * slots so this is fine") was a promise nothing enforced: slot 128
-         * (DEV_VMA) is a plain PT, but nothing checked it before dereferencing.
-         * Split the large page into 512 x 4 KiB so the same physical
+         * unrelated place.  Callers do not only target fresh slots (slot 128,
+         * DEV_VMA, is a plain PT), so the split cannot be assumed away:
+         * split the large page into 512 x 4 KiB so the same physical
          * memory stays mapped, then overlay the caller's page. */
         u64 base = pdhi[pd_idx] & PTE_PA_MASK;
         /* Keep PCD/PWT where they are (bits 4/3) and move PAT: it is bit 12
@@ -556,6 +569,25 @@ void vmm_map_kernel_page(u64 va, u64 pa, u64 flags)
     u64 pt_idx = (va >> 12) & 511;
     pt[pt_idx] = (pa & ~0xfffUL) | PG_P | PG_W | flags;
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+}
+
+/* Remove one 4 KiB kernel mapping and return the frame it named (0 if the
+ * page was not mapped).  The page tables themselves stay: kernel windows are
+ * fixed and small, and a table that is momentarily empty is reused by the
+ * next mapping into the same slot -- freeing it would only invite a second
+ * split of the same 2 MiB entry. */
+u64 vmm_unmap_kernel_page(u64 va)
+{
+    u64 *pdhi = (u64 *)PHYS_TO_VIRT(PD_HI);
+    u64 pd_idx = (va >> 21) & 511;
+    if (!(pdhi[pd_idx] & PG_P) || (pdhi[pd_idx] & PG_PS)) return 0;
+    u64 *pt = ptable_ptr(pdhi[pd_idx] & ~0xfffUL);
+    u64 pt_idx = (va >> 12) & 511;
+    if (!(pt[pt_idx] & PG_P)) return 0;
+    u64 pa = pt[pt_idx] & PTE_PA_MASK;
+    pt[pt_idx] = 0;
+    __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+    return pa;
 }
 
 /* Deep-copy the user subtree of `src` into `dst` (both PML4 phys).
@@ -625,7 +657,7 @@ int dup_user_aspace(u64 src, u64 dst)
                 u64 spa = spte & PTE_PA_MASK;
                 if (!spa) continue; /* defensive: present but names no frame */
 
-                /* Copy-on-write (T-COW): share the frame instead of
+                /* Copy-on-write: share the frame instead of
                  * cloning it.  Both address spaces take one reference
                  * (pmm_ref here, dropped by each side's eventual
                  * vmm_unmap_user/vmm_destroy via pmm_free), so the child

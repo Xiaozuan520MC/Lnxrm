@@ -1,9 +1,23 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* FAT32 driver core: cached FAT table access, mount and the locked fs_ops
  * table.  Scanning: fat32_dir.c; file data: fat32_file.c; namespace:
  * fat32_meta.c; shared types: fat32.h. */
-#include "fat32.h"
+#include <fs/fat32.h>
 
 void *fat_priv; /* active mount or NULL */
 
@@ -14,7 +28,7 @@ spinlock_t fat_fs_lock = SPINLOCK_INIT;
 
 /* Corruption reporting is rate limited: a hostile image can trip it on every
  * operation, and an unbounded console flood is its own denial of service.
- * read callbacks no longer hold fat_fs_lock, so the counter is stepped
+ * Read callbacks do not hold fat_fs_lock, so the counter is stepped
  * atomically -- two racing reports must not both read the same value and
  * write it back as one. */
 #define FAT_WARN_LIMIT 16
@@ -187,9 +201,9 @@ int fat_set_entry(struct fat_mount *m, u32 clus, u32 val)
      * here would leave the FAT updated with no record to finish from), and
      * with none open it is written direct -- mirroring into FAT#2, since
      * fsck.fat compares both tables and "FATs differ" alone makes it exit
-     * nonzero -- exactly as this function did before the log existed.  The
-     * in-memory entry stays updated either way: it is what stops the next
-     * allocation scan from handing this cluster out again in the meantime. */
+     * nonzero.  The in-memory entry stays updated either way: it is what
+     * stops the next allocation scan from handing this cluster out again in
+     * the meantime. */
     int wrc = fat_journal_add(m, lba, sec);
     if (wrc) {
         fat_warn_io(m, "write FAT", lba);
@@ -238,9 +252,8 @@ u32 fat_find_free_cluster(struct fat_mount *m)
  *
  * The mutations below keep FAT_ENTER across their whole read-modify-write
  * sequence -- two creates interleaved mid-sequence would cross-link
- * clusters.  That is the "pure reads release the lock / mutations hold it"
- * split asks for; the cache layer underneath already runs its own
- * transfers with cache_lock released. */
+ * clusters.  The cache layer underneath already runs its own transfers with
+ * cache_lock released. */
 static u64 fat_freespace_impl(void *mnt)
 {
     struct fat_mount *m = mnt;
@@ -377,13 +390,10 @@ struct fs_ops fat32_ops = {
 /* ---------------- mount ---------------- */
 /* ---- mount, in pieces ----
  *
- * fat_mount() was 196 lines of validation in a row, and every rejection
- * was the same two statements repeated nine times -- kfree(m); return NULL;
- * -- so each new check was another chance to hand back one of the two
- * allocations (the mount object, and later the FAT frames) and forget the
- * other.  The stages below keep their own failures: a stage returns false
- * with its reason already printed, and fat_reject() does the whole
- * teardown in one place. */
+ * Each stage keeps its own failures: it returns false with its reason
+ * already printed, and fat_reject() does the whole teardown in one place,
+ * so no rejection can hand back one of the two allocations (the mount
+ * object, the FAT frames) and forget the other. */
 
 /* Hand a half-built mount back: the FAT frames first (they exist only
  * after the page array is up, and fat_pages_free() is a no-op before
@@ -480,13 +490,13 @@ static bool fat_layout(struct fat_mount *m, struct blkdev *dev, const u8 *bpb,
                          : 2;
     m->cluster_size = m->bytes_per_sector * m->sectors_per_cluster;
 
-    /* FAT entry arithmetic in 64 bits. fatsz * bytes_per_sector
-     * overflows a 32-bit product long before either field does, and the old
-     * u32 `fat_entries` then clamped every volume whose FAT crossed 4 GiB to
-     * half its true size.  FAT32's own cluster count stops at 2^28-11, so
-     * anything leaning on a bigger table is not a FAT32 volume even if the
-     * BPB says so -- refuse it here, with a reason, instead of dying later
-     * on a kmalloc the log cannot explain. */
+    /* FAT entry arithmetic in 64 bits: fatsz * bytes_per_sector overflows a
+     * 32-bit product long before either field does, so a u32 entry count
+     * would clamp every volume whose FAT crosses 4 GiB to half its true
+     * size.  FAT32's own cluster count stops at 2^28-11, so anything leaning
+     * on a bigger table is not a FAT32 volume even if the BPB says so --
+     * refuse it here, with a reason, instead of dying later on a kmalloc the
+     * log cannot explain. */
     u64 fat_entries = (u64)m->fatsz * m->bytes_per_sector / 4;
     if (fat_entries > (1u << 28)) {
         kprintf("[fat32] reject %s: FAT too large, %llu entries is not a "
@@ -497,12 +507,10 @@ static bool fat_layout(struct fat_mount *m, struct blkdev *dev, const u8 *bpb,
 
     /* CRITICAL: clamp the cluster range to what the FAT table can hold.
      * Without this, chain walks / allocation scans read & WRITE past the end
-     * of the cached FAT heap buffer, corrupting neighbouring objects (this
-     * was the source of the "mystery" function-pointer corruption).
-     * the bound is exclusive cluster N lives in FAT cell N, so cells
+     * of the cached FAT heap buffer, corrupting neighbouring objects.
+     * The bound is exclusive: cluster N lives in FAT cell N, so cells
      * 0..fat_entries-1 make every cluster < fat_entries addressable,
-     * including the very last cell.  The old `fat_entries - 1` left the
-     * final cell of every volume permanently unreachable. */
+     * including the very last cell. */
     if ((u64)m->max_cluster > fat_entries)
         m->max_cluster = fat_entries ? (u32)fat_entries : 2;
 
@@ -527,8 +535,8 @@ static bool fat_layout(struct fat_mount *m, struct blkdev *dev, const u8 *bpb,
  * stops at "trying FAT32" and a machine that is merely busy looks wedged.
  *
  * Paged FAT: one order-0 frame per PAGE_SIZE of table, so no single
- * allocation has to be contiguous across the whole FAT (an 8 MiB table used
- * to fail every kmalloc above the buddy's biggest block).  The page array
+ * allocation has to be contiguous across the whole FAT (a contiguous 8 MiB
+ * table fails every kmalloc above the buddy's biggest block).  The page array
  * itself is tiny -- fat_npages pointers -- and each frame is one
  * pmm_alloc()ed block.  A partial fill is left for fat_reject() to unwind:
  * fat_pages_free() skips the slots that are still NULL. */

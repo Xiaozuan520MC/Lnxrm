@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Late self-tests: the root filesystem, exercised through the same
  * vfs_open_file()/vfs_read_file() path user space reaches via sys_open.
@@ -12,9 +26,9 @@
 #include <sys/ktest.h>
 #include <sys/vfs.h>
 #include <console.h>
-#include <disk.h>
-#include <fat32.h>
-#include <ext2.h> /* ext2_priv/ext2_ops: the root mount */
+#include <fs/disk.h>
+#include <fs/fat32.h>
+#include <fs/ext2.h> /* ext2_priv/ext2_ops: the root mount */
 #include <mm/mm.h>
 #include <string.h>
 #include "kblk.h"
@@ -47,13 +61,7 @@ static void test_path_too_long(void)
 }
 
 /* Matches what the Makefile writes into build/README.md -- if these two ever
- * drift apart the image, not the test, is what needs looking at.
- * "+ Rust" dropped from both sides the Rust component was
- * removed (uart.c port, smp.rs folded into smp.cpp, lib.rs deleted);
- * the same day smp.cpp itself became kernel/core/smp.c (pure-C SMP rewrite).
- * (evening): "+ C++" dropped from both sides, string 41 -> 35
- * bytes -- the C++ component reached zero files (cpp/smp.hpp deleted,
- * Makefile CXX/`.opp` rules removed with the pure-C SMP rewrite). */
+ * drift apart the image, not the test, is what needs looking at. */
 #define README_TEXT "A tiny unix-like kernel in ASM + C!"
 
 static bool root_ready(void)
@@ -595,8 +603,7 @@ static void test_a_disk_without_init_is_placed_below_root(void)
     /* a dual-disk boot already carries a real data volume at /mnt, so
      * the forged one lands on the first FREE prefix, exactly as the
      * placement rule says.  Ask the same prefixes the rule walks rather than
-     * hardcoding /mnt -- a test that assumed /mnt was free made the smoke's
-     * second disk look like a driver bug.
+     * hardcoding /mnt.
      *
      * "Free" is decided by mount identity, not by vfs_free_space(): an
      * unmounted prefix falls through to the "/" mount and reports the ROOT's

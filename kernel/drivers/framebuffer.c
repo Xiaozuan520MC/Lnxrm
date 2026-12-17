@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* lnxrm -- VBE linear framebuffer driver + graphical console.
  * Supports 8 / 15 / 16 / 24 / 32 bits per pixel.  Every colour handed to
@@ -17,7 +31,7 @@
 #include <console.h>
 #include <boot.h>
 #include <mm/mm.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/spinlock.h>
 #include <io.h>
 #include <font8x16.h>
@@ -284,24 +298,17 @@ static void fbc_esc_process(const char *buf, int len)
 
 /* Move the visible text area up by one text row.
  *
- * That is (fbc_rows-1) * pitch * FB_CELL_H bytes -- 8.1 MiB at 1920x1080x32
- * -- moved on *every* line that reaches the bottom of the screen, i.e.
- * thousands of times while a boot log runs.  Two things decide whether the
- * user watches the screen slide or watches it repaint itself from the top
- * down, and the copy order is not one of them:
- *
- *  - the unit of the copy.  lib/string.c's memcpy is a byte-at-a-time loop,
- *    so this became 8.3 million separate loads against an aperture that
- *    cannot be cached -- by far the bulk of the cost.  Linux's
- *    cfb_copyarea() exists for exactly this reason and walks a framebuffer
- *    32 bits at a time; this walks it 64 bits at a time.
- *  - the cache type of the LFB: at UC each store is additionally its own
- *    PCIe write (see fb_lfb_pte_flags()).
+ * That is (fbc_rows-1) * pitch * FB_CELL_H bytes -- 8.1 MiB at 1920x1080x32 --
+ * on *every* line that reaches the bottom of the screen, so the unit of the
+ * copy matters: kernel/lib/string.c's memcpy is a byte-at-a-time loop (millions of
+ * loads against an aperture that cannot be cached), and at UC each store is
+ * additionally its own PCIe write (see fb_lfb_pte_flags()), hence the 64-bit
+ * walk below (Linux's cfb_copyarea() exists for the same reason, at 32 bits).
  *
  * One forward copy over the whole region is correct on the overlap: src =
- * dst + row_bytes with dst < src, so the byte that would overwrite src[i]
- * (at dst[i + row_bytes]) has not been reached when src[i] is read.  A
- * backward copy would smear row content downward. */
+ * dst + row_bytes with dst < src, so the byte that would overwrite src[i] (at
+ * dst[i + row_bytes]) has not been reached when src[i] is read.  A backward
+ * copy would smear row content downward. */
 static void fb_copy_fwd(volatile void *dst, const volatile void *src, size_t n)
 {
     volatile u8 *d = dst;
@@ -398,18 +405,16 @@ static void fb_mark_dirty(u32 x, u32 y, u32 w, u32 h)
 }
 
 /* Publish what was drawn: snapshot the dirty box, consume it, then copy
- * exactly that box from the back surface into the visible LFB, row by
- * row.  This is the whole of double buffering -- a half-drawn frame is
- * simply never copied, because the copy only happens here, and what is
- * copied is only what was marked (front and back agree outside the box:
- * fb_console_init() synced them at boot and every write has marked its
- * box since).  No-op when single buffered (fb_ptr is the LFB then and
- * every draw already showed) or when nothing is dirty.
+ * exactly that box from the back surface into the visible LFB, row by row.
+ * A half-drawn frame is never copied, because the copy only happens here and
+ * only covers what was marked (front and back agree outside the box:
+ * fb_console_init() synced them at boot and every write marks its box since).
+ * No-op when single buffered (fb_ptr is the LFB then and every draw already
+ * showed) or when nothing is dirty.
  *
- * The copy runs with console_out_lock HELD: every back-surface writer
- * takes that lock for its whole write, so the surface cannot change
- * under the copy (a scroll racing the present would stack two frames on
- * screen).  Callers
+ * The copy runs with console_out_lock HELD: every back-surface writer takes
+ * that lock for its whole write, so the surface cannot change under the copy
+ * (a scroll racing the present would stack two frames on screen).  Callers
  * that do not already hold it take it here; the console batch paths
  * (fb_console_flush, fb_present_due) already do and call the _held form
  * directly -- console_out_lock is not reentrant. */
@@ -519,10 +524,9 @@ void fb_layout_describe(struct lnxrm_fb_layout *out)
  * coming and the boot log must advance as it prints).  From the first
  * tick on the gate stays shut -- fb_tick_flush() owns presenting then,
  * and a copy must not land in whatever context printed the byte (an ISR,
- * another CPU, an IRQ-off section).  The old test (jiffies ==
- * fb_last_present) reopened the gate for the rest of any tick in which a
- * present had landed: a burst of output then presented once per batch
- * (console_write chunks of 64 bytes), each copy a full-frame budget. */
+ * another CPU, an IRQ-off section).  A gate that reopened for any tick in
+ * which a present had landed would let a burst of output present once per
+ * batch (console_write chunks of 64 bytes), each copy a full-frame budget. */
 static bool fb_present_wanted(void)
 { return fb_back && fb_dirty && jiffies == 0; }
 
@@ -731,8 +735,8 @@ static bool s_bsp_seen; /* the first caller -- the BSP -- has been and gone */
  * fb_init() before the LFB PTE picks its slot (fb_lfb_pte_flags reads
  * the MSR right after), every AP at the top of ap_main() before it can
  * touch the screen.  Programming only the BSP would leave one CPU
- * storing WC and another UC to the same PTE -- exactly the mixing the
- * old read-only note warned about.  The MTRR half of the combination is
+ * storing WC and another UC to the same PTE -- the mixing this section
+ * exists to prevent.  The MTRR half of the combination is
  * fb_memtype_program()'s business; this function only ever owns IA32_PAT. */
 static void fb_pat_wc_program(void)
 {

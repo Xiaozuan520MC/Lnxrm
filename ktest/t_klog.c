@@ -1,6 +1,20 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
-/* PP2 pins (GAP section 5.3): the crash ring records exactly what the
+/* The crash ring records exactly what the
  * console filter hides, the level knob clamps and round-trips, and
  * backtrace() walks a known call chain -- frames[3] must be the return
  * slot of the third wrapper, i.e. the address __builtin_return_address(0)

@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Signal delivery: default dispositions, user-installed handlers and the
  * sigreturn path that gets a process back to where it was interrupted.
@@ -9,7 +23,7 @@
  *   anything else              -> user handler address
  */
 #include <sys/sched.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <console.h>
 #include <mm/mm.h>
 
@@ -28,17 +42,16 @@ static bool sig_default_terminates(int sig)
  * SIGKILL / SIGSTOP can never be ignored. */
 bool signal_ignored(struct task *t, int sig)
 {
-    if (!t || sig < 1 || sig >= _NSIG) return true;
+    if (!t || !t->sig || sig < 1 || sig >= _NSIG) return true;
     if (sig == SIGKILL || sig == SIGSTOP) return false;
-    void *h = t->sig_handlers[sig];
+    void *h = t->sig->handlers[sig];
     if (h == SIG_IGN) return true;
     if (h != SIG_DFL) return false; /* a real handler is never "ignored" */
     return !sig_default_terminates(sig);
 }
 
 /* Send signal `sig` to task `t`. */
-void send_signal(struct task *t, int sig)
-{
+void send_signal(struct task *t, int sig){
     /* Recheck after find_task's unlock window: the slot may have been
      * freed (waitpid on another CPU) or recycled. Writing signal bits
      * into a dead/reused task would signal the wrong process. */
@@ -51,7 +64,7 @@ void send_signal(struct task *t, int sig)
         /* Wake it so it can be killed.  A SLEEPING task would otherwise sit
          * in its wait forever, and a STOPPED one never returns to user space
          * on its own, so the SIGKILL just set would never be delivered: an
-         * OOM victim that cannot die is no victim at all (mm/oom.c), and its
+         * OOM victim that cannot die is no victim at all (kernel/mm/oom.c), and its
          * frames would stay held by a task nobody will ever run again. */
         if (t->state == T_SLEEPING || t->state == T_STOPPED) {
             t->state = T_RUNNABLE;
@@ -89,6 +102,56 @@ void send_signal(struct task *t, int sig)
         t->state = T_RUNNABLE;
         runqueue_add(t);
     }
+}
+
+/* Process-directed delivery.  `t` names a thread group -- the leader a
+ * kill() found -- and any thread in it that is not blocking `sig` may take
+ * it.  The current thread is preferred, which is what makes `kill(getpid())`
+ * behave like raise(); otherwise the group is walked in table order and the
+ * first willing thread takes it, so one signal wakes one thread and never
+ * the whole group.
+ *
+ * SIGKILL and SIGSTOP are the exception: they are answered by the GROUP, so
+ * every live thread gets them.  Killing one thread of a group and leaving
+ * its siblings running in the same address space is not what a caller that
+ * said "kill <pid>" asked for.
+ *
+ * Synchronous faults do NOT come through here: pagefault/isr call
+ * send_signal(current, SIGSEGV/...) so the signal hits the thread that
+ * caused it and is never redirected to a sibling. */
+void send_signal_group(struct task *t, int sig)
+{
+    if (!t || sig < 1 || sig >= _NSIG) return;
+    u32 tgid = t->tgid ? t->tgid : t->pid;
+
+    if (sig == SIGKILL || sig == SIGSTOP) {
+        int i = 0;
+        for (struct task *x = task_iter(&i); x; x = task_iter(&i))
+            if (x->tgid == tgid && x->state != T_UNUSED && x->state != T_ZOMBIE)
+                send_signal(x, sig);
+        return;
+    }
+
+    struct task *pick = NULL;
+    int i = 0;
+    for (struct task *x = task_iter(&i); x; x = task_iter(&i)) {
+        if (x->tgid != tgid || x->state == T_UNUSED || x->state == T_ZOMBIE) continue;
+        if (x->sig_blocked & (1ULL << sig)) continue;
+        if (x == current) {
+            pick = x; /* the caller takes it: raise() semantics */
+            break;
+        }
+        if (!pick) pick = x;
+    }
+    if (pick) {
+        send_signal(pick, sig);
+        return;
+    }
+    /* Every thread of the group has it blocked: keep it pending for the
+     * group instead of dropping it.  The first thread to unblock claims it
+     * in do_signal_check().  The bit is shared, so a second delivery of the
+     * same signal coalesces exactly like a per-thread pending bit does. */
+    if (t->sig) __atomic_fetch_or(&t->sig->pending, 1ULL << sig, __ATOMIC_RELAXED);
 }
 
 /* Machine code for the restorer the handler `ret`s into:
@@ -138,7 +201,7 @@ static void deliver_handler(struct task *t, int sig, void *handler)
     t->saved_tf = *f;
     t->sig_saved_blocked = t->sig_blocked;
     t->sig_in_handler = true;
-    t->sig_blocked |= (1ULL << sig) | t->sig_masks[sig];
+    t->sig_blocked |= (1ULL << sig) | t->sig->masks[sig];
 
     /* Build the frame a `call` would have produced: a return address
      * pointing at the restorer page, with rsp % 16 == 8 on handler entry
@@ -173,6 +236,22 @@ void do_signal_check(struct task *t)
 {
     if (!t || t->pid == 0) return;
 
+    /* Claim process-directed signals this thread is willing to take.  A
+     * signal that arrived while EVERY thread had it blocked lives in the
+     * shared pending set (send_signal_group parks it there instead of
+     * dropping it) -- that is what makes block/unblock behave like POSIX.
+     * One bit, claimed atomically, so a group-wide signal wakes one thread
+     * and not all of them. */
+    if (t->sig && t->sig->pending) {
+        u64 takeable = __atomic_load_n(&t->sig->pending, __ATOMIC_RELAXED) & ~t->sig_blocked;
+        if (takeable) {
+            int sig = __builtin_ctzll(takeable);
+            u64 bit = 1ULL << sig;
+            if (__atomic_fetch_and(&t->sig->pending, ~bit, __ATOMIC_RELAXED) & bit)
+                t->signal_pending |= bit;
+        }
+    }
+
     if (!t->signal_pending) return;
 
     /* SIGSTOP: uncatchable and unblockable, park at a scheduling point */
@@ -187,7 +266,7 @@ void do_signal_check(struct task *t)
 
     /* SIGCONT: continue a stopped process */
     if (t->signal_pending & (1ULL << SIGCONT)) {
-        void *h = t->sig_handlers[SIGCONT];
+        void *h = t->sig->handlers[SIGCONT];
         if (h == SIG_DFL || h == SIG_IGN)
             t->signal_pending &= ~(1ULL << SIGCONT);
         if (t->state == T_STOPPED) {
@@ -203,7 +282,7 @@ void do_signal_check(struct task *t)
          * after sigprocmask unblocks them, not dropped. */
         if (t->sig_blocked & (1ULL << sig)) continue;
 
-        void *h = t->sig_handlers[sig];
+        void *h = t->sig->handlers[sig];
 
         if (h == SIG_IGN || (h == SIG_DFL && !sig_default_terminates(sig))) {
             t->signal_pending &= ~(1ULL << sig);
@@ -239,8 +318,8 @@ long sys_sigaction(int sig, const struct lnxrm_sigaction *uact, struct lnxrm_sig
 
     if (uold) {
         memset(&kact, 0, sizeof(kact));
-        kact.sa_handler = current->sig_handlers[sig];
-        kact.sa_mask = current->sig_masks[sig];
+        kact.sa_handler = current->sig->handlers[sig];
+        kact.sa_mask = current->sig->masks[sig];
         if (copy_to_user(uold, &kact, sizeof(kact)) < 0) return LNXRM_EFAULT;
     }
 
@@ -253,8 +332,8 @@ long sys_sigaction(int sig, const struct lnxrm_sigaction *uact, struct lnxrm_sig
         !user_ptr_ok((u64)kact.sa_handler, 1))
         return LNXRM_EFAULT;
 
-    current->sig_masks[sig] = kact.sa_mask & ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
-    current->sig_handlers[sig] = kact.sa_handler;
+    current->sig->masks[sig] = kact.sa_mask & ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
+    current->sig->handlers[sig] = kact.sa_handler;
     return 0;
 }
 

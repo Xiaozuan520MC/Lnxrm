@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Dispatch-level pointer validation: syscall_probe() drives the real dispatch
  * table (gates, pointer checks, per-syscall error codes) on caller-built
@@ -9,7 +23,7 @@
 #include <console.h>
 #include <mm/mm.h>
 #include <sys/sched.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/vfs.h>
 #include <framebuffer.h>
 
@@ -51,7 +65,7 @@ static void test_syscall_pointer_sweep(void)
 
     swpa = pmm_alloc();
     K_ASSERT(swpa != 0);
-    K_ASSERT_EQ(vmm_map_user(current->pml4, SWAP_VA, swpa, true, true, false), 0);
+    K_ASSERT_EQ(vmm_map_user(current->mm->pml4, SWAP_VA, swpa, true, true, false), 0);
 
     u64 ub = SWAP_VA + 0x100;
     u64 p_readme = ualloc(&ub, 16);
@@ -235,10 +249,10 @@ static void test_syscall_pointer_sweep(void)
     K_EXPECT_EQ(syscall_probe(99, 0, 0, 0), LNXRM_ENOSYS);
 
     /* teardown */
-    u64 back = vmm_unmap_user(current->pml4, SWAP_VA);
+    u64 back = vmm_unmap_user(current->mm->pml4, SWAP_VA);
     K_EXPECT_EQ(back, swpa);
     pmm_free(swpa);
-    K_EXPECT_EQ(vmm_translate_in(current->pml4, SWAP_VA), 0);
+    K_EXPECT_EQ(vmm_translate_in(current->mm->pml4, SWAP_VA), 0);
 }
 
 KTEST("syscall", KTEST_LATE, test_syscall_pointer_sweep);

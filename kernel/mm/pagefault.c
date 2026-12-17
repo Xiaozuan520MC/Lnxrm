@@ -1,6 +1,20 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
-/* /T-MMAP: page-fault dispatch demand paging, lazy stack
+/* page-fault dispatch demand paging, lazy stack
  * growth and copy-on-write in one seam.  sys_execve maps only 16 KiB of
  * stack, so a deepening user stack must be handled here rather than being
  * lethal; the dispatch order lives in page_fault_try_fix(). */
@@ -33,7 +47,7 @@ LNXRM_STATIC_ASSERT(USER_STACK_TOP - MMAP_TOP == USTACK_MAX_GROW + STACK_GROW_WI
 
 /* The window must sit INSIDE user space: below USER_BASE a mmap could never
  * be mapped (vmm_map_user refuses) and a mprotect over it would be a bogus
- * EINVAL -- one wrong digit in the 64 GiB shift did exactly that. */
+ * EINVAL. */
 LNXRM_STATIC_ASSERT(MMAP_LO >= USER_BASE,
                     "mmap window must lie inside [USER_BASE, MMAP_TOP)");
 LNXRM_STATIC_ASSERT(MMAP_TOP <= USER_STACK_TOP - USTACK_MAX_GROW,
@@ -82,7 +96,7 @@ static bool stack_grow(struct intr_frame *f, u64 cr2)
      * whole address space, the same ceiling sys_brk honours, so stack growth
      * cannot sidestep the limit. */
     u64 quota = cred_mem_quota(&t->cred);
-    if (quota && t->mem_pages + npages > quota) return false;
+    if (quota && t->mm->mem_pages + npages > quota) return false;
 
     /* Map page by page down to `page`, each zeroed (a fresh stack frame must
      * not leak the previous occupant's bytes) and installed NX+user+writable:
@@ -91,29 +105,30 @@ static bool stack_grow(struct intr_frame *f, u64 cr2)
     while (va > page) {
         va -= PAGE_SIZE;
         u64 pa = pmm_alloc();
+        if (!pa && mm_reclaim()) pa = pmm_alloc();
         if (!pa) {
             /* Out of frames part-way: whatever was mapped stays mapped and
              * accounted, the faulting page stays missing, so report failure and
              * let the caller turn it into SIGSEGV.  Before that -- the machine
-             * is dry, so somebody else's memory gives it back (mm/oom.c). */
+             * is dry, so somebody else's memory gives it back (kernel/mm/oom.c). */
             oom_kill_largest();
             return false;
         }
         memset((void *)PHYS_TO_VIRT(pa), 0, PAGE_SIZE);
-        if (vmm_map_user(t->pml4, va, pa, true, true, false) < 0) {
+        if (vmm_map_user(t->mm->pml4, va, pa, true, true, false) < 0) {
             pmm_free(pa);
             return false;
         }
         t->ustack_lo = va;
-        t->mem_pages++;
+        t->mm->mem_pages++;
     }
-    if (t->mem_pages > t->mem_peak) t->mem_peak = t->mem_pages;
+    if (t->mm->mem_pages > t->mm->mem_peak) t->mm->mem_peak = t->mm->mem_pages;
     return true;
 }
 
-/* ---- fixer: demand paging for mmap'd ranges (T-MMAP, T-FILE) ----
+/* ---- fixer: demand paging for mmap'd ranges ----
  *
- * mmap() only records a VMA (mm/vma.c); the frame arrives here, on first
+ * mmap() only records a VMA (kernel/mm/vma.c); the frame arrives here, on first
  * touch.  What fills it is the VMA's business: zeros for an anonymous range,
  * the file's bytes for a file-backed one, and the SHARED frame of that file
  * page under MAP_SHARED -- so two processes mapping the same file at the same
@@ -135,25 +150,30 @@ static bool demand_page(struct intr_frame *f, u64 cr2)
      * touch. */
     if (page >= MMAP_TOP && page < USER_STACK_TOP - USTACK_MAX_GROW) return false;
 
-    struct vma *v = vma_find(t, page);
-    if (!v) return false; /* no mmap claims it -> stack_grow or kill */
+    /* Snapshot the covering VMA under the mm lock: the fault itself runs
+     * with the lock dropped (it allocates frames and may read a file), and a
+     * concurrent munmap must not be able to free the node underneath us. */
+    struct vma snap;
+    if (!vma_snapshot(t, page, &snap)) return false; /* no mmap claims it */
+    struct vma *v = &snap;
+    bool ok = false;
 
     /* The VMA is asked FIRST, before a single frame is taken -- the order
      * Linux settles faults in (access_error() ahead of handle_mm_fault()).
      * A store into a PROT_READ region or a fetch without PROT_EXEC will be
      * killed, so allocating first would only hand the doomed process a frame.
      * Reads are never refused (no PKU), so PROT_NONE degrades to read-only. */
-    if ((f->err & 2) && !(v->prot & LNXRM_PROT_WRITE)) return false;
-    if ((f->err & 0x10) && !(v->prot & LNXRM_PROT_EXEC)) return false;
+    if ((f->err & 2) && !(v->prot & LNXRM_PROT_WRITE)) goto out;
+    if ((f->err & 0x10) && !(v->prot & LNXRM_PROT_EXEC)) goto out;
 
     /* Already there?  The dispatcher is also called directly (ktest) and a
      * stale-TLB retry could bring the same cr2 back twice -- without this
      * guard the second pass would allocate and leak a frame plus a
      * mem_pages increment. */
-    if (vmm_user_pte(t->pml4, page)) return false;
+    if (vmm_user_pte(t->mm->pml4, page)) goto out;
 
     u64 quota = cred_mem_quota(&t->cred);
-    if (quota && t->mem_pages + 1 > quota) return false;
+    if (quota && t->mm->mem_pages + 1 > quota) goto out;
 
     u64 pa;
     if (v->dev) {
@@ -163,13 +183,14 @@ static bool demand_page(struct intr_frame *f, u64 cr2)
          * refused at mmap() time.  A 0 answer means the offset fell outside
          * the range the device accepted, which is a fatal fault. */
         pa = v->dev->ops->mmap_pa(v->dev, v->file_off + (page - v->start));
-        if (!pa) return false;
-        if (vmm_map_user(t->pml4, page, pa, (v->prot & LNXRM_PROT_WRITE) != 0, true, false) < 0)
-            return false;
+        if (!pa) goto out;
+        if (vmm_map_user(t->mm->pml4, page, pa, (v->prot & LNXRM_PROT_WRITE) != 0, true, false) < 0)
+            goto out;
         /* PG_DEV is what tells munmap and aspace teardown that this frame is
          * the device's: neither pmm_free() it. */
-        u64 pte = vmm_user_pte(t->pml4, page);
-        return vmm_user_pte_write(t->pml4, page, pte | PG_DEV) == 0;
+        u64 pte = vmm_user_pte(t->mm->pml4, page);
+        ok = vmm_user_pte_write(t->mm->pml4, page, pte | PG_DEV) == 0;
+        goto out;
     }
     if (v->file) {
         /* File-backed: the bytes come from the file at the offset this VMA
@@ -182,20 +203,25 @@ static bool demand_page(struct intr_frame *f, u64 cr2)
         u64 off = v->file_off + (page - v->start);
         if (v->flags & LNXRM_MAP_SHARED) {
             pa = filepage_get(v->file, off);
+            /* The cache itself may hold a page nobody maps any more: reclaim
+             * first, then ask again (a re-read of the file is the worst that
+             * can happen). */
+            if (!pa && mm_reclaim()) pa = filepage_get(v->file, off);
             if (!pa) {
                 /* 0 means no frame came back: a dry buddy, a failed read or a
                  * cache node that could not be allocated.  Only the first is a
-                 * shortage to kill over (mm/oom.c). */
+                 * shortage to kill over (kernel/mm/oom.c). */
                 if (!pmm_free_bytes()) oom_kill_largest();
-                return false;
+                goto out;
             }
         } else {
             pa = pmm_alloc();
+            if (!pa && mm_reclaim()) pa = pmm_alloc();
             if (!pa) {
                 /* Dry buddy: have the memory hog pay for the machine
-                 * (mm/oom.c) before this fault becomes SIGSEGV. */
+                 * (kernel/mm/oom.c) before this fault becomes SIGSEGV. */
                 oom_kill_largest();
-                return false;
+                goto out;
             }
             memset((void *)PHYS_TO_VIRT(pa), 0, PAGE_SIZE);
             /* A SHORT read is normal: the file's last page is usually partial
@@ -205,16 +231,17 @@ static bool demand_page(struct intr_frame *f, u64 cr2)
              * zeros that pretend to be the file's contents. */
             if (vfs_pread(v->file, (void *)PHYS_TO_VIRT(pa), PAGE_SIZE, off) < 0) {
                 pmm_free(pa);
-                return false;
+                goto out;
             }
         }
     } else {
         pa = pmm_alloc();
+        if (!pa && mm_reclaim()) pa = pmm_alloc();
         if (!pa) {
             /* The common case, and a dry buddy here is a real shortage: kill
-             * the biggest holder first (mm/oom.c). */
+             * the biggest holder first (kernel/mm/oom.c). */
             oom_kill_largest();
-            return false;
+            goto out;
         }
         memset((void *)PHYS_TO_VIRT(pa), 0, PAGE_SIZE);
     }
@@ -222,17 +249,22 @@ static bool demand_page(struct intr_frame *f, u64 cr2)
      * NX are exactly what the VMA asked for.  A shared file page gets W straight
      * from here too -- it is not a COW candidate (vma_fork_shared keeps it
      * writable across fork), so the next write must not trap. */
-    if (vmm_map_user(t->pml4, page, pa, (v->prot & LNXRM_PROT_WRITE) != 0, true,
+    if (vmm_map_user(t->mm->pml4, page, pa, (v->prot & LNXRM_PROT_WRITE) != 0, true,
                      (v->prot & LNXRM_PROT_EXEC) != 0) < 0) {
         pmm_free(pa);
-        return false;
+        goto out;
     }
-    t->mem_pages++;
-    if (t->mem_pages > t->mem_peak) t->mem_peak = t->mem_pages;
-    return true;
+    t->mm->mem_pages++;
+    if (t->mm->mem_pages > t->mm->mem_peak) t->mm->mem_peak = t->mm->mem_pages;
+    ok = true;
+out:
+    /* Hand back the reference vma_snapshot() took.  The LAST one closes the
+     * file -- which is also what drops its cached shared frames. */
+    if (snap.file) vfs_close_file(snap.file);
+    return ok;
 }
 
-/* ---- fixer: copy-on-write (T-COW) ----
+/* ---- fixer: copy-on-write ----
  *
  * Break the sharing on `page` for address space `t`: clone the shared frame,
  * take it writable, clear PG_COW, then hand back THIS side's reference to the
@@ -255,14 +287,15 @@ static bool demand_page(struct intr_frame *f, u64 cr2)
 bool page_cow_break(struct task *t, u64 page)
 {
     if (!t) return false;
-    u64 pte = vmm_user_pte(t->pml4, page);
+    u64 pte = vmm_user_pte(t->mm->pml4, page);
     if (!(pte & PG_P)) return false;
     if (!(pte & PG_COW)) return true; /* not COW: nothing to resolve here */
 
     u64 npa = pmm_alloc();
+    if (!npa && mm_reclaim()) npa = pmm_alloc();
     if (!npa) {
         /* Same shortage, same answer as the other fixers: the hog pays, this
-         * fault still fails and stays copy-on-write (mm/oom.c). */
+         * fault still fails and stays copy-on-write (kernel/mm/oom.c). */
         oom_kill_largest();
         return false;
     }
@@ -272,7 +305,7 @@ bool page_cow_break(struct task *t, u64 page)
     memcpy((void *)PHYS_TO_VIRT(npa), (void *)PHYS_TO_VIRT(pte & PTE_PA_MASK), PAGE_SIZE);
     u64 fresh = (pte & ~PTE_PA_MASK) | (npa & PTE_PA_MASK); /* same flags, new frame */
     fresh = (fresh | PG_W) & ~PG_COW;                       /* ours to write now */
-    if (vmm_user_pte_write(t->pml4, page, fresh) < 0) {
+    if (vmm_user_pte_write(t->mm->pml4, page, fresh) < 0) {
         pmm_free(npa); /* PTE vanished under us: keep the old mapping as-is */
         return false;
     }
@@ -295,13 +328,13 @@ static bool cow_fault(struct intr_frame *f, u64 cr2)
     if (cr2 < USER_BASE || cr2 >= USER_MAX_VMA) return false;
 
     u64 page = cr2 & ~4095ULL;
-    u64 pte = vmm_user_pte(t->pml4, page);
+    u64 pte = vmm_user_pte(t->mm->pml4, page);
     if (!(pte & PG_P)) return false;
     /* Already writable: the fault raced a COW break that has landed (the TLB
      * still holds the read-only view).  Claim it and flush, or the retried
      * store faults again on the stale entry. */
     if (pte & PG_W) {
-        vmm_user_pte_write(t->pml4, page, pte); /* rewrite == invlpg */
+        vmm_user_pte_write(t->mm->pml4, page, pte); /* rewrite == invlpg */
         return true;
     }
     /* Present, read-only, NO COW mark: text/.rodata.  A genuine violation that

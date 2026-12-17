@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* /init -- first user process. Like Linux: userland drives everything;
  * the kernel just provides fork/exec/wait and files. */
@@ -395,10 +409,8 @@ static void spawn_modules(void)
         if (spawn_entry(k) == 0) spawned++;
     }
 
-    /* Silence on success.  This line is the reader for the ORIGINAL bug in
-     * this function -- two modules on the disk, none spawned, nothing said
-     * -- so it prints only when the scan's outcome is worth a sentence:
-     * nothing matched, or a file was skipped. */
+    /* Silence on success.  This line prints only when the scan's outcome
+     * is worth a sentence: nothing matched, or a file was skipped. */
     if (spawned == 0) {
         xputs("init: ");
         xprinti(scanned);
@@ -421,10 +433,6 @@ int main(int argc, char **argv)
         kdup2(0, 1);
         kdup2(0, 2);
     }
-
-    /* No banner: the disk is already exercised by ktest (vfs/test_read_readme)
-     * before init runs, so printing /README.md here only duplicated that on
-     * every boot. */
 
     /* Before the terminal, so every line this scan can still produce (the
      * failure ones) lands ahead of the shell prompt instead of inside a

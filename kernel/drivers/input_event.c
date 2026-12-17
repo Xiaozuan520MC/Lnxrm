@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* input_event.c: the unified input event queue, syscalls 39-40.  One
  * 63-slot stream over every producer (keyboard decode, PS/2 aux tail);
@@ -9,7 +23,7 @@
 #include <sys/spinlock.h>
 #include <sys/input.h>
 #include <sys/sched.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 
 #define IEVQ_SZ 64 /* 63 usable, the kbd/ms full-at-(w+1)==r convention */
 static struct lnxrm_input_event evq[IEVQ_SZ];

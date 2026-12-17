@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* ps2-mouse.c: PS/2 aux-port mouse sharing the i8042 with the keyboard.
  * IRQ12 (IOAPIC wire 12 -> vector 44) carries aux reads only; packets are
@@ -8,9 +22,9 @@
 #include <types.h>
 #include <io.h>
 #include <console.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/input.h>
-#include <sys/apic.h>
+#include <apic.h>
 #include <sys/spinlock.h>
 #include <sys/dipc.h>
 #include <sys/ps2.h>
@@ -265,7 +279,7 @@ static int i8042_read_any(u32 budget, u8 *out)
 static void mouse_irq_handler(struct intr_frame *f)
 {
     (void)f;
-    /* S4.3: the broker owns the 0x60 read.  Each pump takes one AUX byte
+    /* The broker owns the 0x60 read.  Each pump takes one AUX byte
      * under ps2_lock, refuses while the ring3 driver is in its claim
      * window, and routes it to that module or to the fallback decoder. */
     for (int i = 0; i < 32; i++)
@@ -284,8 +298,8 @@ void ps2_mouse_init(void)
     i8042_cmd(0xA8); /* enable the aux port */
 
     /* Controller config: aux interrupt on, aux clock on.  The reply is a
-     * plain data read (kernels before us read it the same way); bit1 is
-     * why routing below may see packets, so descriptor ordering matters. */
+     * plain data read; bit1 is why routing below may see packets, so
+     * descriptor ordering matters. */
     i8042_cmd(0x20);
     u8 r;
     u32 cfg = 0;

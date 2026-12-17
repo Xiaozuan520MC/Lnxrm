@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* ahci.c: AHCI/SATA driver, the tree's only one; exposes the kernel's
  * blkdev interface.  DMA goes through a single-PRDT command table per port,
@@ -10,8 +24,8 @@
 #include <console.h>
 #include <sys/vfs.h>
 #include <sys/spinlock.h>
-#include <sys/cpu.h>
-#include <sys/apic.h> /* IOAPIC routing for the completion interrupt */
+#include <cpu.h>
+#include <apic.h> /* IOAPIC routing for the completion interrupt */
 
 /* AHCI generic registers */
 #define AHCI_GHC 0x04u
@@ -85,8 +99,7 @@ static bool overdue(u64 deadline)
 }
 
 /* Command header — 32 bytes, all u32 fields to avoid packing issues.
- * typedef + __attribute__((packed)) replaces C++'s struct [[gnu::packed]]
- * and keeps every use site spelling-free. */
+ * typedef + __attribute__((packed)) keeps every use site spelling-free. */
 typedef struct __attribute__((packed)) {
     u32 opts;    /* [4:0] FIS len, [6] write, [10] clr busy, [15:16] prdt_len */
     u32 prdbc;   /* physical byte count transferred */
@@ -356,19 +369,18 @@ static void buildH2dFis(u8 *cfis, u8 cmd, u64 lba, u16 count, u8 devReg)
     cfis[13] = (u8)(count >> 8);
 }
 
-      /* ---------- CPU <-> device cache coherence ----------
-           *
-       * The command list, FIS area, command table and every data buffer are
-       * touched by whichever side is not the CPU, through a physical address the
-       * other side owns.  lnxrm programs neither MTRRs nor IA32_PAT, so all of
-       * it is ordinary write-back memory: a CPU store sits in its cache while the
-       * HBA -- which sees memory, never the cache -- reads the old bytes, and an
-       * HBA store is invisible to a CPU whose line is still valid.  QEMU models
-       * no caches, so none of this shows in the default `make run`.
-           *
-       * clflush is a write-back *and* an invalidate, so one sweep covers both
-       * directions; 64-byte rounding is mandatory or a mid-line buffer's first
-       * bytes are skipped and never flushed. */
+/* ---------- CPU <-> device cache coherence ----------
+ *
+ * The command list, FIS area, command table and every data buffer are touched
+ * by whichever side is not the CPU, through a physical address the other side
+ * owns.  Neither MTRRs nor IA32_PAT are programmed, so all of it is ordinary
+ * write-back memory: a CPU store sits in cache while the HBA -- which sees
+ * memory, never the cache -- reads the old bytes, and an HBA store is invisible
+ * to a CPU whose line is still valid.
+ *
+ * clflush is a write-back *and* an invalidate, so one sweep covers both
+ * directions; 64-byte rounding is mandatory or a mid-line buffer's first bytes
+ * are skipped and never flushed. */
 static inline void dmaCoherent(const void *p, u32 bytes)
 {
     if (!bytes) return;
@@ -480,12 +492,10 @@ static int ahci_cmd_read_opts(volatile u8 *px, struct AhciPort *port, u8 cmd, u6
            * count is the one the HBA wrote, not our own zero from a line still
            * in cache.  PRDBC is how the HBA reports what it actually moved, and
            * it is the only place the third failure mode shows up: the port
-           * finished, no error was set, not one byte arrived -- what the old
-           * CI-clear-plus-no-error check accepted unconditionally, and how real
-           * hardware registered an IDENTIFY that had delivered nothing.  A count
-           * of 0 with a write pending also means the doorbell may never have
-           * latched, which is indistinguishable after the fact; both mean the
-           * buffer still holds whatever was already in it. */
+           * finished, no error was set, not one byte arrived.  A count of 0 with
+           * a write pending also means the doorbell may never have latched,
+           * which is indistinguishable after the fact; both mean the buffer
+           * still holds whatever was already in it. */
     dmaCoherent(h, sizeof(*h));
     dmaCoherent(buf, bytes);
     if (h->prdbc != bytes) {
@@ -553,10 +563,9 @@ static int ahci_cmd_write(volatile u8 *px, struct AhciPort *port, u8 cmd, u64 lb
 }
 
       /* ATA FLUSH CACHE (E7): push what the drive holds in its write cache onto
-       * the medium -- this is what makes write() durable, and it replaces the old
-       * "read the sector back into a dummy buffer" stand-in, which only proved
-       * the data had reached the *drive's* cache.  A non-data command, so the
-       * header carries PRDT_len=0 and there is no PRDT entry to describe.
+       * the medium -- this is what makes write() durable.  A non-data command,
+       * so the header carries PRDT_len=0 and there is no PRDT entry to
+       * describe.
            *
        * Also the cheapest probe of the HBA's *non-data* path: no PRDT, no PIO,
        * no DMA -- if this completes with TFD clean the doorbell and completion
@@ -590,23 +599,21 @@ static int ahciFlushCache(volatile u8 *px, struct AhciPort *port, u32 hdrExtra)
     return rc;
 }
 
-      /* ---------- port probe: three ATA protocols, tested separately ----------
-           *
-       * IDENTIFY DEVICE is a PIO data-in command: the device answers with a PIO
-       * Setup FIS and the *HBA* is supposed to pull the 512 bytes out of the
-       * task file and DMA them into our PRDT.  On the one real machine this
-       * driver has run on, every layer up to that point had already proved
-       * itself and PRDBC still read 0 -- and a single "IDENTIFY failed" line
-       * cannot say which layer broke, so probe them in order of increasing
-       * depth, each with its own verdict line:
-           *
-       *   1/3 non-data  FLUSH CACHE 0xE7     doorbell + completion, no PRDT
-       *   2/3 DMA       READ DMA EXT 0x25    the PRDT path every later read uses
-       *   3/3 PIO       IDENTIFY 0xEC        the path IDENTIFY itself needs
-           *
-       * The DMA and PIO steps also A/B the two header choices (CLR_BUSY and
-       * the LBA device register), so one boot answers
-       * "does this HBA need them?" instead of one boot per guess. */
+/* ---------- port probe: three ATA protocols, tested separately ----------
+ *
+ * IDENTIFY DEVICE is a PIO data-in command: the device answers with a PIO
+ * Setup FIS and the *HBA* is supposed to pull the 512 bytes out of the task
+ * file and DMA them into our PRDT.  A single "IDENTIFY failed" line cannot say
+ * which layer broke, so probe them in order of increasing depth, each with its
+ * own verdict line:
+ *
+ *   1/3 non-data  FLUSH CACHE 0xE7     doorbell + completion, no PRDT
+ *   2/3 DMA       READ DMA EXT 0x25    the PRDT path every later read uses
+ *   3/3 PIO       IDENTIFY 0xEC        the path IDENTIFY itself needs
+ *
+ * The DMA and PIO steps also A/B the two header choices (CLR_BUSY and the LBA
+ * device register), so one boot answers "does this HBA need them?" instead of
+ * one boot per guess. */
 struct CmdVariant {
     u32 extra; /* OR'd into the command header opts */
     u8 devReg; /* ATA device/head register in the CFIS */
@@ -638,8 +645,7 @@ static int ahciProbePort(volatile u8 *px, struct AhciPort *port, int pnum, u16 *
            * five seconds to reach the same answer.  The ladder of protocol
            * variants exists for devices that *reject* a command (TFD.ERR in
            * milliseconds), not for ones that do not answer -- abandoning on the
-           * first timeout keeps a dead port from costing six: on q35 a phantom
-           * port took 30 of the kernel's 35 boot seconds. */
+           * first timeout keeps a dead port from costing six. */
 
     /* --- 1/3 non-data --- */
     int nd = ahciFlushCache(px, port, 0);
@@ -668,7 +674,7 @@ static int ahciProbePort(volatile u8 *px, struct AhciPort *port, int pnum, u16 *
     }
 
     /* --- 3/3 PIO data-in: start from whatever the DMA step liked, then cover
-     * the combinations this driver has shipped. --- */
+     * the known-good combinations. --- */
     struct CmdVariant var[4];
     int nv = 0;
     nv = addVariant(var, nv, bestExtra, 0x00, "dev=00");
@@ -711,10 +717,8 @@ static int ahciProbePort(volatile u8 *px, struct AhciPort *port, int pnum, u16 *
            *
        * A per-sector command would be a full non-NCQ round trip each,
        * 200 us-1 ms, and fat_mount() reads the *entire* FAT into RAM up front
-       * (fat32.c) -- so the log stopped at "trying FAT32" for minutes with
-       * irqs held off.  That is what "stuck at mounting the disk" looks like:
-       * not a failure, just one-sector-at-a-time I/O times a
-       * filesystem-sized number of sectors. */
+       * (fat32.c), so one sector at a time would hold IRQs off for a
+       * filesystem-sized number of round trips. */
 #define AHCI_MAX_CHUNK 256
 
 static int ahciBlkRead(struct blkdev *bd, u64 lba, u32 cnt, void *buf)
@@ -771,7 +775,7 @@ static int sd_n;
        * unset 0, or a line another driver owns) leaves the controller polling
        * PxCI, which every wait in this file still does.  The handler slot is the
        * conflict test rather than a hard-coded IRQ list, because main.c claims
-       * IRQ1/4/12 and arch/cpu.c claims IRQ0 as they come up. */
+       * IRQ1/4/12 and arch/x86_64/cpu.c claims IRQ0 as they come up. */
 static int ahciRouteIrq(u8 bus, u8 dev, u8 fn)
 {
     u32 d = pci_read(bus, dev, fn, 0x3C);
@@ -804,10 +808,9 @@ static int ahciRouteIrq(u8 bus, u8 dev, u8 fn)
 
       /* Give a port's whole allocation back.  Every "this port cannot be used"
        * path after the allocations ends here: with all ports probed rather than
-       * only the first, a skipped port is a normal outcome QEMU's q35
-       * reports a phantom device on port 2 -- and a path that returns without
-       * reclaiming would leave its
-       * command list, FIS and command table behind.
+       * only the first (QEMU's q35 reports a phantom device on port 2), a
+       * skipped port is a normal outcome -- and a path that returned without
+       * reclaiming would leave its command list, FIS and command table behind.
            *
        * `started` says whether the HBA may be fetching from OUR command list: if
        * it can be, the engine is stopped first, because DMA buffers handed back
@@ -924,10 +927,10 @@ static u32 ahciWaitLink(volatile u8 *px, int p)
 }
 
    /* Allocate the port's DMA structures before the port object: an allocation
- * failure must skip *this* port, not take the machine with it and
-    * AHCI is optional, IDE still boots).  These are DMA buffers, so they come
-    * from the buddy, not kmalloc(): the HBA's alignment rules (1 KiB / 256 B /
-    * 128 B) cannot be met by a block that starts 8 bytes in. */
+    * failure must skip *this* port, not take the machine with it (AHCI is
+    * optional, IDE still boots).  These are DMA buffers, so they come from the
+    * buddy, not kmalloc(): the HBA's alignment rules (1 KiB / 256 B / 128 B)
+    * cannot be met by a block that starts 8 bytes in. */
 static int ahciPortAlloc(struct ahci_port_res *r)
 {
     r->clb = (CmdHdr *)dmaAlloc();
@@ -937,10 +940,8 @@ static int ahciPortAlloc(struct ahci_port_res *r)
         kprintf("[ahci] port %d: out of memory, port skipped\n", r->p);
         return -1;
     }
-       /* The .cpp original used `new` here, which routed to kmalloc_or_panic --
-        * i.e. it panicked on OOM in a function whose own comment says an
-        * allocation failure must skip *this* port. kmalloc() + a NULL
-        * check makes the code do what that comment promises. */
+    /* kmalloc(), not a panic-on-OOM allocator: a failure here must skip this
+     * port, not the machine. */
     r->port = (struct AhciPort *)kmalloc(sizeof(*r->port));
     if (!r->port) {
         kprintf("[ahci] port %d: out of memory for port object, port skipped\n",
@@ -970,14 +971,12 @@ static int ahciPortAlloc(struct ahci_port_res *r)
       /* Stop the port, program its command list and FIS addresses, read them
        * back, start it.  AHCI sequences the stop -- ST first, wait for CR, then
        * FRE, wait for FR -- because PxCLB/PxFB may only be written while the
-       * port is stopped.  Clearing both bits at once and ignoring the result
-       * meant a port whose FRE write had not taken yet had its addresses changed
-       * underneath a running engine.  QEMU stores the CLB write unconditionally
-       * and clears CR/FR the instant the bits go, so the sloppy order is
-       * invisible there; on a real HBA the write is dropped, the port keeps
-       * fetching from the firmware's address, and every doorbell is answered
-       * "command complete" with no data moved -- which is how an 8 GB disk came
-       * up registered as 0xCCCCCCCCCCCCCCCC sectors. */
+       * port is stopped; clearing both bits at once can change the addresses
+       * underneath an engine whose FRE write has not taken yet.  QEMU stores the
+       * CLB write unconditionally and clears CR/FR the instant the bits go, so
+       * the sloppy order is invisible there; on a real HBA the write is dropped,
+       * the port keeps fetching from the firmware's address, and every doorbell
+       * is answered "command complete" with no data moved. */
 static int ahciPortProgram(struct ahci_port_res *r)
 {
     volatile u8 *px = r->px;
@@ -1058,13 +1057,10 @@ static int ahciPortIdentify(struct ahci_port_res *r, char model[41],
     }
 
           /* The port reported success and the buffer is still the 0xCC we seeded
-           * it with, byte for byte -- nothing was ever written to it.  Not
-           * hypothetical: it is exactly what real hardware showed, an 8 GB disk
-           * registered as 14757395258967641292 sectors (0xCCCCCCCCCCCCCCCC, the
-           * prefill pattern) with an empty model, because CI cleared without a
-           * single byte of IDENTIFY data arriving.  Refuse it rather than hand a
-           * fabricated capacity to every downstream bounds check -- and say so,
-           * since "the disk did not mount" is otherwise all the evidence. */
+           * it with, byte for byte -- nothing was ever written to it.  Refuse it
+           * rather than hand a fabricated capacity to every downstream bounds
+           * check -- and say so, since "the disk did not mount" is otherwise all
+           * the evidence. */
     bool untouched = true;
     for (u32 i = 0; i < 512; i++)
         if (((const u8 *)r->ident)[i] != 0xCC) {
@@ -1118,13 +1114,12 @@ static struct blkdev *ahciPortPublish(struct ahci_port_res *r, u64 sectors)
      * be handed an in-use object). */
     memset(bd, 0, sizeof(*bd));
 
-          /* every port that answers is a disk, not just the first one. The
-           * old `return 1` after the first registration made "sda" the only name
-           * any AHCI port could ever have, so a second disk was invisible to
-           * diskinfo, to the mount probe and to every bound check downstream --
-           * and it stopped the probe from looking at the ports behind it.  Names
-           * are generated here because the registry stores the pointer:
-           * they have to outlive the probe. */
+          /* every port that answers is a disk, not just the first one: stopping
+           * at the first registration would make "sda" the only name an AHCI
+           * port could have, hiding every second disk from diskinfo, from the
+           * mount probe and from every bound check downstream.  Names are
+           * generated here because the registry stores the pointer: they have to
+           * outlive the probe. */
     if (sd_n >= (int)(sizeof(sd_names) / sizeof(sd_names[0]))) {
         kprintf("[ahci] port %d: device-name table full, port skipped\n", p);
         return NULL;

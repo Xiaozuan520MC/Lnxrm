@@ -1,12 +1,24 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xiaozuan520MC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Build-time helpers for the lnxrm bzImage.
 
 One entry point for the three steps the Makefile runs while it assembles the
 boot image; they all describe the same object and run in this order:
 
-  check        assert the S3.5 decompression memory budget
+  check        assert the decompression memory budget
   patch-setup  fill setup.bin's final long-mode jmp target
   patch        fill the bzImage setup header after concatenation
 
@@ -113,8 +125,7 @@ def cmd_check(argv):
 def cmd_patch_setup(argv):
     """Patch setup.bin's final `jmp dword 0x18:imm32` target.
 
-    With S3.5 (gzip decompression), setup.asm no longer jumps directly to
-    _start64: it jumps to the decompression stub's 64-bit body
+    setup.asm's final jump targets the decompression stub's 64-bit body
     (decompress_entry64, baked from build/decompress.elf by the Makefile).
     Idempotent: a target already in place is a no-op."""
     if len(argv) not in (1, 2):

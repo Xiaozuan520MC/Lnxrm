@@ -1,11 +1,25 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* dipc_open(53) / dipc_recv(54) / dipc_send(55): driver inter-process
  * communication channels.  include/sys/dipc.h states the contract; this
  * file is the mechanism:
  *
  *  1. A NAME table owning one struct file per channel, built like shm.c's:
- *     every opener shares one file (so mm/filepage.c's pointer-keyed cache
+ *     every opener shares one file (so kernel/mm/filepage.c's pointer-keyed cache
  *     cannot split the ring), a synthesised V_REG vnode sits behind priv,
  *     and close_node frees the channel once the last reference goes.
  *     Nothing here is reachable through shm_open.
@@ -267,7 +281,7 @@ static struct file *dipc_file_new(struct dipc *d)
     }
 
     memset(vn, 0, sizeof(*vn));
-    vn->type = V_REG;      /* sys_mmap's second gate (kernel/core/syscall.c) */
+    vn->type = V_REG;      /* sys_mmap's second gate (kernel/syscall.c) */
     vn->size = LNXRM_DIPC_RING_SIZE;
     vn->fs_data = d;       /* what close_node receives, back to front */
     vn->ops = &dipc_fs_ops;
@@ -427,7 +441,7 @@ u32 dipc_push(const char *name, const u8 *buf, u32 len)
 struct dipc *dipc_from_fd(int fd)
 {
     if (!current || fd < 0 || fd >= NR_FDS) return NULL;
-    struct file *f = current->fds[fd];
+    struct file *f = current->files->fds[fd];
     if (!f || f->ops != &dipc_fops || !f->priv) return NULL;
     return (struct dipc *)((struct vnode *)f->priv)->fs_data;
 }
@@ -579,7 +593,7 @@ long sys_dipc_open(const char *name, u64 flags)
      * so the slot found here is still free when it is filled. */
     int slot = -1;
     for (int i = 0; i < NR_FDS; i++)
-        if (!current->fds[i]) {
+        if (!current->files->fds[i]) {
             slot = i;
             break;
         }
@@ -598,7 +612,7 @@ long sys_dipc_open(const char *name, u64 flags)
     __sync_fetch_and_add(&f->refcnt, 1);
     spin_unlock_irqrestore(&dipc_lock, iflags);
 
-    current->fds[slot] = f;
+    current->files->fds[slot] = f;
     return slot;
 }
 

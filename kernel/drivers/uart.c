@@ -1,18 +1,27 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* uart.c: 16550 UART driver (COM1) -- the kernel's primary console.
  *
- * Pure C (ported from rust/uart.rs ): same register programming,
- * same pre-init gating, same ISA-post settle read after every byte.  The four
- * lnxrm_uart_* entry points below are the entire ABI -- print.c / isr.c /
- * vfs.c / main.c declare them locally and call them exactly as before.
+ * The four lnxrm_uart_* entry points below are the entire ABI -- print.c /
+ * isr.c / vfs.c / main.c declare them locally and call them.
  *
- * uart.rs's write_str() is not ported: its only consumer was Rust's own
- * panic handler (lib.rs), and both left with the Rust component.
- *
- * The Rust original guarded everything with a SeqCst AtomicBool; lnxrm_
- * uart_init() runs once on the BSP before any other CPU exists and `inited`
- * is never written again, so a plain int gives the same guarantee here. */
+ * lnxrm_uart_init() runs once on the BSP before any other CPU exists and
+ * `inited` is never written again, so a plain int is enough: no atomic is
+ * needed for a flag only the boot CPU touches. */
 #include <types.h>
 #include <io.h>
 

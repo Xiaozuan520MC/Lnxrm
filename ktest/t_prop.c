@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Property tests: randomised inputs, fixed seed, no panic, no overrun.
  *
@@ -18,7 +32,7 @@
 #include <mm/mm.h>
 #include <sys/sched.h>
 #include <sys/vfs.h>
-#include <fat32.h>
+#include <fs/fat32.h>
 #include <elf.h>
 
 #define PROP_SEED 0x9E3779B97F4A7C15ULL
@@ -118,7 +132,7 @@ static void prop_end(void)
  *
  * The oracle restates the contract instead of reusing the code under test:
  * "inside the window, not wrapping, every page present (and writable)" is
- * what types.h and mm/vmm.c promise, and the page answers come from walking
+ * what types.h and kernel/mm/vmm.c promise, and the page answers come from walking
  * the tables with vmm_translate_in/vmm_writable_in.  Two probe pages are
  * mapped -- one writable, one read-only -- so the writable oracle has
  * something to disagree with, and the holes around them make a range that
@@ -141,7 +155,7 @@ static bool range_present(u64 p, u64 n)
     if (!range_in_window(p, n)) return false;
     u64 lo = p & ~(PAGE_SIZE - 1), hi = (p + n - 1) & ~(PAGE_SIZE - 1);
     for (u64 pg = lo;; pg += PAGE_SIZE) {
-        if (!vmm_translate_in(current->pml4, pg)) return false;
+        if (!vmm_translate_in(current->mm->pml4, pg)) return false;
         if (pg == hi) break;
     }
     return true;
@@ -152,7 +166,7 @@ static bool range_writable(u64 p, u64 n)
     if (!range_in_window(p, n)) return false;
     u64 lo = p & ~(PAGE_SIZE - 1), hi = (p + n - 1) & ~(PAGE_SIZE - 1);
     for (u64 pg = lo;; pg += PAGE_SIZE) {
-        if (!vmm_writable_in(current->pml4, pg)) return false;
+        if (!vmm_writable_in(current->mm->pml4, pg)) return false;
         if (pg == hi) break;
     }
     return true;
@@ -252,13 +266,13 @@ static void test_prop_usercopy(void)
      * allocated came back", not "the boot allocator never spent a frame"
      * (same reasoning as t_usercopy.c). */
     u64 warm = pmm_alloc();
-    if (!warm || vmm_map_user(current->pml4, COPY_RW_VA, warm, true, true, false) != 0) {
+    if (!warm || vmm_map_user(current->mm->pml4, COPY_RW_VA, warm, true, true, false) != 0) {
         prop_check(0, "warming up the page tables", 0, 1);
         if (warm) pmm_free(warm);
         prop_end();
         return;
     }
-    vmm_unmap_user(current->pml4, COPY_RW_VA);
+    vmm_unmap_user(current->mm->pml4, COPY_RW_VA);
     pmm_free(warm);
 
     /* The probe frames are allocated *after* the snapshot: teardown frees
@@ -282,11 +296,11 @@ static void test_prop_usercopy(void)
         ro_page[i] = (u8)(0x80 | (i & 0x7F));
     }
 
-    if (vmm_map_user(current->pml4, COPY_RW_VA, rw, true, true, false) != 0 ||
-        vmm_map_user(current->pml4, COPY_RO_VA, ro, false, true, false) != 0) {
+    if (vmm_map_user(current->mm->pml4, COPY_RW_VA, rw, true, true, false) != 0 ||
+        vmm_map_user(current->mm->pml4, COPY_RO_VA, ro, false, true, false) != 0) {
         prop_check(0, "vmm_map_user probe pages", 0, 1);
-        if (vmm_translate_in(current->pml4, COPY_RW_VA)) vmm_unmap_user(current->pml4, COPY_RW_VA);
-        if (vmm_translate_in(current->pml4, COPY_RO_VA)) vmm_unmap_user(current->pml4, COPY_RO_VA);
+        if (vmm_translate_in(current->mm->pml4, COPY_RW_VA)) vmm_unmap_user(current->mm->pml4, COPY_RW_VA);
+        if (vmm_translate_in(current->mm->pml4, COPY_RO_VA)) vmm_unmap_user(current->mm->pml4, COPY_RO_VA);
         pmm_free(rw);
         pmm_free(ro);
         prop_end();
@@ -384,14 +398,14 @@ static void test_prop_usercopy(void)
     }
 
     /* ---- teardown: both mappings go, both frames come back ---- */
-    u64 got = vmm_unmap_user(current->pml4, COPY_RW_VA);
+    u64 got = vmm_unmap_user(current->mm->pml4, COPY_RW_VA);
     prop_check(got == rw, "unmap of the writable probe page", got, rw);
-    got = vmm_unmap_user(current->pml4, COPY_RO_VA);
+    got = vmm_unmap_user(current->mm->pml4, COPY_RO_VA);
     prop_check(got == ro, "unmap of the read-only probe page", got, ro);
     pmm_free(rw);
     pmm_free(ro);
-    prop_check(vmm_translate_in(current->pml4, COPY_RW_VA) == 0, "probe page still mapped", 1, 0);
-    prop_check(vmm_translate_in(current->pml4, COPY_RO_VA) == 0, "probe page still mapped", 1, 0);
+    prop_check(vmm_translate_in(current->mm->pml4, COPY_RW_VA) == 0, "probe page still mapped", 1, 0);
+    prop_check(vmm_translate_in(current->mm->pml4, COPY_RO_VA) == 0, "probe page still mapped", 1, 0);
     prop_check(pmm_free_bytes() == snap, "probe frames leaked", pmm_free_bytes(), snap);
 
     prop_end();
@@ -536,7 +550,7 @@ static void test_prop_page_table(void)
 /* ===================================================================== *
  * 3. vfs_abs_path: the length rule, and never one byte outside [0, bufsz)
  *
- * From the header comment in fs/vfs.c the whole answer is a function of the
+ * From the header comment in kernel/fs/vfs.c the whole answer is a function of the
  * path length L and the buffer size: an absolute path always passes through
  * (same pointer, buffer untouched), a relative one fits exactly when
  * L <= bufsz - 3 -- "/" + L + NUL -- and anything longer is refused rather
@@ -625,8 +639,8 @@ static void test_prop_path(void)
         }
 
         /* invariant: the answer is exactly what the length rule predicts.
-         * bufsz < 2 is refused outright, which is why that case is folded in
-         * rather than left to the (size_t) underflow of bufsz - 3. */
+         * bufsz < 2 is refused outright rather than left to the
+         * (size_t) underflow of bufsz - 3. */
         bool fits =
             bufsz >= 2 && (len == 0 || (bufsz >= 3 && len <= bufsz - 3));
         prop_check((r != NULL) == fits, "abs_path length rule disagrees with the oracle",

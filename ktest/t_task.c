@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Late self-tests: task-table bookkeeping.
  *
@@ -9,7 +23,7 @@
 #include <sys/ktest.h>
 #include <sys/sched.h>
 #include <sys/percpu.h>
-#include <sys/cpu.h> /* console_waiter_arm/disarm, input_push/pop */
+#include <cpu.h> /* console_waiter_arm/disarm, input_push/pop */
 #include <mm/mm.h>     /* vmm_new_user_aspace: a fabricated zombie must own a real aspace */
 
 static void test_current_is_bsp_idle(void)
@@ -206,10 +220,9 @@ static void test_parent_link_dies_with_incarnation(void)
     task_free_slot(c);
 }
 
-/* one input byte wakes *every* blocked console reader. Under the old
- * single slot the second arm() displaced the first, and a displaced waiter
- * could only recover on its 1-jiffy timeout -- so with two readers a keypress
- * reached one of them and left the other polling. */
+/* one input byte wakes *every* blocked console reader: a second arm() must
+ * not displace the first, and no waiter may be left to recover only on its
+ * 1-jiffy timeout. */
 static void test_multi_console_waiters_all_woken(void)
 {
     struct task *a = task_alloc_slot();
@@ -239,7 +252,7 @@ static void test_multi_console_waiters_all_woken(void)
     K_EXPECT_EQ(input_pop(), (int)'x');
 }
 
-/* P0-2: a zombie wearing the no-adopter marker (parent 0,0) has no waiter
+/* a zombie wearing the no-adopter marker (parent 0,0) has no waiter
  * left in the whole system, so task_alloc_slot must reclaim it under slot
  * pressure instead of answering NULL -- while a zombie whose parent link
  * still names a pid is its parent's to reap, never the kernel's. */
@@ -257,9 +270,13 @@ static void test_slot_pressure_reclaims_ownerless_zombie(void)
     K_EXPECT(task_alloc_slot() == NULL); /* pinned: full really is full */
 
     /* one corpse: die with the (0,0) marker only a dying init / free sweep
-     * can write, and hand it a real aspace the reclaim has to tear down */
-    held[0]->pml4 = vmm_new_user_aspace();
-    K_ASSERT(held[0]->pml4 != 0);
+     * can write, and hand it a real aspace the reclaim has to tear down.
+     * The aspace lives in an mm object, so the corpse owns one -- its
+     * mm_put() is exactly what destroys this root. */
+    held[0]->mm = mm_alloc();
+    K_ASSERT(held[0]->mm != NULL);
+    held[0]->mm->pml4 = vmm_new_user_aspace();
+    K_ASSERT(held[0]->mm->pml4 != 0);
     held[0]->state = T_ZOMBIE;
     struct task *fresh = task_alloc_slot(); /* reclaims, not NULL */
     K_ASSERT(fresh != NULL);
@@ -268,7 +285,7 @@ static void test_slot_pressure_reclaims_ownerless_zombie(void)
     held[1]->state = T_ZOMBIE;       /* parent pid survives: not ours */
     held[1]->parent_pid = 4242;
     held[1]->parent_gen = 4242;
-    K_EXPECT(task_alloc_slot() == NULL); /* cannot happen now */
+    K_EXPECT(task_alloc_slot() == NULL); /* still pinned: not reclaimable */
     K_EXPECT_EQ(held[1]->state, T_ZOMBIE);
     K_EXPECT_EQ(held[1]->parent_pid, 4242);
 

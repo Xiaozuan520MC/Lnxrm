@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Round-robin preemptive scheduler with per-CPU FIFO run queues.
  * A RUNNABLE task sits on exactly one queue and task->rq_cpu names it
@@ -9,11 +23,11 @@
 #include <sys/percpu.h>
 #include <console.h>
 #include <mm/mm.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/spinlock.h>
-#include <sys/apic.h>
+#include <apic.h>
 #include <sys/smp.h>
-#include <disk.h>
+#include <fs/disk.h>
 
 /* ---- spinlock: busy-wait mutual exclusion for SMP ------------------------
  * Lives here rather than in a file of its own because this kernel's spinlocks
@@ -48,7 +62,7 @@ void spin_unlock_irqrestore(spinlock_t *l, u64 flags)
  * cli's and never restores a saved IF.  Every current caller already runs
  * at IF=0 (interrupt-gate entry), so this is a contract change, not a
  * behavioural one: it drops the cli/popfq pair and keeps the lock correct
- * for a future IF-on kernel path (GAP §3), where irqsave would stop this
+ * for a future IF-on kernel path, where irqsave would stop this
  * CPU's tick for the length of each FS operation. */
 void spin_lock_irqon(spinlock_t *l)
 {
@@ -79,6 +93,22 @@ bool spin_trylock_irqsave(spinlock_t *l, u64 *flags)
 }
 
 static struct task task_table[NR_TASKS];
+
+/* Every idle task parks on the kernel master table and owns no user memory,
+ * so they all share this one mm.  It is never put: an idle is never reaped,
+ * and the master page table is not an mm_put()'s to destroy (pml4 == 0 means
+ * exactly that to mm_put).  pml4 is filled in at sched_init time. */
+static struct mm_struct kernel_mm;
+
+/* The kernel's own execution contexts are tasks too.  KTEST runs the whole
+ * self-test suite on the BSP idle before the first user process exists, and
+ * those cases use descriptors, the cwd and signal dispositions like any other
+ * code -- so an idle carries a static set of the same resources, handed out
+ * once here and never put (an idle never exits).  Otherwise current->files
+ * would be NULL for the one context that cannot fork one. */
+static struct files_struct kernel_files;
+static struct fs_struct kernel_fs;
+static struct sighand kernel_sig;
 /* one monotonic generation handed out on every slot claim, guarded by
  * task_table_lock.  It is global rather than per-slot on purpose: two *live*
  * slots may both be on their first occupant (generation 1 each), and only a
@@ -100,7 +130,7 @@ struct task *get_current(void)
 #endif
 
 /* Diagnostic only: which LIVE task, if any, owns address-space root `pml4`.
- * The #PF report calls this when CR3 != current->pml4: an owner means the
+ * The #PF report calls this when CR3 != current->mm->pml4: an owner means the
  * CPU is paging with another task's (still valid) tables, no owner means
  * the root was destroyed -- execve frees the old pml4 -- and its frame has
  * been recycled, so the CPU is walking garbage.  Walks the whole table on
@@ -110,18 +140,22 @@ struct task *task_find_by_pml4(u64 pml4)
     if (!pml4) return NULL;
     for (int i = 0; i < NR_TASKS; i++) {
         struct task *t = &task_table[i];
-        if (t->state != T_UNUSED && t->pml4 == pml4) return t;
+        if (t->state != T_UNUSED && t->mm->pml4 == pml4) return t;
     }
     return NULL;
 }
 
 static void switch_to(struct task *next);
 
+/* Defined below; called from arch/x86_64/boot/entry64.S glue_first as well, so it must
+ * stay global and its name is part of the asm/C seam. */
+void switch_finish(void);
+
 /* Per-CPU pick_next: find runnable task from this CPU's queue.
- * the head read runs under runq_lock cross-CPU enqueues write that
- * pointer (and a linked-in task's rq_next), so reading it bare raced them.
- * The critical section is one pointer read; removal of the picked task
- * stays where it was (runqueue_remove in schedule()), under the same lock. */
+ * The head read runs under runq_lock: cross-CPU enqueues write that
+ * pointer (and a linked-in task's rq_next), so reading it bare would race
+ * them.  The critical section is one pointer read; removal of the picked
+ * task happens in runqueue_remove, under the same lock. */
 static struct task *pick_next(void)
 {
     struct cpu_info *cpu = this_cpu_data();
@@ -286,10 +320,20 @@ void sched_init(void)
     idle->state = T_RUNNING;
     idle->cpu_id = 0;
     idle->rq_cpu = -1;
-    /* Idle must map the kernel PML4: switch_to() does
-     * vmm_switch_to(next->pml4) whenever prev->pml4 differs, and a
-     * zero CR3 would triple-fault the moment we park on idle. */
-    idle->pml4 = master_pml4_phys();
+    /* Idle must map the kernel PML4: switch_to() compares the incoming
+     * mm->pml4 against the live CR3 whenever it changes tasks, and a zero CR3
+     * would triple-fault the moment we park on idle. */
+    kernel_mm.refcnt = 1;
+    kernel_mm.pml4 = master_pml4_phys();
+    idle->mm = &kernel_mm;
+    /* the kernel's own resource set: never put, never reaped (see above). */
+    kernel_files.refcnt = 1;
+    kernel_fs.refcnt = 1;
+    strcpy(kernel_fs.cwd, "/");
+    kernel_sig.refcnt = 1;
+    idle->files = &kernel_files;
+    idle->fs = &kernel_fs;
+    idle->sig = &kernel_sig;
     /* idle guards kernel integrity -- highest tier, and it never
      * makes a syscall (syscall_entry BUG_ONs on kxld). */
     idle->cred.kind = CRED_KXLD;
@@ -339,18 +383,24 @@ struct task *sched_create_idle(int cpu_id)
     t->con_next = NULL;
     t->parent_pid = 0; /* an idle task has no parent */
     t->parent_gen = 0;
-    /* S3.4: and no segment bases either.  This slot was claimed straight
-     * from the table rather than through task_alloc_slot(), so it may be
-     * carrying a dead occupant's -- and switch_to() installs whichever pair
-     * it finds on every switch to an idle task.  An idle never returns to
-     * ring 3, but the MSRs it parks there must still be this task's own
+    /* and no segment bases either.  This slot was claimed straight
+     * straight from the table rather than through task_alloc_slot(), so it
+     * may be carrying a dead occupant's -- and switch_to() installs whichever
+     * pair it finds on every switch to an idle task.  An idle never returns
+     * to ring 3, but the MSRs it parks there must still be this task's own
      * (which is to say: none). */
     t->user_fs = 0;
     t->user_gs = 0;
     t->kstack = NULL;
     t->kstack_top = NULL;
-    /* Same justification as BSP idle: switch_to may load this as CR3. */
-    t->pml4 = master_pml4_phys();
+    /* Same justification as BSP idle: switch_to may load this as CR3.  The
+     * shared kernel mm already carries the master table (sched_init), and the
+     * shared kernel resource set keeps descriptor/cwd/signal state valid if
+     * an AP ever runs kernel code that wants them. */
+    t->mm = &kernel_mm;
+    t->files = &kernel_files;
+    t->fs = &kernel_fs;
+    t->sig = &kernel_sig;
     t->ctx.sp = 0; /* filled by first swtch() away from this idle */
     /* every per-CPU idle is kxld, the kernel-protecting tier. */
     t->cred.kind = CRED_KXLD;
@@ -495,26 +545,32 @@ static void switch_to(struct task *next)
     next->state = T_RUNNING;
     next->quantum = 6;
     next->cpu_id = this_cpu_data()->id;
-    if (prev) prev->cpu_id = -1;
+    /* NOT "prev->cpu_id = -1" here.  prev is still executing this function
+     * (it is about to enter swtch()), so publishing "off CPU" this early
+     * lets a reaper on another CPU free prev's kernel stack while swtch()'s
+     * ret -- and, for a dying task, sys_exit's tail -- is still running on
+     * it: a #DF with rsp inside a recycled stack.  The clear happens on the
+     * INCOMING side, in switch_finish(), once this CPU is provably no
+     * longer on prev's stack (Linux's finish_task_switch). */
 
     tss_set_rsp0((u64)next->kstack_top);
     /* Load the next address space by comparing against the LIVE CR3, never
-     * against prev->pml4.  "CR3 == current->pml4" is an invariant this
+     * against prev->mm->pml4.  "CR3 == current->mm->pml4" is an invariant this
      * kernel cannot actually guarantee -- sys_execve() loads the new root
-     * before it publishes current->pml4 -- and comparing against prev->pml4
+     * before it publishes current->mm->pml4 -- and comparing against prev->mm->pml4
      * lets a desync survive every later switch between tasks whose pml4
      * happen to compare equal, so the task runs ring-3 code against somebody
      * else's page tables (#PF on an instruction fetch, while the report walks
-     * current->pml4 and cheerfully prints "present").  Reading CR3 costs
+     * current->mm->pml4 and cheerfully prints "present").  Reading CR3 costs
      * one instruction and makes every switch self-healing. */
     if (prev != next) {
         u64 cr3_now;
         __asm__ volatile("mov %%cr3, %0" : "=r"(cr3_now));
-        if (cr3_now != next->pml4) vmm_switch_to(next->pml4);
+        if (cr3_now != next->mm->pml4) vmm_switch_to(next->mm->pml4);
     }
 
     this_cpu_data()->_current = next;
-    /* S3.4: the ring-3 segment bases.  IA32_FS_BASE and
+    /* The ring-3 segment bases.  IA32_FS_BASE and
      * IA32_KERNEL_GS_BASE are per-CPU but the values they hold are per-task,
      * so the swap belongs on this seam -- and both halves belong on the
      * INCOMING side of swtch(), not split across it.  A task resumed from
@@ -531,7 +587,38 @@ static void switch_to(struct task *next)
     }
     wrmsr(MSR_IA32_FS_BASE, next->user_fs);
     wrmsr(MSR_IA32_KERNEL_GS_BASE, next->user_gs);
+    /* Publish the outgoing task to the incoming side BEFORE the switch.
+     * Whoever we land in -- this function on the way back from swtch(), or
+     * glue_first for a brand-new task -- calls switch_finish() and clears
+     * prev's cpu_id.  A NULL prev (first-ever switch out of a context with
+     * no task) is simply left there; switch_finish ignores it. */
+    this_cpu_data()->switch_prev = prev;
     swtch((u64 *)&prev->ctx, &next->ctx.sp);
+    /* Resumed: the task WE switched to is running elsewhere now (or has
+     * already moved on), so its switch_finish() has cleared our slot.  Ours
+     * to do is the mirror image for the task that switched to us. */
+    switch_finish();
+}
+
+/* Incoming half of a context switch.  Runs on the CPU that has just landed
+ * in a new task, with that task's kernel stack live and the outgoing one
+ * untouched since its swtch() saved the context.  Marking the outgoing task
+ * "off CPU" here -- not in switch_to() -- is what makes cpu_id == -1 a
+ * truthful "no CPU is executing on this stack" for kstack_free_off_cpu().
+ * A fresh task reaches this from glue_first (before swapgs, so GS still
+ * names the per-CPU block); a resumed one from switch_to's tail. */
+void switch_finish(void)
+{
+    struct cpu_info *cpu = this_cpu_data();
+    struct task *from = cpu->switch_prev;
+
+    if (!from) return;
+    cpu->switch_prev = NULL;
+    /* Store order matters: everything from's swtch() saved must be visible
+     * before cpu_id says it may be freed.  x86 orders stores, the fence
+     * keeps the compiler from moving anything across the seam. */
+    __sync_synchronize();
+    from->cpu_id = (u32)-1;
 }
 
 long sys_nanosleep(u64 ns, struct lnxrm_timespec *urem)
@@ -607,7 +694,7 @@ struct task *task_alloc_slot(void)
                 task_table[i].rq_cpu = -1;
                 task_table[i].rq_next = NULL;
                 task_table[i].cpu_id = -1;
-                /* S3.4: and never the previous occupant's ring-3 segment
+                /* and never the previous occupant's ring-3 segment
                  * bases -- switch_to() reinstalls them from here on every
                  * switch, so a recycled slot must start at "no base set". */
                 task_table[i].user_fs = 0;
@@ -618,44 +705,47 @@ struct task *task_alloc_slot(void)
                 task_table[i].sig_blocked = 0;
                 task_table[i].sig_saved_blocked = 0;
                 task_table[i].sig_in_handler = false;
-                memset(task_table[i].sig_handlers, 0, sizeof(task_table[i].sig_handlers));
-                memset(task_table[i].sig_masks, 0, sizeof(task_table[i].sig_masks));
                 memset(&task_table[i].saved_tf, 0, sizeof(task_table[i].saved_tf));
                 task_table[i].sig_fault_rip = 0;
                 /* ...and never the previous occupant's working directory:
                  * every task starts at "/" (sys_chdir is the only writer
-                 * of this field). */
-                strcpy(task_table[i].cwd, "/");
+                 * of this field).  fs_alloc() below hands it a fresh one. */
                 /* recycled slots start unprivileged. Callers that
                  * know better overwrite this at once (fork inherits, spawn
                  * is root, idle is kxld) -- but a slot must never hand a
                  * fresh task the previous occupant's tier. */
                 task_table[i].cred.kind = CRED_USER;
                 task_table[i].cred.uid = CRED_UID_USER;
-                /* same rule for the memory account -- a slot must
-                 * never report the 64 MiB the previous occupant died holding. */
-                task_table[i].mem_pages = 0;
-                task_table[i].mem_peak = 0;
                 /* and never the previous occupant's stack watermark --
                  * a stale non-zero value would let a fresh task "grow" a stack
                  * it never mapped.  0 means "no stack tracked", so every growth
                  * attempt declines until exec/spawn/fork sets it. */
                 task_table[i].ustack_lo = 0;
-                /* T-MMAP: and never the previous occupant's mmap list --
-                 * task_free_slot() released it before the slot came back
-                 * here, so this is the belt to that pair of braces (a slot
-                 * claimed straight from a corpse went through the same
-                 * free). */
-                task_table[i].vmas = NULL;
+                /* A fresh slot is its own thread group until fork/spawn says
+                 * otherwise, and it was cloned with no clear-tid word. */
+                task_table[i].tgid = 0;
+                task_table[i].clear_child_tid = 0;
+                /* ...nor its process resources.  task_free_slot() put them
+                 * before the slot came back here, so this is the belt to that
+                 * pair of braces: a fresh task owns nothing until fork/spawn
+                 * allocates (or clone shares) something. */
+                task_table[i].mm = NULL;
+                task_table[i].files = NULL;
+                task_table[i].fs = NULL;
+                task_table[i].sig = NULL;
                 t = &task_table[i];
                 break;
             }
-            /* P0-2: a zombie carrying the no-adopter marker (0,0) can never
+            /* A zombie carrying the no-adopter marker (0,0) can never
              * be reaped by any waiter, so under slot pressure reclaim one
              * instead of answering NULL.  Claim it inside the lock so a
-             * concurrent alloc cannot free the same corpse twice. */
+             * concurrent alloc cannot free the same corpse twice.  cpu_id
+             * must already be -1: a zombie that has not completed its final
+             * switch still owns its kernel stack (switch_finish has not run
+             * on the CPU that took over from it). */
             if (!corpse && task_table[i].state == T_ZOMBIE &&
-                task_table[i].parent_pid == 0 && task_table[i].parent_gen == 0) {
+                task_table[i].parent_pid == 0 && task_table[i].parent_gen == 0 &&
+                task_table[i].cpu_id == (u32)-1) {
                 task_table[i].state = T_EMBRYO;
                 corpse = &task_table[i];
             }
@@ -663,9 +753,19 @@ struct task *task_alloc_slot(void)
         spin_unlock_irqrestore(&task_table_lock, flags);
         if (t) return t;
         if (!corpse) return NULL;
-        vmm_destroy_user_aspace(corpse->pml4);
-        kfree(corpse->kstack);
+        kstack_free_off_cpu(corpse);
         corpse->kstack = NULL;
+        /* An unreapable corpse (no adopter) is being reclaimed under slot
+         * pressure: its resources go with it, by the same last-put rule a
+         * reaped zombie follows. */
+        mm_put(corpse->mm);
+        corpse->mm = NULL;
+        files_put(corpse->files);
+        corpse->files = NULL;
+        fs_put(corpse->fs);
+        corpse->fs = NULL;
+        sig_put(corpse->sig);
+        corpse->sig = NULL;
         task_free_slot(corpse);
     }
 }
@@ -673,12 +773,6 @@ struct task *task_alloc_slot(void)
 void task_free_slot(struct task *t)
 {
     if (!t) return;
-    /* T-MMAP: release the mmap list OUTSIDE task_table_lock -- vma nodes
-     * come from kmalloc, whose own lock must not be nested under the table
-     * lock (and whose free path we otherwise drag into a spinlock).  The
-     * slot is still claimed at this point, so nobody can observe the list
-     * mid-free. */
-    vma_free_all(t);
     u64 flags;
     spin_lock_irqsave(&task_table_lock, &flags);
     /* Belt-and-suspenders: never free a task still linked on a queue. */
@@ -709,11 +803,14 @@ void task_free_slot(struct task *t)
             c->parent_gen = init_t ? init_t->generation : 0;
         }
     }
-    /* hand the account back with the frames. The caller (reap)
-     * destroyed the address space a line ago, so anything left in these
-     * two numbers is a claim on memory nobody owns. */
-    t->mem_pages = 0;
-    t->mem_peak = 0;
+    /* The process resources were put by the caller (reap / alloc) before the
+     * slot came back: an mm or a descriptor table left here would be one
+     * nobody owns.  Drop the pointers so a stale one can never be dereferenced
+     * by the next occupant before fork/spawn installs its own. */
+    t->mm = NULL;
+    t->files = NULL;
+    t->fs = NULL;
+    t->sig = NULL;
     spin_unlock_irqrestore(&task_table_lock, flags);
 }
 

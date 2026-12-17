@@ -11,7 +11,7 @@ x86-64 freestanding 单体内核：C 写主体，NASM 写启动/中断/上下文
 | 产物 | 是什么 | 谁生成 |
 |---|---|---|
 | `build/bzImage` | 可引导镜像：`setup.bin` + `decompress.bin` + `vmlinux.bin.gz` | `Makefile` + `scripts/bzimage.py` |
-| `build/vmlinux.elf/.bin/.map` | 内核 ELF / 裸 payload / 链接映射 | `ld.lld`（`arch/kernel.ld`） |
+| `build/vmlinux.elf/.bin/.map` | 内核 ELF / 裸 payload / 链接映射 | `ld.lld`（`arch/x86_64/boot/kernel.ld`） |
 | `build/disk.img` | ext2 系统盘（`/README.md`、`/bin`、`/mod`、`/lib`） | `scripts/pack_img.py` + `mke2fs`/`debugfs` |
 | `build/user/<name>` | 用户程序 ELF（`init` 静态，其余动态） | `userland/Makefile` |
 | `build/mod/<name>.km` | ring3 驱动模块（`/mod` 里同名） | `userland/Makefile` |
@@ -23,37 +23,40 @@ x86-64 freestanding 单体内核：C 写主体，NASM 写启动/中断/上下文
 
 ```
 arch/          启动与体系结构相关
-  setup.asm                实模式 setup，跳到解压 stub
-  decompress_head.S        解压 stub（BIOS/UEFI 四个入口）
-  entry64.S                _start32/_start64、中断桩、swtch、syscall 门
-  trampoline.S             AP 启动跳板
-  cpu.c                    GDT/TSS/IDT/PIT/LAPIC、保护位
-  kernel.ld                内核段布局与 W^X 边界符号
-  inflate.ld/decompress.ld 解压器与被压缩内核的链接脚本
+  x86_64/                 唯一体系结构目录
+    boot/                 setup.asm、decompress_head.S、entry64.S、
+                          trampoline.S、kernel.ld/inflate.ld/decompress.ld
+    acpi/                 ACPI（MADT 等）与 APIC/LAPIC 编程
+    include/              x86_64 专用头文件：boot.h、io.h、cpu.h、acpi.h、apic.h
+    cpu.c                 GDT/TSS/IDT/PIT/LAPIC、保护位
+    isr.c                 异常/IRQ 分发、IPI 处理
 
-include/       全部头文件
+include/       通用头文件
   abi/                   用户态可见 ABI：syscall 表、错误码、PS/2 键码
+  fs/                    ext2/fat32/disk 头文件
   sys/                   内核内部接口：sched/vfs/spinlock/percpu/cred...
   mm/                    物理/虚拟内存接口
-  （其余）                disk/fat32/ext2/console/pci 等
+  （其余）                console/pci/elf 等
 
 kernel/        内核主体
   main.c                  start_kernel：所有初始化的顺序表
-  core/                   syscall 分发、print/klog、backtrace、percpu、SMP、保护位、RTC
-  sched/                  task/fork/execve/exit、RR 调度、ELF 装载、信号
-  irq/                    ISR 分发、APIC、ACPI
-  mm/                     pmm（buddy）、kheap、vmm、vma、pagefault、filepage、oom
-  fs/                     vfs、pipe、shm、blk_cache、mbr
-  fs/ext2/                ext2 挂载/目录/文件/块层/inode
-  fs/fat32/               FAT32 挂载/目录/文件/元数据/journal
+  syscall.c               syscall 分发
+  print.c/klog.c          控制台格式化与日志环
+  smp_percpu.c            per-CPU 数据、GS base、AP 拉起与 IPI
+  backtrace.c/cred.c/rtc.c/kassert.c
+  sched/                  task/fork/clone/execve/exit、进程资源与线程、RR 调度、ELF 装载、信号、futex
+  mm/                     pmm（buddy）、kheap、vmm、vma、pagefault、filepage、reclaim、oom
+  fs/                     vfs、pipe、shm、blk_cache、mbr、devfs
+    ext2/                 ext2 挂载/目录/文件/块层/inode（单层）
+    fat32/                FAT32 挂载/目录/文件/元数据/journal
   ipc/                    dipc 驱动 IPC 通道
   drivers/                串口、PS/2 总线代理与键鼠、AHCI、帧缓冲、输入事件
-  lib/                    inflate（启动解压，也单独链成 0x200000 的 blob）
+  lib/                    inflate（启动解压，也单独链成 0x200000 的 blob）、string
 
 ktest/         启动自测框架与 t_*.c
-userland/      bin/ 用户程序、mod/ ring3 驱动、lib/ crt0 + ulib、ldso/
+userland/      bin/ 用户程序（测试只有 systest 一个）、mod/ ring3 驱动、lib/ crt0 + ulib、lib/tlib 测试套件与夹具、ldso/
 scripts/       bzimage.py（构建期回填/检查）、pack_img.py（造盘）、smoke_test.py（唯一测试入口）
-docs/          BUILD/ 构建运行、CODEBASE/ 代码导读、GAP_ANALYSIS*.md 差距与历史
+docs/          BUILD/ 构建运行、CODEBASE/ 代码导读、GAP_ANALYSIS*.md 差距与历史、image/ 图标
 ```
 
 ## 4. bzImage 构建链
@@ -85,7 +88,7 @@ setup.asm ──nasm──► setup.bin（回填 jmp 到 decompress_entry64）�
 | 用户地址空间窗口、VMA | `include/mm/vma.h`、`kernel/mm/vmm.c` |
 | syscall 编号与 ABI 结构 | `include/abi/lnxrm_syscalls.def`、`include/abi/lnxrm_abi.h` |
 | 信号、凭据、配额 | `include/abi/lnxrm_abi.h`、`include/sys/cred.h` |
-| 块缓存、挂载表 | `include/disk.h`、`kernel/fs/vfs.c` |
+| 块缓存、挂载表 | `include/fs/disk.h`、`kernel/fs/vfs.c` |
 | PS/2 键码与鼠标协议 | `include/abi/lnxrm_keys.h`、`include/abi/ps2-*.h` |
 
 ## 6. 阅读顺序

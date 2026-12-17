@@ -1,6 +1,20 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
-#include "fat32.h"
+#include <fs/fat32.h>
 
 /* tx_seq, the seqlock around open-transaction state
  * Readers outside fat_fs_lock ask the journal whether it holds the sector
@@ -64,16 +78,15 @@ static u32 jrn_super_crc(const struct jrn_super *s)
  * cached -- the invariant test_fat_region_is_never_cached guards it, and the
  * journal must not be the thing that breaks it.  Everything at or above
  * data_start_lba is a directory or file cluster and goes through the
- * write-back cache as it always did. */
+ * write-back cache. */
 static bool jrn_direct(struct fat_mount *m, u64 lba)
 { return lba < m->data_start_lba; }
 
-/* One home write, exactly the way the pre-journal driver performed it:
- * reserved-region sectors go direct (FAT#1 sectors mirrored into FAT#2),
- * data-region sectors go through the cache.  Shared by the live write path
- * when no transaction is open and by apply/replay when there is one, so a
- * committed record and a plain write can never disagree about *where* a
- * sector ends up. */
+/* One home write: reserved-region sectors go direct (FAT#1 sectors mirrored
+ * into FAT#2), data-region sectors go through the cache.  Shared by the live
+ * write path when no transaction is open and by apply/replay when there is
+ * one, so a committed record and a plain write can never disagree about
+ * *where* a sector ends up. */
 static int jrn_write_home(struct fat_mount *m, u64 lba, const void *data)
 {
     if (!jrn_direct(m, lba)) {
@@ -89,7 +102,7 @@ static int jrn_write_home(struct fat_mount *m, u64 lba, const void *data)
     }
     /* fsck.fat compares both tables and "FATs differ" alone makes it exit
      * nonzero, so a FAT#1 sector carries its twin along, exactly as
-     * fat_set_entry() did before the journal existed. */
+     * fat_set_entry() orders it. */
     if (lba >= m->reserved_sectors && lba < m->reserved_sectors + (u64)m->fatsz &&
         m->num_fats > 1) {
         if (blk_io_write(m->dev, lba + m->fatsz, 1, data)) {
@@ -166,8 +179,8 @@ void fat_journal_mount(struct fat_mount *m)
 
     /* The journal records whole sectors, so it only exists on a volume whose
      * sector is the sector size the rest of the driver is written against.
-     * A 4 KiB-sector image gets no journal and keeps working exactly as it
-     * did before -- an honest absence beats a wrong one. */
+     * A 4 KiB-sector image runs unjournaled -- an honest absence beats a
+     * wrong one. */
     if (m->bytes_per_sector != CACHE_SECTOR_SIZE) return;
     /* mkfs's boot(0)/FSInfo(1)/backup-boot(6)/backup-FSInfo(7) layout is what
      * leaves sector 8 as the first unused reserved sector.  Below 8 there is
@@ -270,8 +283,7 @@ int fat_journal_begin(struct fat_mount *m)
         m->tx_rec = kmalloc((size_t)cap * sizeof(struct jrn_rec));
         if (!m->tx_rec) {
             /* Degrade rather than fail the operation: an unjournaled write
-             * is the behaviour this driver had before the log existed, and
-             * it is still crash-*safe* in the cross-link sense (FAT claim
+             * is still crash-*safe* in the cross-link sense (FAT claim
              * before the dirent, exactly as fat_set_entry() orders it). */
             kprintf("[fat32] journal: no memory for %u records, running "
                     "unjournaled\n",

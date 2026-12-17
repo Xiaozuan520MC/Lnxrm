@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* ps2-bus.c -- ring0 half of the user-space PS/2 drivers.  The i8042 OBF
  * holds one byte, so ring0 keeps IRQ1/IRQ12 and ports 0x60/0x64 and hands
@@ -8,9 +22,9 @@
  * time may run a command/reply. */
 #include <sys/ps2.h>
 #include <sys/spinlock.h>
-#include <sys/apic.h>
+#include <apic.h>
 #include <sys/sched.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/dipc.h>
 #include <sys/klog.h>
 #include <abi/lnxrm_abi.h>

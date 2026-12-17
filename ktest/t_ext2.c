@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* ext2 on-disk behaviour via the driver's own entry points: each case forges
  * its own volume (kblk_forge_ext2(): 192 blocks, 192 inodes), mounts it with
@@ -8,7 +22,7 @@
 #include <sys/ktest.h>
 #include <console.h>
 #include <string.h>
-#include <ext2.h>
+#include <fs/ext2.h>
 #include "kblk.h"
 
 /* The volume the forge writes: 192 blocks, three groups of 64, 192 inodes of
@@ -922,7 +936,7 @@ static void test_ext2_rename(void)
 }
 
 /* ---- case 6: hard links ------------------------------------------------ *
- * M3's first half.  Two names, one inode: link() adds the name and steps
+ * Two names, one inode: link() adds the name and steps
  * i_links_count, unlink() drops the name and only frees the inode when the
  * count reaches zero -- the path e2fsck checks.  A directory is not a
  * linkable object, and a missing source or an existing destination must
@@ -976,7 +990,7 @@ static void test_ext2_hard_links(void)
 }
 
 /* ---- case 7: symlinks -------------------------------------------------- *
- * M3's second half.  Both on-disk shapes are written and read back: a
+ * Both on-disk shapes are written and read back: a
  * short target inside i_block[] (i_blocks == 0) and a 61-byte one in a
  * data block.  lookup() follows the last component, lookup_nofollow()
  * does not, and readlink reports the bytes without a terminator.  The path

@@ -1,11 +1,25 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* ext2 namespace and file layer: path resolution, directory-entry editing,
  * the twelve fs_ops callbacks, and the mount that validates a volume.
  * Mutating callbacks hold the global ext2_fs_lock and end in ext2_finish()
  * (persists the free-space counters); pure reads take no lock.  Directory
  * entry rec_len split/merge follows Linux ext2/dir.c so e2fsck accepts it. */
-#include <ext2.h>
+#include <fs/ext2.h>
 #include <sys/rtc.h> /* wall_clock(): the timestamps a fresh inode gets */
 
 spinlock_t ext2_fs_lock = SPINLOCK_INIT;
@@ -1137,7 +1151,7 @@ static void ext2_close_node(void *mnt, void *node)
 
 /* read door: a snapshot of an in-memory counter, no FS lock. Racing a
  * mutation can answer the pre- or post-operation count; either is a valid
- * answer for a free-space query that was never atomic anyway. */
+ * answer for a free-space query, which no caller may treat as atomic. */
 static u64 ext2_freespace(void *mnt)
 {
     struct ext2_mount *fs = mnt;
@@ -1507,7 +1521,7 @@ static int ext2_is_ancestor(struct ext2_mount *fs, u32 candidate, u32 dir,
     return LNXRM_EIO; /* the chain never reached the root */
 }
 
-/* ext2_rename(), in the order Linux runs it (fs/ext2/namei.c):
+/* ext2_rename(), in the order Linux runs it (kernel/fs/ext2/namei.c):
  *   1. reject a move of a directory into itself,
  *   2. either retarget the destination record at the source (replacement)
  *      or add the source under the new name,

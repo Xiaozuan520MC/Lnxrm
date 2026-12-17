@@ -1,15 +1,29 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* FAT32 directory layer: 8.3/LFN name handling, directory scanning,
  * path resolution and readdir (fat_dir_iter / getdent). */
-#include "fat32.h"
+#include <fs/fat32.h>
 
 void fat_short_to_name(const u8 *sn, u8 ntres, char out[13])
 {
     /* The NT bits -- not a fixed case -- decide each half: "README  MD " with
-     * LOWER_EXT is "README.md", "BIN" with LOWER_BASE is "bin".  Old code
-     * lowercased unconditionally and threw the bits away, so every file that
-     * had no long-name record came out in lower case. */
+     * LOWER_EXT is "README.md", "BIN" with LOWER_BASE is "bin".  Lowercasing
+     * unconditionally would throw the bits away and render every file that
+     * has no long-name record in lower case. */
     bool lower_base = (ntres & FAT_NTRES_LOWER_BASE) != 0;
     bool lower_ext = (ntres & FAT_NTRES_LOWER_EXT) != 0;
     /* A stored first byte of 0x05 carries a literal 0xE5 (spec's 0x05
@@ -49,9 +63,9 @@ bool fat_name_eq_short(const char *want, const struct fat_dirent *e)
  * fn returns nonzero to stop. ctx passed through. */
 #define LFN_SEQ_MAX 20 /* FAT caps a long name at 20 * 13 = 260 chars */
 struct lfn_state {
-    /* 261 = 260 name bytes (20 full pieces) + the terminator. The
-     * old 256 made the last piece of a full run unwritable, so names in
-     * [257, 260] silently fell back to the 8.3 alias. */
+    /* 261 = 260 name bytes (20 full pieces) + the terminator.  256 would
+     * leave the last piece of a full run unwritable, so names in
+     * [257, 260] would silently fall back to the 8.3 alias. */
     char longname[261];
     int total;    /* seq of the marked record == number of pieces */
     int expect;   /* seq number the next unmarked record must carry */
@@ -75,12 +89,11 @@ static void lfn_reset(struct lfn_state *lf)
 /* Directory cursor handed back in the getdent cookie:
  * (cluster << 32) | offset of the *next* record to examine.  DIRIT_START =
  * from the beginning of the directory, DIRIT_END = the listing has ended.
- * The old cookie was a sequential index and made every getdent rescan the
- * directory from its first cluster -- O(n²) device traffic per ls. */
+ * Resuming from the recorded offset keeps every getdent call off the
+ * directory's first cluster, so a listing stays linear in its size -- a
+ * sequential index per call would be O(n²) device traffic per ls. */
 /* The state one directory scan carries: the buffer it reads into, the
- * long-name assembly in progress, and where the results go.  Keeping them
- * together is what lets the per-cluster walk be its own function instead
- * of a fourth loop nested inside the scan. */
+ * long-name assembly in progress, and where the results go. */
 struct dir_scan {
     struct fat_mount *m;
     u8 *buf;

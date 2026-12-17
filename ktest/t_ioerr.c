@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* a block device that says "no" must be believed: FAT32's sector helpers must
  * propagate the failure, not swallow it.  blk_inject_io() arms one (dev, lba)
@@ -7,8 +21,8 @@
  * sector byte-identical (blk_io_read()); *_impl entries, always disarm. */
 #include <sys/ktest.h>
 #include <console.h>
-#include <disk.h>
-#include <fat32.h>
+#include <fs/disk.h>
+#include <fs/fat32.h>
 
 static struct fat_mount *mnt_or_skip(const char *who)
 {

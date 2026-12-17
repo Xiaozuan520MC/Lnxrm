@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* MM self-tests: the buddy allocator, the kernel heap and the page tables.
  *
@@ -10,7 +24,7 @@
 #include <console.h>
 #include <mm/mm.h>
 
-void vmm_heap_region(u64 *phys, u64 *size); /* mm/vmm.c, not in mm.h */
+void vmm_heap_region(u64 *phys, u64 *size); /* kernel/mm/vmm.c, not in mm.h */
 
 /* Raw leaf entry (4 KiB PTE or 2 MiB PDE) for `va` under page-table root
  * `root`.  Used where the flags matter and vmm_translate_in() only reports
@@ -361,7 +375,7 @@ static void test_pmm_random_churn(void)
     K_EXPECT(nalloc > 500); /* the stream actually churned */
 }
 
-/* W^X (GAP 3.4): no page of the kernel image may be writable AND
+/* W^X: no page of the kernel image may be writable AND
  * executable through either alias.  entry64.S maps the image as 2 MiB
  * P|W pages with no NX; vmm_init() splits those slots and lays the
  * per-segment policy down (text R-X, .rodata R--, the rest RW-).  This is

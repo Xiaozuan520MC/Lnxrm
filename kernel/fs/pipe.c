@@ -1,6 +1,20 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
-/* pipe(47): data structure + wait queue (PP3).  See include/sys/pipe.h for
+/* pipe(47): data structure + wait queue.  See include/sys/pipe.h for
  * the shape, the wake discipline and why task->wait_next is safe to share
  * with input_event's list.  Everything here is one lock wide: `p->lock`
  * covers the ring, the two end counters and both queues, so "the condition
@@ -323,7 +337,7 @@ long sys_pipe(int *ufds)
      * and EMFILE is the honest answer rather than a half-installed pair. */
     int a = -1, b = -1;
     for (int i = 0; i < NR_FDS; i++) {
-        if (current->fds[i]) continue;
+        if (current->files->fds[i]) continue;
         if (a < 0)
             a = i;
         else {
@@ -347,15 +361,15 @@ long sys_pipe(int *ufds)
         return LNXRM_ENOMEM;
     }
 
-    current->fds[a] = rd;
-    current->fds[b] = wr;
+    current->files->fds[a] = rd;
+    current->files->fds[b] = wr;
     int out[2] = {a, b};
     if (copy_to_user(ufds, out, sizeof(out)) < 0) {
         /* Defensive: the range was validated above and nothing unmaps it
          * inside one syscall, but a half-installed pair must never survive
          * a failed copy -- unwind both ends exactly as close() would. */
-        current->fds[a] = NULL;
-        current->fds[b] = NULL;
+        current->files->fds[a] = NULL;
+        current->files->fds[b] = NULL;
         vfs_close_file(rd);
         vfs_close_file(wr);
         return LNXRM_EFAULT;

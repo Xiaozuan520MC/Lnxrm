@@ -25,6 +25,7 @@
 - **#PF 的 `err` 逐位认。** demand 先按 VMA prot 拒绝再补帧；`stack_grow` 拒取指位；`cow_fault` 只认写位。
 - **mmap 窗、brk 上限、栈、守护区两两不相交。** `STACK_GROW_WINDOW == STACK_GUARD` 有静态断言；守护区永不映射。
 - **`kmalloc` 返回 `NULL` 必须检查。** 只有启动期不可恢复路径能用 `kmalloc_or_panic`。
+- **回收只碰"已经没人引用"的内存。** 堆页要求整页 chunk 全在空闲链上（`kheap_trim`）；文件页要求 `pmm_refcount(pa) == 1`（只剩缓存自己）。缺页失败时先 `mm_reclaim()` 重试一次，仍失败才 OOM。
 - **OOM killer 只在用户缺页取不到帧时触发。** 能回答 `ENOMEM`/`NULL` 的失败照旧回答；一次短缺只杀一个。
 
 ## 10.4 进程、调度与信号
@@ -32,6 +33,13 @@
 - **父链接是 `(pid, generation)`，不是指针。** 槽位复用后不能认错人。
 - **`fork`/`execve` 失败必须回滚。** 地址空间、fd、配额都要恢复到进入前。
 - **`exec_commit` 先发布新 PML4，再销毁旧地址空间。**
+- **共享资源只由最后一个 `*_put` 销毁。** `sys_exit` 只递减 kernel/mm/files/fs/sig 的引用，销毁在 reap 或无主 corpse 回收；线程组死一个线程不等于拆地址空间。
+- **`execve` 在共享地址空间上必须拒绝。** `mm->refcnt > 1` 返回 `EAGAIN`——换根会踩掉兄弟线程正在跑的地址空间。
+- **同步故障精确投递，异步信号交给组。** 同步用 `send_signal(current, sig)`；`kill` 走 `send_signal_group`，全组屏蔽时挂 `sighand->pending`，由 `do_signal_check` 原子领取。
+- **futex 等待节点属于 task，退出先摘。** `sys_exit` 先 `futex_cleanup` 再放槽位；唤醒在桶锁外做。
+- **futex 等待必须把 `sleep_until` 置 `~0ULL`（无期限）。** 否则 `sched_tick` 的 `jiffies >= sleep_until` 每个 tick 假唤醒全部等待者：WAKE(1) 退化成广播，REQUEUE 变成与定时器赛跑。盯着：`futex_wait` 与 pipe/input 用同一个"永不"值。
+- **`cpu_id == -1` 是"已离开 CPU"的唯一凭据，由切入侧 `switch_finish()` 发布。** `switch_to` 在 `swtch` 前只写 `switch_prev`；释放内核栈（`kstack_free_off_cpu`）与无主 corpse 回收都必须等 `cpu_id == -1`——提前清会让回收方释放仍在 `swtch`/`sys_exit` 里使用的栈（实测 #DF，rsp 落在已回收栈上）。
+- **CLEARTID 先清零再唤醒。** `sys_exit` 清零 `clear_child_tid` 后调 `futex_wake_word()`；等待者若在这之前重读就会拿到 `EAGAIN`，之后才睡就会被这次唤醒接住，两条路都不漏。
 - **运行队列尾插 FIFO/RR。** `enqueue_on` 追尾、`pick_next` 取头且在 `runq_lock` 内；重排 current 走 `runqueue_add_local()`。
 - **`sched_wake_task` 不得持 `runq_lock` 调 `runqueue_add`。** 唤醒一律锁外。
 - **信号只在 iretq 前的 ring-3 守卫处投递，一次一帧。** `current->tf` 只发布 ring-3 帧；restorer 页是唯一 `exec=true` 的用户页。

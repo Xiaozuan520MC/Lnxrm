@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 #pragma once
 
@@ -65,19 +79,55 @@ enum lnxrm_syscall_number {
 };
 
 #define LNXRM_SYSCALL_FIRST 0
-#define LNXRM_SYSCALL_LAST  47
+#define LNXRM_SYSCALL_LAST  49
 
-/* arch_prctl(56) codes -- S3.4 TLS.  Values are Linux's own
+/* clone(48) flags -- the Linux bit values, so a ported program's constants
+ * keep their meaning.  The kernel accepts exactly what it implements (see
+ * sys_clone): a shared address space (CLONE_VM), a shared descriptor table
+ * (CLONE_FILES), a shared cwd (CLONE_FS), a thread in the caller's group
+ * (CLONE_THREAD, which requires VM and SIGHAND as it does on Linux), the
+ * child's TLS base (CLONE_SETTLS) and the two tid-reporting forms.  Anything
+ * else is EINVAL rather than silently ignored: a caller that asked for
+ * namespace separation must not be handed a thread instead. */
+#define LNXRM_CLONE_VM            0x00000100u
+#define LNXRM_CLONE_FS            0x00000200u
+#define LNXRM_CLONE_FILES         0x00000400u
+#define LNXRM_CLONE_SIGHAND       0x00000800u
+#define LNXRM_CLONE_THREAD        0x00010000u
+#define LNXRM_CLONE_SETTLS        0x00080000u
+#define LNXRM_CLONE_PARENT_SETTID 0x00100000u
+#define LNXRM_CLONE_CHILD_CLEARTID 0x00200000u
+#define LNXRM_CLONE_CHILD_SETTID  0x01000000u
+
+/* futex(49) operations.  WAIT/WAKE are what a pthread_mutex needs;
+ * REQUEUE/CMP_REQUEUE are what a condition variable's broadcast needs -- move
+ * sleepers onto another word instead of waking them into a stampede.  The
+ * values are Linux's own so a ported program's constants keep their meaning.
+ * FUTEX_PRIVATE_FLAG is accepted and ignored -- every wait is keyed on
+ * (mm, address), which already makes two processes' words distinct and two
+ * THREADS' words the same.
+ *
+ * Argument shape is Linux's too, including the historical oddity that
+ * REQUEUE's second count rides in the `timeout` slot:
+ *   REQUEUE(uaddr, nr_wake, nr_requeue, uaddr2)
+ *   CMP_REQUEUE(uaddr, nr_wake, nr_requeue, uaddr2, expected) */
+#define LNXRM_FUTEX_WAIT          0u
+#define LNXRM_FUTEX_WAKE          1u
+#define LNXRM_FUTEX_REQUEUE       3u
+#define LNXRM_FUTEX_CMP_REQUEUE   4u
+#define LNXRM_FUTEX_PRIVATE_FLAG  128u
+#define LNXRM_FUTEX_CMD_MASK      0x7fu
+
+/* arch_prctl(56) codes -- the two TLS bases.  Values are Linux's own
  * (arch/x86/include/uapi/asm/prctl.h) so a ported test can compare them
  * literally, the same convention the errno numbers follow.
  *
- * The two halves are independent mechanisms and it is worth saying why
- * they both live behind one call:
+ * The two halves are independent mechanisms behind one call:
  *   FS  is the System V thread pointer -- a compiler lowering `__thread`
  *       emits `%fs:offset` -- and nothing in ring 0 dereferences it, so
  *       setting it is a plain write to IA32_FS_BASE.
  *   GS  is the register SWAPGS exchanges with IA32_KERNEL_GS_BASE at every
- *       ring-3 boundary (S3.4).  While ring 0 runs IA32_GS_BASE is the
+ *       ring-3 boundary.  While ring 0 runs IA32_GS_BASE is the
  *       kernel's per-CPU block, so an ARCH_SET_GS writes the SHADOW, which
  *       is the cell SWAPGS will hand ring 3 -- see h_arch_prctl(). */
 #define LNXRM_ARCH_SET_GS 0x1001
@@ -131,25 +181,17 @@ enum lnxrm_syscall_number {
 /* Auxiliary vector keys -- the (type, value) pairs execve parks on the new
  * stack after envp, which is how a program learns things its own ELF header
  * cannot tell it: where the loader put the program headers and what the
- * page size is.  A static program reads none of them; a dynamically linked
- * one cannot start without AT_PHDR/AT_PHENT/AT_PHNUM (its own header table)
- * and AT_ENTRY (where to jump).  The kernel publishes exactly those four
- * plus AT_PAGESZ and AT_BASE, terminated by AT_NULL -- nothing is written
- * to the stack that nothing reads.
+ * page size is.  AT_PHDR/AT_PHENT/AT_PHNUM carry its own header table,
+ * AT_ENTRY where to jump, plus AT_PAGESZ and AT_BASE, terminated by
+ * AT_NULL -- nothing is written to the stack that nothing reads.
  *
- * AT_BASE is the interpreter's load bias: the one number here a program
- * cannot work out for itself, because the kernel is what chose where the
- * interpreter landed (elf_place in kernel/sched/elf.c).  It is 0 when
- * there is no interpreter -- a static image, or one whose interpreter is
- * linked at absolute addresses -- which is also the honest answer for "the
- * bias is zero", so a consumer never has to test whether the key exists.
- * (The same reasoning keeps AT_EXECFN, the execve path string, out of the
- * vector.)
+ * AT_BASE is the interpreter's load bias, the one number a program cannot
+ * work out for itself because the kernel chose where the interpreter landed
+ * (elf_place in kernel/sched/elf.c).  It is 0 when there is no interpreter,
+ * which is also the honest answer for "the bias is zero", so a consumer
+ * never has to test whether the key exists.
  *
- * Values follow Linux's AT_* numbering because the pairing is the only
- * thing that matters here and matching it keeps every existing reference
- * honest -- this ABI is not Linux-compatible at the binary level and these
- * are conventions, not a claim of compatibility. */
+ * Values follow Linux's AT_* numbering. */
 #define LNXRM_AT_NULL  0  /* terminator: no value follows */
 #define LNXRM_AT_PHDR  3  /* virtual address of the program header table */
 #define LNXRM_AT_PHENT 4  /* size of one program header entry */
@@ -174,7 +216,7 @@ enum lnxrm_syscall_number {
 #define LNXRM_O_CREAT 0100
 #define LNXRM_O_EXCL  0200
 
-/* dipc_recv(54) / dipc_send(55) flags (S1).  LNXRM_DIPC_NONBLOCK is the
+/* dipc_recv(54) / dipc_send(55) flags.  LNXRM_DIPC_NONBLOCK is the
  * one bit dipc_recv understands: an empty channel answers -EAGAIN instead
  * of parking the caller.  dipc_open takes no flags at all (anything but 0
  * is EINVAL) and dipc_send takes none either -- a sink has no ordering

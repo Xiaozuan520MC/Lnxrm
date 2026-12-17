@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* What a FAT32 write or truncate must leave on disk, driven through the
  * impl entry points like t_ioerr.c but without fault injection: the
@@ -18,8 +32,8 @@
  * failed run cannot poison the image for the cases behind it. */
 #include <sys/ktest.h>
 #include <console.h>
-#include <disk.h>
-#include <fat32.h>
+#include <fs/disk.h>
+#include <fs/fat32.h>
 #include <mm/mm.h>
 #include <string.h>
 #include "kblk.h"
@@ -660,9 +674,9 @@ static void test_getdent_cursor_walks_once(void)
 }
 
 /* resolve must zero the answer and move the whole component into it.
- * A 55-character name is exactly r->name's capacity minus one -- the old
- * strncpy left byte 55 holding caller-stack data.  The struct is poisoned
- * before the call so any surviving byte says out loud it was never ours. */
+ * A 55-character name is exactly r->name's capacity minus one, so the last
+ * byte has to be the terminator.  The struct is poisoned before the call so
+ * any surviving byte says out loud it was never ours. */
 static void test_resolve_poisoned_name_terminates(void)
 {
     struct fat_mount *m = mnt_or_skip("r34");

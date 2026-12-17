@@ -1,27 +1,41 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Self-test runner: walks the linker-collected `.ktest` section, runs the
  * cases registered for the requested stage and reports a verdict.
  *
  * The counters and the note functions behind console.h's ASSERT()/WARN()/
- * BUG_ON() live in kernel/core/selftest.c -- production code asserts too, so
+ * BUG_ON() live in kernel/kassert.c -- production code asserts too, so
  * they must survive `make KTEST=0`.  This file is the optional half: the
  * harness (runner, checks, verdict), compiled only when ktest/ is. */
 #include <sys/ktest.h>
 #include <console.h>
 #include <boot.h>
-#include <disk.h>       /* blk_cache_purge: the seed's refusal path */
-#include <fat32.h>      /* fat_mount/fat_priv: what the seed supplies */
+#include <fs/disk.h>       /* blk_cache_purge: the seed's refusal path */
+#include <fs/fat32.h>      /* fat_mount/fat_priv: what the seed supplies */
 #include "kblk.h"       /* kblk_forge_fat32_volume */
 
-/* Declared by arch/kernel.ld around KEEP(*(.ktest)). */
+/* Declared by arch/x86_64/boot/kernel.ld around KEEP(*(.ktest)). */
 extern const struct ktest_case __ktest_start[], __ktest_end[];
 
 static const char *const stage_name[KTEST_STAGE_MAX] = {"early", "mm", "late"};
 
 /* Harness-private state.  The pieces the note functions touch
  * (selftest_case_failed, selftest_bug_seen) live beside the counters in
- * kernel/core/selftest.c so they exist in every build. */
+ * kernel/kassert.c so they exist in every build. */
 static struct {
     bool parsed;
     bool enabled;
@@ -52,7 +66,7 @@ static void ktest_parse_cmdline(void)
     kt.continue_on_fail = cmdline_has("ktest=continue");
 }
 
-/* The ASSERT/WARN/BUG_ON note functions moved to kernel/core/selftest.c: they
+/* The ASSERT/WARN/BUG_ON note functions moved to kernel/kassert.c: they
  * are production infrastructure and must link even in a `make KTEST=0`
  * build.  Everything below is the harness proper. */
 

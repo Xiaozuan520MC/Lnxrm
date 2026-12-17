@@ -1,8 +1,22 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* FAT32 namespace layer: create / mkdir / rmdir / unlink, including the
  * parent-directory split and the free-dirent claim helper. */
-#include "fat32.h"
+#include <fs/fat32.h>
 
 /* Split "parent/name" for a create, resolve the parent directory cluster
  * and reject the name if it is already taken.
@@ -82,8 +96,8 @@ static int dirent_fill(struct fat_mount *m, u64 lba, u32 doff, const char *name,
     memset(e, 0, DIRENT_SIZE);
     name_to_short(name, e->name);
     /* Case for the alias we just wrote: without it a file created
-     * as "st_f" would come back as "ST_F" now that the reader
-     * honours the bits instead of lowercasing everything. */
+     * as "st_f" would come back as "ST_F", because the reader
+     * honours the bits rather than lowercasing everything. */
     e->ntres = fat_short_ntres(name);
     e->attr = attr;
     e->crttime = 0x6000;
@@ -204,10 +218,10 @@ struct dirent_loc {
 };
 
 /* Read-modify-write a single 32-byte directory record.
- * every step is checked and reported as LNXRM_EIO this is the
- * exact shape of the defect (ignore the read, then commit the buffer),
- * so a failure here must stop the caller rather than publish the sector's
- * uninitialised twin. */
+ * Every step is checked and reported as LNXRM_EIO: a failure here must stop
+ * the caller rather than publish the sector's uninitialised twin (an ignored
+ * read followed by a commit of the buffer is the exact shape of that
+ * defect). */
 static int dirent_write(struct fat_mount *m, struct dirent_pos p, const struct fat_dirent *de)
 {
     u8 buf[512];
@@ -374,9 +388,9 @@ int fat_create_impl(void *mnt, const char *path)
 
     rc = parent_entry_add(m, pd.cluster, pd.name, ATTR_ARCHIVE, 0);
     if (rc) {
-        /* said out loud which of the two it was: "no slot" is the caller's
-         * fault, an I/O error is the disk's, and hiding the difference is
-         * what made this return success over a write that never happened */
+        /* Say out loud which of the two it was: "no slot" is the caller's
+         * fault, an I/O error is the disk's, and hiding the difference would
+         * report success over a write that never happened. */
         kprintf("[fat32] create '%s': %s\n", pd.name,
                 rc == LNXRM_EIO ? "I/O error, no entry written" : "no free dirent slot");
         return rc;
@@ -533,9 +547,9 @@ int fat_unlink_impl(void *mnt, const char *path)
     /* Start a transaction for atomic updates */
 
     /* Remove the directory entry FIRST, then free the cluster chain.
-     * Reversing the order meant a failed dirent lookup left the chain
-     * already freed while the dirent still pointed at it -> cross-linked
-     * clusters shared by two files. */
+     * Reversing the order would free the chain before the dirent is gone: a
+     * failed dirent lookup would then leave the chain freed while the dirent
+     * still points at it -> cross-linked clusters shared by two files. */
     rc = free_dirent_record(m, &loc);
     if (rc) return rc; /* entry (partly) there, chain untouched */
 

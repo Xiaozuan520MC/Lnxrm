@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* ld.so -- this system's dynamic linker.  The kernel maps a PT_INTERP image
  * beside the program and jumps here; this file reads the program's PT_DYNAMIC,
@@ -1441,9 +1455,9 @@ static void init_group(struct object *root)
 
 /* The whole load, separated from the setjmp frame on purpose: the body is
  * large and spills dozens of locals, and keeping all of that beside the
- * saved register set made the setjmp wrapper hard to reason about (the
- * earlier slow path even handed back a stale handle).  A plain function
- * boundary keeps the wrapper small and the transaction state explicit.
+ * saved register set would make the setjmp wrapper hard to reason about.
+ * A plain function boundary keeps the wrapper small and the transaction
+ * state explicit.
  *
  * Returns the handle, or NULL when it took the "already loaded" path
  * (root_out stays NULL; no initializers have to run). */

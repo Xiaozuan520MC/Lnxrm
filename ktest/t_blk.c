@@ -1,11 +1,22 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
-/* the block registry is what diskinfo enumerates, and two things about
- * it were wrong.  Parsed partitions never entered it at all, so a disk with
- * a perfectly good partition table showed exactly one device and none of its
- * contents; and once the fixed table filled, a newcomer was accepted by the
- * log and dropped by the table -- the count stopped, but the "first device"
- * pointer was still moved, so two views of the registry disagreed.
+/* the block registry is what diskinfo enumerates: a parsed partition has to
+ * enter it, and a full table has to refuse a newcomer without disturbing
+ * what it already holds.
  *
  * The shipped disk image is a superfloppy (mkfs.vfat writes no MBR), so the
  * partition path never runs at boot: this case forges a partition table the
@@ -14,7 +25,7 @@
  * registers survives into diskinfo. */
 #include <sys/ktest.h>
 #include <sys/vfs.h>
-#include <disk.h>
+#include <fs/disk.h>
 #include <mm/mm.h>
 #include <string.h>
 #include "kblk.h" /* put_entry: the partition entry forged below */
@@ -75,10 +86,7 @@ static void test_partition_devices_reach_the_registry(void)
 }
 
 /* The full table is a refusal, not a partial accept: the count and the last
- * entry are exactly as they were, and the newcomer is reported.  (What used
- * to happen was worse than a silent drop -- the array refused the device
- * while a second "first device" pointer still took it, so callers saw two
- * different answers about what the system held.) */
+ * entry are exactly as they were, and the newcomer is reported. */
 static void test_a_full_registry_refuses_without_side_effects(void)
 {
     static struct blkdev fake[BLK_MAX + 1];
@@ -106,12 +114,11 @@ static void test_a_full_registry_refuses_without_side_effects(void)
 }
 
 /* per-device I/O lock + FIFO request queue. Two structural facts get
- * pinned here: the lock belongs to EACH device (a single global would put
- * every disk back in one line -- that is what ide_lock/ahci_lock were), and
- * requests execute in arrival order -- a write parked on the queue runs
- * before a read issued after it, so that read sees the written bytes.  The
- * parked node is also where a failure lands: its own status, never the
- * queue's. */
+ * pinned here: the lock belongs to EACH device (a single global would
+ * serialize every disk), and requests execute in arrival order -- a write
+ * parked on the queue runs before a read issued after it, so that read
+ * sees the written bytes.  The parked node is also where a failure lands:
+ * its own status, never the queue's. */
 static void test_block_queue_is_fifo_per_device(void)
 {
     struct kblk *k = kblk_make("kblkfifo", 64, 64);

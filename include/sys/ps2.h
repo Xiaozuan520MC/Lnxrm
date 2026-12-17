@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* PS/2 bus broker: the only ring0 part of the keyboard/mouse stack.  Roles
  * are LNXRM_PS2_KBD (0) / LNXRM_PS2_MOUSE (1), at most one owner each; only
@@ -17,7 +31,7 @@ struct task;
 /* Release every role owned by a task that is exiting (sys_exit). */
 void ps2_task_exit(struct task *t);
 
-/* ---- syscall bodies (kernel/core/syscall.c only unpacks registers) ---- */
+/* ---- syscall bodies (kernel/syscall.c only unpacks registers) ---- */
 long sys_ps2_claim(u64 role);
 long sys_ps2_release(u64 role);
 long sys_ps2_cmd(u64 role, u64 val);

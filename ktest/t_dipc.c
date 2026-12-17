@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* dipc_open/recv/send -- driver IPC channels (kernel/ipc/dipc.c), driven
  * through the same kernel entry points /dev/dipc-kbd and /dev/dipc-mouse use.
@@ -65,7 +79,7 @@ static void pages_done(void)
  * asking. */
 static void *uat(u64 va)
 {
-    u64 pa = vmm_translate_in(current->pml4, va);
+    u64 pa = vmm_translate_in(current->mm->pml4, va);
     K_EXPECT(pa != 0);
     return pa ? (void *)PHYS_TO_VIRT(pa) : NULL;
 }
@@ -93,7 +107,7 @@ static long d_open(u64 va, u64 flags)
      * NOT go through uat(): that helper asserts "mapped", and d_open is
      * handed 0xdeadbeef on purpose.  Translate once and refuse with EFAULT,
      * exactly as the kernel-side copy would. */
-    u64 pa = vmm_translate_in(current->pml4, va);
+    u64 pa = vmm_translate_in(current->mm->pml4, va);
     if (!pa) return LNXRM_EFAULT;
     const char *p = (const char *)PHYS_TO_VIRT(pa);
     char name[64];
@@ -121,7 +135,7 @@ static long t_sink(const u8 *buf, u32 len)
 /* ================= the gate and the refusals ================= */
 static void test_dipc_gate(void)
 {
-    K_EXPECT(current->vmas == NULL);
+    K_EXPECT(current->mm->vmas == NULL);
     u32 live0 = dipc_live_objects();
 
     if (!upage(&name_va)) return;
@@ -181,17 +195,24 @@ static void test_dipc_gate(void)
     K_EXPECT_EQ(sys_dipc_send(NR_FDS, (void *)buf_va, 4, 0), LNXRM_EBADF);
 
     pages_done();
-    K_EXPECT(current->vmas == NULL);
+    K_EXPECT(current->mm->vmas == NULL);
 }
 KTEST("dipc", KTEST_LATE, test_dipc_gate);
 
 /* ================= name, file, frame: the whole lifetime ================= */
 static void test_dipc_lifecycle(void)
 {
-    K_EXPECT(current->vmas == NULL);
+    K_EXPECT(current->mm->vmas == NULL);
     u64 fp0 = filepage_resident();
-    u64 pages0 = vmm_count_user_pages(current->pml4);
+    u64 pages0 = vmm_count_user_pages(current->mm->pml4);
     u64 free0 = pmm_free_bytes();
+    /* The kernel heap carves each fresh bin straight out of the buddy and
+     * keeps that page for good (kfree only returns chunks to its free list).
+     * One of the allocations below lands in a bin nobody has used yet, so the
+     * frame tally has to count the heap's cached bytes as "still ours" --
+     * otherwise the refill reads as a leaked page. */
+    u64 cached0 = kheap_cached_bytes();
+    u64 used0 = kheap_used_bytes();
     u32 live0 = dipc_live_objects();
 
     if (!upage(&name_va)) return;
@@ -230,7 +251,7 @@ static void test_dipc_lifecycle(void)
     long m1 = -1, m2 = -1;
     if (fd1 >= 0 && fd2 >= 0) {
         K_EXPECT(fd1 != fd2);
-        K_EXPECT(current->fds[fd1] == current->fds[fd2]);
+        K_EXPECT(current->files->fds[fd1] == current->files->fds[fd2]);
 
         m1 = syscall_probe6(SYS_mmap, 0, PAGE_SIZE, LNXRM_PROT_READ | LNXRM_PROT_WRITE,
                             LNXRM_MAP_SHARED, (u64)fd1, 0);
@@ -245,8 +266,8 @@ static void test_dipc_lifecycle(void)
         K_EXPECT(pa1 != 0);
         K_EXPECT_EQ(pa2, pa1);                                    /* ONE frame */
         K_EXPECT_EQ(filepage_resident(), fp0 + 1);                /* one entry */
-        K_EXPECT(vmm_user_pte(current->pml4, (u64)m1) & PG_W);     /* shared */
-        K_EXPECT(!(vmm_user_pte(current->pml4, (u64)m1) & PG_COW)); /* not COW */
+        K_EXPECT(vmm_user_pte(current->mm->pml4, (u64)m1) & PG_W);     /* shared */
+        K_EXPECT(!(vmm_user_pte(current->mm->pml4, (u64)m1) & PG_COW)); /* not COW */
     }
 
     /* ---- teardown on every path, in one place ---- */
@@ -268,19 +289,23 @@ static void test_dipc_lifecycle(void)
 
     pages_done();
     K_EXPECT_EQ(filepage_resident(), fp0);
-    K_EXPECT(current->vmas == NULL);
-    K_EXPECT_EQ(vmm_count_user_pages(current->pml4), pages0);
-    K_EXPECT_EQ(current->mem_pages, pages0);
-    K_EXPECT_EQ(pmm_free_bytes(), free0);
+    K_EXPECT(current->mm->vmas == NULL);
+    K_EXPECT_EQ(vmm_count_user_pages(current->mm->pml4), pages0);
+    K_EXPECT_EQ(current->mm->mem_pages, pages0);
+    /* Every frame the case took is back in the buddy or still cached by the
+     * heap in one piece, and no chunk stayed allocated: together the two
+     * checks say "nothing was lost", not merely "nothing was unmapped". */
+    K_EXPECT_EQ(kheap_used_bytes(), used0);
+    K_EXPECT_EQ(pmm_free_bytes() + kheap_cached_bytes(), free0 + cached0);
 }
 KTEST("dipc", KTEST_LATE, test_dipc_lifecycle);
 
 /* ================= bytes in, bytes out, bytes refused ================= */
 static void test_dipc_data(void)
 {
-    K_EXPECT(current->vmas == NULL);
+    K_EXPECT(current->mm->vmas == NULL);
     u64 fp0 = filepage_resident();
-    u64 pages0 = vmm_count_user_pages(current->pml4);
+    u64 pages0 = vmm_count_user_pages(current->mm->pml4);
     u64 free0 = pmm_free_bytes();
     u32 live0 = dipc_live_objects();
 
@@ -418,9 +443,9 @@ static void test_dipc_data(void)
 
     pages_done();
     K_EXPECT_EQ(filepage_resident(), fp0);
-    K_EXPECT(current->vmas == NULL);
-    K_EXPECT_EQ(vmm_count_user_pages(current->pml4), pages0);
-    K_EXPECT_EQ(current->mem_pages, pages0);
+    K_EXPECT(current->mm->vmas == NULL);
+    K_EXPECT_EQ(vmm_count_user_pages(current->mm->pml4), pages0);
+    K_EXPECT_EQ(current->mm->mem_pages, pages0);
     K_EXPECT_EQ(pmm_free_bytes(), free0);
 }
 KTEST("dipc", KTEST_LATE, test_dipc_data);
@@ -432,7 +457,7 @@ KTEST("dipc", KTEST_LATE, test_dipc_data);
  * that would let it out are exactly these operations, driven directly. */
 static void test_dipc_waiters(void)
 {
-    K_EXPECT(current->vmas == NULL);
+    K_EXPECT(current->mm->vmas == NULL);
     u32 live0 = dipc_live_objects();
 
     K_EXPECT_EQ(dipc_create("dipc_wq", NULL), 0);

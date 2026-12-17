@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Process management: pid allocation, fork/execve/exit/waitpid, the user
  * memory access helpers and /bin/init spawning. */
@@ -10,7 +24,7 @@
 #include <mm/mm.h>
 #include <mm/pagefault.h>
 #include <elf.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 #include <sys/ps2.h>
 #include <sys/spinlock.h>
 
@@ -52,10 +66,9 @@ u32 next_pid(void)
  * itself.
        *
  * Nothing else changes: the fixers keep every rule (VMA prot, quota, the
- * stack guard, the RSP window), so a pointer they still refuse fails the
- * gate exactly as it did before -- a kernel address, a non-canonical one,
- * a hole in the window and a read-only page under a write all still say
- * no.  err is the real not-present code (bit 1 set for a write) so
+ * stack guard, the RSP window), so a kernel address, a non-canonical one,
+ * a hole in the window and a read-only page under a write all still fail
+ * the gate.  err is the real not-present code (bit 1 set for a write) so
  * demand_page asks the VMA for the right permission; cs marks it CPL3 and
  * ussp stays 0, which is outside user space, so stack_grow's RSP window
  * is skipped -- this pointer was NAMED by the caller, not arrived at by a
@@ -76,7 +89,7 @@ bool user_ptr_ok(u64 p, u64 n)
     u64 lo = p & ~4095ULL;
     u64 hi = (p + n - 1) & ~4095ULL;
     for (u64 pg = lo; pg <= hi; pg += 4096)
-        if (!vmm_translate_in(current->pml4, pg) && !user_page_in(pg, false))
+        if (!vmm_translate_in(current->mm->pml4, pg) && !user_page_in(pg, false))
             return false;
     return true;
 }
@@ -89,9 +102,9 @@ bool user_ptr_writable(u64 p, u64 n)
     for (u64 pg = lo; pg <= hi; pg += 4096) {
         /* a not-present page is materialized first (see user_page_in) --
          * then, and only then, is it worth asking whether it is writable */
-        if (!vmm_translate_in(current->pml4, pg) && !user_page_in(pg, true))
+        if (!vmm_translate_in(current->mm->pml4, pg) && !user_page_in(pg, true))
             return false;
-        /* T-COW: after fork every writable page is read-only ON BOTH SIDES
+        /* After fork every writable page is read-only ON BOTH SIDES
          * (PG_W clear, PG_COW set), so the writability check below would
          * reject a perfectly legitimate store into this task's own memory.
          * Resolve the copy first -- page_cow_break is a no-op for a page
@@ -100,7 +113,7 @@ bool user_ptr_writable(u64 p, u64 n)
          * already funnels through (copy_to_user, the signal frame push in
          * signal.c, the vfs writes): no caller has to remember COW. */
         if (!page_cow_break(current, pg)) return false;
-        if (!vmm_writable_in(current->pml4, pg)) return false;
+        if (!vmm_writable_in(current->mm->pml4, pg)) return false;
     }
     return true;
 }
@@ -113,13 +126,14 @@ int sys_fork(void)
     struct task *ch = task_alloc_slot();
     if (!ch) return LNXRM_EFAIL;
 
-    ch->kstack = kmalloc(KSTACK_SIZE);
+    ch->kstack = kstack_alloc();
     if (!ch->kstack) {
         task_free_slot(ch);
         return LNXRM_EFAIL;
     }
     ch->kstack_top = ch->kstack + KSTACK_SIZE;
     ch->pid = next_pid();
+    ch->tgid = ch->pid; /* fork starts a new thread group: its own leader */
     strcpy(ch->name, current->name);
     /* record which *incarnation* of the parent this child was born to,
      * so the link resolves to that task and never to a later squatter that
@@ -127,8 +141,8 @@ int sys_fork(void)
     ch->parent_pid = current->pid;
     ch->parent_gen = current->generation;
     ch->cred = current->cred; /* fork inherits the parent's tier */
-    strcpy(ch->cwd, current->cwd); /* cwd follows the process, like fds */
-    /* S3.4: so do the ring-3 segment bases -- the child's address space is
+    strcpy(ch->fs->cwd, current->fs->cwd); /* cwd follows the process, like fds */
+    /* The ring-3 segment bases follow too -- the child's address space is
      * a COW copy of the parent's, so a thread pointer the parent set still
      * points at a live page in the child, exactly like cwd and fds.  A
      * fresh slot starts both at 0 (task_alloc_slot), so this is the only
@@ -136,35 +150,54 @@ int sys_fork(void)
     ch->user_fs = current->user_fs;
     ch->user_gs = current->user_gs;
     ch->state = T_EMBRYO;
-    ch->pml4 = vmm_new_user_aspace();
-    if (!ch->pml4) { /* no frame for the root -> fork fails, not panics */
-        kfree(ch->kstack);
+    /* The three process resources get a copy each: fork never shares,
+     * clone is what shares.  mm_dup() builds the child's root and COWs
+     * every page the parent had touched, so the child's account is measured
+     * from its own tables rather than copied. */
+    ch->mm = mm_dup(current->mm);
+    if (!ch->mm) { /* no frame for the root -> fork fails, not panics */
+        kstack_free(ch->kstack);
         task_free_slot(ch);
         return LNXRM_EFAIL;
     }
-
-    extern int dup_user_aspace(u64 src, u64 dst);
-    if (dup_user_aspace(current->pml4, ch->pml4) < 0) {
-        vmm_destroy_user_aspace(ch->pml4);
-        kfree(ch->kstack);
+    ch->files = files_dup(current->files);
+    if (!ch->files) {
+        mm_put(ch->mm);
+        ch->mm = NULL;
+        kstack_free(ch->kstack);
         task_free_slot(ch);
         return LNXRM_EFAIL;
     }
-    /* T-MMAP: the child claims the same mmap ranges.  Deep copy (one node
-     * per range), NOT shared: the list is per-task bookkeeping, and the
-     * PAGES behind it are already handled by dup_user_aspace -- shared and
-     * write-protected for COW, demand-paged independently for ranges the
+    ch->fs = fs_dup(current->fs);
+    if (!ch->fs) {
+        files_put(ch->files);
+        ch->files = NULL;
+        mm_put(ch->mm);
+        ch->mm = NULL;
+        kstack_free(ch->kstack);
+        task_free_slot(ch);
+        return LNXRM_EFAIL;
+    }
+    /* The child claims the same mmap ranges.  Deep copy (one node
+     * per range), NOT shared: the list is per-address-space bookkeeping, and
+     * the PAGES behind it are already handled by dup_user_aspace -- shared
+     * and write-protected for COW, demand-paged independently for ranges the
      * parent never touched.  A failed copy unwinds exactly like a failed
      * page-table dup: the frames are reference-counted, so destroying the
      * half-built child's tables drops its references and the parent keeps
      * every page it walked in with. */
     if (vma_dup(current, ch) < 0) {
-        vmm_destroy_user_aspace(ch->pml4);
-        kfree(ch->kstack);
+        fs_put(ch->fs);
+        ch->fs = NULL;
+        files_put(ch->files);
+        ch->files = NULL;
+        mm_put(ch->mm);
+        ch->mm = NULL;
+        kstack_free(ch->kstack);
         task_free_slot(ch);
         return LNXRM_EFAIL;
     }
-    /* T-FILE: undo the copy-on-write conversion for MAP_SHARED ranges.
+    /* Undo the copy-on-write conversion for MAP_SHARED ranges.
      * dup_user_aspace() write-protected every writable page it shared --
      * which is right for anonymous and private memory and wrong for a
      * shared file page, where the whole point is that both sides keep
@@ -173,32 +206,29 @@ int sys_fork(void)
      * to exist and the parent's list to say which ranges are shared.  It
      * cannot fail: it only rewrites flags on frames the dup already
      * reference-counted. */
-    vma_fork_shared(current, current->pml4, ch->pml4);
+    vma_fork_shared(current, current->mm->pml4, ch->mm->pml4);
 
-    /* clone fd table */
-    memcpy(ch->fds, current->fds, sizeof(ch->fds));
-    for (int i = 0; i < NR_FDS; i++)
-        if (ch->fds[i]) __sync_fetch_and_add(&ch->fds[i]->refcnt, 1);
-    ch->brk_base = current->brk_base;
-    ch->brk_cur = current->brk_cur;
     /* dup_user_aspace copied every stack page, so the child's stack
      * occupies the same window -- inherit the low-watermark too. */
     ch->ustack_lo = current->ustack_lo;
-    /* dup_user_aspace mapped the child's own page TABLES over the
-     * parent's frames (shared, COW -- see the copy in vmm.c), so its
-     * account is what its own space measures -- a fresh count, not a copy
-     * of a number, and from here on the two accounts move independently
-     * (the quota bites the child that grows, not the parent).  Its peak
-     * starts at what it was born holding. */
-    ch->mem_pages = vmm_count_user_pages(ch->pml4);
-    ch->mem_peak = ch->mem_pages;
     ch->signal_pending = 0;
-    /* Dispositions and the blocked mask are inherited; a freshly forked
-     * child has no pending signals of its own.  The saved frame is copied
-     * too so that a child forked *from inside a handler* can still
-     * sigreturn its way back to the interrupted context. */
-    memcpy(ch->sig_handlers, current->sig_handlers, sizeof(ch->sig_handlers));
-    memcpy(ch->sig_masks, current->sig_masks, sizeof(ch->sig_masks));
+    /* Dispositions are PROCESS state: a forked child gets a private copy of
+     * the caller's table (its own later sigaction must not reach back), and
+     * a child forked *inside a handler* still inherits the masks and the
+     * saved frame so it can sigreturn to the interrupted context.  A freshly
+     * forked child has no pending signals of its own. */
+    ch->sig = sig_dup(current->sig);
+    if (!ch->sig) {
+        fs_put(ch->fs);
+        ch->fs = NULL;
+        files_put(ch->files);
+        ch->files = NULL;
+        mm_put(ch->mm);
+        ch->mm = NULL;
+        kstack_free(ch->kstack);
+        task_free_slot(ch);
+        return LNXRM_EFAIL;
+    }
     ch->sig_blocked = current->sig_blocked;
     ch->sig_saved_blocked = current->sig_saved_blocked;
     ch->sig_in_handler = current->sig_in_handler;
@@ -224,6 +254,179 @@ int sys_fork(void)
     ch->state = T_RUNNABLE;
     runqueue_add(ch);
     return ch->pid;
+}
+
+/* ================= clone ================= */
+
+/* clone(48): fork's sibling, and the reason the resource split exists.
+ *
+ * The flags decide what the child OWNS and what it SHARES:
+ *
+ *   CLONE_VM       another thread in the same address space (refcount++),
+ *                  instead of a COW copy of it.  Without it this behaves
+ *                  like fork() but starts the child on `stack`.
+ *   CLONE_FILES    the same descriptor table (refcount++).
+ *   CLONE_FS       the same cwd.
+ *   CLONE_THREAD   joins the caller's thread group: no waitpid, no SIGCHLD,
+ *                  tgid inherited.  Requires VM and SIGHAND, as on Linux --
+ *                  a "thread" in its own address space is a process.
+ *   CLONE_SETTLS   installs `tls` as the child's %fs base.
+ *   CLONE_PARENT_SETTID / CLONE_CHILD_SETTID  report the child's tid at the
+ *                  given user addresses (validated before anything is built).
+ *   CLONE_CHILD_CLEARTID  record where to zero the tid and wake the futex
+ *                  on exit.
+ *
+ * The child resumes at the instruction after the syscall with rax = 0 and
+ * rsp = stack, exactly like fork but on a caller-provided stack.  Its kernel
+ * stack is its own: two threads run in ring 0 at the same time.
+ *
+ * Failure ordering is fork's: every step is undone before the next one runs,
+ * so a failed clone costs no frame and publishes nothing. */
+int sys_clone(u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tls)
+{
+    const u64 supported = LNXRM_CLONE_VM | LNXRM_CLONE_FS | LNXRM_CLONE_FILES |
+                          LNXRM_CLONE_SIGHAND | LNXRM_CLONE_THREAD |
+                          LNXRM_CLONE_SETTLS | LNXRM_CLONE_PARENT_SETTID |
+                          LNXRM_CLONE_CHILD_CLEARTID | LNXRM_CLONE_CHILD_SETTID;
+    if (flags & ~supported) return LNXRM_EINVAL;
+    bool thread = (flags & LNXRM_CLONE_THREAD) != 0;
+    bool share_vm = (flags & LNXRM_CLONE_VM) != 0;
+    if (thread && (!share_vm || !(flags & LNXRM_CLONE_SIGHAND))) return LNXRM_EINVAL;
+    if (stack && (stack < USER_BASE || stack >= USER_STACK_TOP)) return LNXRM_EINVAL;
+    /* The tid words are written into the parent before the child can run;
+     * a bad pointer must fail the call, not be discovered mid-fork.  Only
+     * "is it user memory that is mapped" is checked here -- copy_to_user
+     * re-checks writability at the store, and a COW word (the caller's own
+     * stack or .bss right after a fork) must not be refused. */
+    if ((flags & LNXRM_CLONE_PARENT_SETTID) && !user_ptr_ok(ptid, 4))
+        return LNXRM_EFAULT;
+    if ((flags & LNXRM_CLONE_CHILD_SETTID) && !user_ptr_ok(ctid, 4))
+        return LNXRM_EFAULT;
+
+    struct task *ch = task_alloc_slot();
+    if (!ch) return LNXRM_EFAIL;
+
+    ch->kstack = kstack_alloc();
+    if (!ch->kstack) {
+        task_free_slot(ch);
+        return LNXRM_EFAIL;
+    }
+    ch->kstack_top = ch->kstack + KSTACK_SIZE;
+    ch->pid = next_pid();
+    ch->tgid = thread ? current->tgid : ch->pid;
+    strcpy(ch->name, current->name);
+    ch->cred = current->cred;
+    /* TLS: a new thread inherits the caller's base unless CLONE_SETTLS hands
+     * it one -- the same rule Linux applies (copy_thread copies the parent's
+     * descriptor and the flag overrides it). */
+    ch->user_fs = (flags & LNXRM_CLONE_SETTLS) ? tls : current->user_fs;
+    ch->user_gs = current->user_gs;
+    ch->state = T_EMBRYO;
+
+    if (share_vm) {
+        ch->mm = current->mm;
+        __sync_fetch_and_add(&ch->mm->refcnt, 1);
+    } else {
+        ch->mm = mm_dup(current->mm);
+        if (!ch->mm) goto fail;
+    }
+
+    if (flags & LNXRM_CLONE_FILES) {
+        ch->files = current->files;
+        __sync_fetch_and_add(&ch->files->refcnt, 1);
+    } else {
+        ch->files = files_dup(current->files);
+        if (!ch->files) goto fail_mm;
+    }
+
+    if (flags & LNXRM_CLONE_FS) {
+        ch->fs = current->fs;
+        __sync_fetch_and_add(&ch->fs->refcnt, 1);
+    } else {
+        ch->fs = fs_dup(current->fs);
+        if (!ch->fs) goto fail_files;
+    }
+
+    /* Only a NEW address space has a VMA list to copy; a thread shares the
+     * caller's list and therefore the caller's ranges verbatim. */
+    if (!share_vm) {
+        if (vma_dup(current, ch) < 0) goto fail_fs;
+        vma_fork_shared(current, current->mm->pml4, ch->mm->pml4);
+        ch->ustack_lo = current->ustack_lo;
+    } else {
+        /* A thread's stack is not the process stack window: the caller hands
+         * one over and it is mapped already, so the lazy-growth machinery
+         * must not treat a fault below it as a stack to grow. */
+        ch->ustack_lo = 0;
+    }
+
+    /* Dispositions: CLONE_SIGHAND means the new thread answers the SAME
+     * table (one sigaction is seen by every thread), otherwise it gets a
+     * private copy exactly like a fork.  The per-thread halves are always
+     * copied: a thread starts with no pending signal and the caller's
+     * blocked mask. */
+    if (flags & LNXRM_CLONE_SIGHAND) {
+        ch->sig = current->sig;
+        __sync_fetch_and_add(&ch->sig->refcnt, 1);
+    } else {
+        ch->sig = sig_dup(current->sig);
+        if (!ch->sig) goto fail_fs;
+    }
+    ch->sig_blocked = current->sig_blocked;
+    ch->sig_saved_blocked = current->sig_saved_blocked;
+    ch->sig_in_handler = current->sig_in_handler;
+    ch->saved_tf = current->saved_tf;
+    ch->sig_fault_rip = current->sig_fault_rip;
+    ch->signal_pending = 0;
+
+    if (thread) {
+        /* A thread is not a child: nothing may wait for it and its exit must
+         * not raise SIGCHLD in the leader. */
+        ch->parent_pid = 0;
+        ch->parent_gen = 0;
+    } else {
+        ch->parent_pid = current->pid;
+        ch->parent_gen = current->generation;
+    }
+    ch->clear_child_tid =
+        (flags & LNXRM_CLONE_CHILD_CLEARTID) ? ctid : 0;
+
+    struct intr_frame *tf = (struct intr_frame *)(ch->kstack_top - sizeof(struct intr_frame));
+    memcpy(tf, current->tf, sizeof(*tf));
+    tf->rax = 0;
+    if (stack) tf->ussp = stack;
+    tf->rflags |= 0x200;
+    ch->tf = tf;
+
+    u64 *area = (u64 *)((char *)tf - 7 * 8);
+    memset(area, 0, 6 * 8);
+    area[6] = (u64)glue_first;
+    ch->ctx.sp = (u64)area;
+
+    if (flags & LNXRM_CLONE_PARENT_SETTID) copy_to_user((void *)ptid, &ch->pid, 4);
+    if (flags & LNXRM_CLONE_CHILD_SETTID) copy_to_user((void *)ctid, &ch->pid, 4);
+
+    ch->cpu_id = -1;
+    ch->rq_cpu = -1;
+    ch->rq_next = NULL;
+    ch->state = T_RUNNABLE;
+    runqueue_add(ch);
+    return ch->pid;
+
+fail_fs:
+    fs_put(ch->fs);
+    ch->fs = NULL;
+fail_files:
+    files_put(ch->files);
+    ch->files = NULL;
+fail_mm:
+    mm_put(ch->mm);
+    ch->mm = NULL;
+fail:
+    kstack_free(ch->kstack);
+    ch->kstack = NULL;
+    task_free_slot(ch);
+    return LNXRM_EFAIL;
 }
 
 /* ================= execve ================= */
@@ -258,7 +461,7 @@ static int user_stack_map(u64 pml4)
        *
        * POSIX says exec failure RETURNS to the caller: nothing below may exit on
        * a failed stage (this sys_exit(-8)'d once, after CR3 had already been
-       * switched, leaving current->pml4 pointing at a destroyed pml4). */
+       * switched, leaving current->mm->pml4 pointing at a destroyed pml4). */
 #define EXEC_MAX_ARGS 16
 #define EXEC_ARG_LEN  64
 
@@ -360,7 +563,7 @@ struct exec_images {
  * frame through the high-half alias against an explicit `pml4` root, so
  * this works under ANY address space (see elf.c).  Switching CR3 this
  * early would open a window in which CR3 was the new root while
- * current->pml4 still named the old one -- the exact state the #PF report
+ * current->mm->pml4 still named the old one -- the exact state the #PF report
  * calls (*MISMATCH*).  The switch belongs to the caller's point of no
  * return, not here.
        *
@@ -469,9 +672,13 @@ fail:
  * has succeeded, which is what makes a FAILED execve roll back cleanly
  * above and leave the caller's address space, vma list and signal
  * dispositions untouched. */
-static void exec_commit(const struct exec_args *a, u64 old_pml4, u64 new_pml4,
-                        u64 brk_end)
+static void exec_commit(const struct exec_args *a, u64 new_pml4, u64 brk_end)
 {
+    /* A process keeps its mm object across exec -- what changes is its
+     * contents -- so the old root is read from (and replaced in) the mm,
+     * which also means the reference count never moves here. */
+    u64 old_pml4 = current->mm->pml4;
+
     /* MAP_SHARED pages the old image dirtied belong to their files, so they
      * are written back while the old root -- and therefore the frames --
      * still exist.  This is deliberately the FIRST thing here: everything
@@ -489,18 +696,18 @@ static void exec_commit(const struct exec_args *a, u64 old_pml4, u64 new_pml4,
      * because vmm_destroy_user_aspace(old_pml4) below must never run while
      * the CPU is still paging through the table it is about to free. */
     vmm_switch_to(new_pml4);
-    current->pml4 = new_pml4;
+    current->mm->pml4 = new_pml4;
     vmm_destroy_user_aspace(old_pml4);
 
-    /* T-MMAP: the new image starts with NO mmap ranges -- the old list
+    /* The new image starts with NO mmap ranges -- the old list
      * described the address space just destroyed, and keeping it would make
      * the demand pager map the new image's address space at the old
      * image's addresses (with the old protection).  Runs after the point of
      * no return for the same reason ustack_lo is set there: a FAILED
      * execve rolls back above and must leave the caller's list intact. */
     vma_free_all(current);
-    current->brk_base = (void *)ALIGN_UP(brk_end, PAGE_SIZE);
-    current->brk_cur = current->brk_base;
+    current->mm->brk_base = (void *)ALIGN_UP(brk_end, PAGE_SIZE);
+    current->mm->brk_cur = current->mm->brk_base;
 
     /* the new image's stack was mapped 16 KiB below USER_STACK_TOP
      * above; record its low-watermark so a deep recursion can grow it.  Set
@@ -512,10 +719,10 @@ static void exec_commit(const struct exec_args *a, u64 old_pml4, u64 new_pml4,
      * from the page tables, so it covers the stack loop, the sigreturn
      * restorer and whatever elf_load mapped, however many pages that turns
      * out to be -- nobody has to remember to add them up. */
-    current->mem_pages = vmm_count_user_pages(current->pml4);
-    current->mem_peak = current->mem_pages;
+    current->mm->mem_pages = vmm_count_user_pages(current->mm->pml4);
+    current->mm->mem_peak = current->mm->mem_pages;
 
-    /* S3.4: a new image starts with no segment bases.  Both old values
+    /* a new image starts with no segment bases.  Both inherited values
      * pointed into the address space execve just threw away, and nothing in
      * the new one has installed a replacement yet -- keeping them would
      * hand the image's first arch_prctl(ARCH_GET_FS) (and its first
@@ -530,7 +737,7 @@ static void exec_commit(const struct exec_args *a, u64 old_pml4, u64 new_pml4,
 
         /* Close O_CLOEXEC descriptors. */
     for (int i = 0; i < NR_FDS; i++)
-        if (current->fds[i] && (current->fds[i]->flags & O_CLOEXEC))
+        if (current->files->fds[i] && (current->files->fds[i]->flags & O_CLOEXEC))
             sys_close(i);
 
     strncpy(current->name, a->path, TASK_NAME_LEN - 1);
@@ -543,8 +750,9 @@ static void exec_commit(const struct exec_args *a, u64 old_pml4, u64 new_pml4,
     current->sig_saved_blocked = 0;
     current->sig_in_handler = false;
     current->sig_fault_rip = 0;
-    memset(current->sig_handlers, 0, sizeof(current->sig_handlers));
-    memset(current->sig_masks, 0, sizeof(current->sig_masks));
+    memset(current->sig->handlers, 0, sizeof(current->sig->handlers));
+    memset(current->sig->masks, 0, sizeof(current->sig->masks));
+    current->sig->pending = 0;
 }
 
 /* Auxiliary vector entries execve publishes after envp, as (type, value)
@@ -644,10 +852,16 @@ long sys_execve(const char *upath, char *const uargv[], char *const uenvp[])
 {
     struct exec_args a;
     memset(&a, 0, sizeof a);
+
+    /* exec REPLACES the address space of the whole group, so it may only run
+     * while this task owns it alone: swapping the page tables under a sibling
+     * thread would leave it executing another image's code.  Linux answers
+     * EAGAIN here; so do we. */
+    if (current->mm && current->mm->refcnt > 1) return LNXRM_EAGAIN;
+
     long err = exec_copy_args(&a, upath, uargv, uenvp);
     if (err < 0) return err;
 
-    u64 old_pml4 = current->pml4;
     u64 new_pml4 = vmm_new_user_aspace();
     if (!new_pml4) return LNXRM_ENOMEM;
 
@@ -661,10 +875,10 @@ long sys_execve(const char *upath, char *const uargv[], char *const uenvp[])
      * vmm_switch_to() in here: elf_load*() maps and fills every frame
      * through the high-half alias and an explicit `pml4` root, so it works
      * under ANY address space (see elf.c).  Switching CR3 this early opened
-     * a window in which CR3 was the new root while current->pml4 still
+     * a window in which CR3 was the new root while current->mm->pml4 still
      * named the old one -- the exact state the #PF report calls
      * (*MISMATCH*).  The switch happens at the point of no return, two
-     * instructions before current->pml4 is published.
+     * instructions before current->mm->pml4 is published.
        *
      * On failure the caller's address space was never left, so there is
      * nothing to switch back to -- POSIX says exec failure returns to the
@@ -676,7 +890,7 @@ long sys_execve(const char *upath, char *const uargv[], char *const uenvp[])
         return err;
     }
 
-    exec_commit(&a, old_pml4, new_pml4, im.brk);
+    exec_commit(&a, new_pml4, im.brk);
     /* AT_PHDR is the program's header table at the address it was actually
      * mapped to: elf_get_phdrs() reports link addresses, so the program's
      * own load bias has to be added (an ET_EXEC program has bias 0, which
@@ -703,6 +917,10 @@ void sys_exit(int code)
      * runqueue_add() a task that was never sleeping. */
     console_waiter_disarm(current);
 
+    /* A thread parked in futex_wait must leave its queue before the slot can
+     * be reused: the waker would otherwise link a stranger onto a runqueue. */
+    futex_cleanup(current);
+
     /* hand the surface back along with everything else. A
      * holder that outlived itself would leave the screen owned by a pid
      * that no longer exists: nobody could ever draw again, and the next
@@ -713,21 +931,52 @@ void sys_exit(int code)
      * them. */
     fb_disown(current->pid);
 
+    /* Thread bookkeeping.  A thread is not a child: its slot must not be
+     * waitable and its exit must not turn the leader's address space off
+     * while the others are still running.  "Last one out" is decided by
+     * scanning the group for a live sibling, not by a count -- a leader's
+     * zombie slot is already out and must not count as alive. */
+    bool last_thread = true;
+    int ti = 0;
+    for (struct task *t = task_iter(&ti); t; t = task_iter(&ti))
+        if (t != current && t->tgid == current->tgid && t->state != T_ZOMBIE) {
+            last_thread = false;
+            break;
+        }
+
+    /* CLONE_CHILD_CLEARTID: zero the tid word the joiners watch.  Doing it
+     * before the slot dies means a joiner that wakes sees 0, never a stale
+     * tid belonging to a recycled task. */
+    if (current->clear_child_tid) {
+        u32 zero = 0;
+        copy_to_user((void *)current->clear_child_tid, &zero, sizeof(zero));
+        /* Zero first, then wake: a joiner that re-reads the word under its
+         * bucket lock before parking sees 0 and answers EAGAIN instead of
+         * sleeping forever, and one that parks before this line is found by
+         * the wake.  Either order of the two events is caught. */
+        futex_wake_word(current->mm, current->clear_child_tid);
+        current->clear_child_tid = 0;
+    }
+
     /* MAP_SHARED pages this process dirtied are the FILE's bytes: put them
-     * back before anything they need can go away.  The order below is what
-     * makes that possible -- the file descriptors are closed next (a last
-     * close drops the cached shared frames), and the address space itself
-     * is only destroyed when this zombie is reaped, so writing back HERE
-     * is the only point where both the frames and the open file are still
-     * reachable.  Every other way a process dies -- a signal, a fault with
-     * no handler, SIGKILL -- ends in this function, so this one line covers
-     * them all. */
-    vma_writeback(current, current->pml4, 0, MMAP_TOP);
+     * back before anything they need can go away.  Only the last thread of
+     * the group may do this -- the others are still running in the address
+     * space and their own stores must be written back when THEY leave.  The
+     * address space itself is destroyed when the last reference is dropped
+     * (reap, or the reclaim of an ownerless corpse).
+     * Every other way a process dies -- a signal, a fault with no handler,
+     * SIGKILL -- ends in this function, so this one line covers them all. */
+    if (last_thread && current->mm) vma_writeback(current, current->mm->pml4, 0, MMAP_TOP);
 
-    for (int i = 0; i < NR_FDS; i++)
-        if (current->fds[i]) sys_close(i);
+    /* Close what this task owned and drop its reference.  files_put() is the
+     * only place that closes a shared table, and it does so on the LAST put:
+     * a thread leaving must not slam the descriptors its siblings are using. */
+    files_put(current->files);
+    current->files = NULL;
+    sig_put(current->sig);
+    current->sig = NULL;
 
-    /* S4.3: a dying ring3 PS/2 driver hands its device back to the kernel
+    /* A dying ring3 PS/2 driver hands its device back to the kernel
      * fallback.  This runs AFTER the descriptor close above so the
      * restore path's pending bytes are decoded by the kernel, not pushed
      * into a ring whose only reader is this zombie. */
@@ -736,7 +985,7 @@ void sys_exit(int code)
     /* Reparent children to init (pid 1).  A dying init cannot adopt
      * itself and a zombie cannot raise children either: in both cases the
      * link becomes the no-adopter marker (0,0), which task_alloc_slot
-     * reclaims on demand (P0-2). */
+     * reclaims on demand. */
     struct task *init_t = find_task(1);
     if (!init_t || init_t == current || init_t->state == T_ZOMBIE) init_t = NULL;
     int i = 0;
@@ -765,10 +1014,9 @@ void sys_exit(int code)
 
 int sys_waitpid(int wpid, int *ustatus, int opts)
 {
-    /* Refuse a bad status pointer BEFORE anything is reaped.  The old
-     * code guarded the copy with UCP() and skipped it silently on
-     * failure: the zombie was consumed, the pid came back as success,
-     * and the caller's untouched status word read as a garbage exit
+    /* Refuse a bad status pointer BEFORE anything is reaped: skipping it
+     * silently would consume the zombie, return the pid as success, and
+     * leave the caller's untouched status word reading as a garbage exit
      * code.  One threaded task owns its address space, so once this
      * check passes nothing can unmap before the copy below. */
     if (ustatus && !user_ptr_ok((u64)ustatus, sizeof(int))) return LNXRM_EFAULT;
@@ -786,9 +1034,21 @@ int sys_waitpid(int wpid, int *ustatus, int opts)
                 int code = t->exit_code;
                 if (ustatus) copy_to_user(ustatus, &code, sizeof(code));
                 u32 pid = t->pid;
-                vmm_destroy_user_aspace(t->pml4);
-                kfree(t->kstack);
+                /* The zombie is being reaped: this is the last reference the
+                 * address space, the descriptor table and the cwd have, so
+                 * the puts below are what actually destroy them.  Its kernel
+                 * stack is released only once switch_finish() has confirmed
+                 * it is off CPU (it switched away inside sys_exit). */
+                kstack_free_off_cpu(t);
                 t->kstack = NULL;
+                mm_put(t->mm);
+                t->mm = NULL;
+                files_put(t->files);
+                t->files = NULL;
+                fs_put(t->fs);
+                t->fs = NULL;
+                sig_put(t->sig);
+                t->sig = NULL;
                 task_free_slot(t);
                 return pid;
             }
@@ -863,58 +1123,62 @@ int kernel_spawn(const char *path)
     struct task *t = task_alloc_slot();
     if (!t) return LNXRM_EFAIL;
 
-    t->kstack = kmalloc(KSTACK_SIZE);
+    t->kstack = kstack_alloc();
     if (!t->kstack) {
         task_free_slot(t);
         return LNXRM_EFAIL;
     }
     t->kstack_top = t->kstack + KSTACK_SIZE;
     t->pid = next_pid();
+    t->tgid = t->pid; /* a spawned program is its own thread group */
     strncpy(t->name, path, TASK_NAME_LEN - 1);
     /* what kernel_spawn starts (init) runs as root. */
     t->cred.kind = CRED_ROOT;
     t->cred.uid = CRED_UID_PRIV;
     t->state = T_EMBRYO;
-    t->pml4 = vmm_new_user_aspace();
-    if (!t->pml4) {
-        kfree(t->kstack);
-        task_free_slot(t);
-        return LNXRM_ENOMEM;
-    }
+    t->mm = mm_alloc();
+    t->files = files_alloc();
+    t->fs = fs_alloc();
+    t->sig = sig_alloc();
+    if (!t->mm || !t->files || !t->fs || !t->sig) goto fail_res;
+    t->mm->pml4 = vmm_new_user_aspace();
+    if (!t->mm->pml4) goto fail_res;
 
-    if (user_stack_map(t->pml4) < 0) {
-        vmm_destroy_user_aspace(t->pml4);
-        kfree(t->kstack);
-        task_free_slot(t);
-        return LNXRM_ENOMEM;
-    }
+    if (user_stack_map(t->mm->pml4) < 0) goto fail_res;
 
     /* Read both images, place them and map them -- the same helper
      * sys_execve() uses, so init and every execve'd program get the same
      * placement rule, the same overlap proof and the same auxiliary
      * vector.  elf_load*() fills frames through the high-half alias and an
-     * explicit `t->pml4` root, so CR3 need not point there yet -- and must
+     * explicit `t->mm->pml4` root, so CR3 need not point there yet -- and must
      * not: this runs as the idle task, whose own root is
      * master_pml4_phys(), so switching here would hold
-     * CR3 != current->pml4 across the whole load.  The switch moves down to
+     * CR3 != current->mm->pml4 across the whole load.  The switch moves down to
      * the first direct user-VA store. */
     struct exec_images im;
     memset(&im, 0, sizeof im);
-    long ierr = exec_load_images(t->pml4, path, &im);
+    long ierr = exec_load_images(t->mm->pml4, path, &im);
     if (ierr < 0) {
-        vmm_destroy_user_aspace(t->pml4);
-        kfree(t->kstack);
+        files_put(t->files);
+        t->files = NULL;
+        fs_put(t->fs);
+        t->fs = NULL;
+        sig_put(t->sig);
+        t->sig = NULL;
+        mm_put(t->mm);
+        t->mm = NULL;
+        kstack_free(t->kstack);
         task_free_slot(t);
         return ierr;
     }
-    t->brk_base = (void *)im.brk;
+    t->mm->brk_base = (void *)im.brk;
 
     /* Initial user stack: path string + argc/argv/NULL + auxv.  Direct
      * user-VA stores, so they need their own SMAP window -- and CR3 has
      * to name the new address space while they run.  The auxv describes
      * the MODULE, so it carries the module's own bias in AT_PHDR and the
      * interpreter's in AT_BASE. */
-    vmm_switch_to(t->pml4);
+    vmm_switch_to(t->mm->pml4);
     u64 sp = USER_STACK_TOP - 256;
     u64 ac_sp = smap_enter();
     strcpy((char *)sp, path);
@@ -942,14 +1206,14 @@ int kernel_spawn(const char *path)
     smap_leave(ac_sp);
 
     vmm_switch_to(master_pml4_phys());
-    t->brk_base = (void *)ALIGN_UP((uptr)t->brk_base, PAGE_SIZE);
-    t->brk_cur = t->brk_base;
+    t->mm->brk_base = (void *)ALIGN_UP((uptr)t->mm->brk_base, PAGE_SIZE);
+    t->mm->brk_cur = t->mm->brk_base;
     /* init's stack is the same 16 KiB window; record its low-watermark. */
     t->ustack_lo = USER_STACK_TOP - 0x4000;
     /* the spawn twin of sys_execve's refresh -- stack, restorer and
      * image, counted from the tables rather than added up by hand. */
-    t->mem_pages = vmm_count_user_pages(t->pml4);
-    t->mem_peak = t->mem_pages;
+    t->mm->mem_pages = vmm_count_user_pages(t->mm->pml4);
+    t->mm->mem_peak = t->mm->mem_pages;
 
     struct intr_frame *tf = (struct intr_frame *)(t->kstack_top - sizeof(struct intr_frame));
     memset(tf, 0, sizeof(*tf));
@@ -972,6 +1236,29 @@ int kernel_spawn(const char *path)
     runqueue_add(t);
     kprintf("[task] spawned pid=%u (%s) entry=%#lx sp=%#lx\n", t->pid, path, im.start, ap);
     return t->pid;
+
+fail_res:
+    /* Whatever part of the quartet exists is dropped; each put is the same
+     * last-reference rule the rest of the lifetime follows. */
+    if (t->sig) {
+        sig_put(t->sig);
+        t->sig = NULL;
+    }
+    if (t->files) {
+        files_put(t->files);
+        t->files = NULL;
+    }
+    if (t->fs) {
+        fs_put(t->fs);
+        t->fs = NULL;
+    }
+    if (t->mm) {
+        mm_put(t->mm);
+        t->mm = NULL;
+    }
+    kstack_free(t->kstack);
+    task_free_slot(t);
+    return LNXRM_ENOMEM;
 }
 
 /* Snapshot the task table into a caller-owned buffer.  `max` caps how many
@@ -1000,8 +1287,8 @@ long sys_ps(struct lnxrm_ps_entry *ubuf, int max)
         /* what this task's user space costs. Read without the task
          * lock -- the counters are plain u64s, so a snapshot taken while
          * the owner is mid-brk is at worst one page out of date. */
-        e.mem_kib = (int32_t)(t->mem_pages * (PAGE_SIZE / 1024));
-        e.peak_kib = (int32_t)(t->mem_peak * (PAGE_SIZE / 1024));
+        e.mem_kib = (int32_t)(t->mm->mem_pages * (PAGE_SIZE / 1024));
+        e.peak_kib = (int32_t)(t->mm->mem_peak * (PAGE_SIZE / 1024));
         strncpy(e.name, t->name, sizeof(e.name) - 1);
         if (copy_to_user(ubuf + n, &e, sizeof(e)) < 0) return LNXRM_EFAULT;
         n++;

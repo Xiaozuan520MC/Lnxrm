@@ -1,17 +1,17 @@
 # §6 文件系统：VFS、ext2/FAT32 与 IPC 对象
 
-> 本文回答：一条路径怎么变成 `fs_ops` 调用、ext2/FAT32 各自怎么保证一致性、`pipe/shm/dipc` 为什么不需要 vnode、锁怎么排。容量/缓存槽数见 `include/disk.h`、`include/sys/vfs.h`，这里不抄。
+> 本文回答：一条路径怎么变成 `fs_ops` 调用、ext2/FAT32 各自怎么保证一致性、`pipe/shm/dipc` 为什么不需要 vnode、锁怎么排。容量/缓存槽数见 `include/fs/disk.h`、`include/sys/vfs.h`，这里不抄。
 
 ## 6.1 分层
 
 ```
-sys_read/write/open/stat/...（core/syscall.c、fs/vfs.c）
+sys_read/write/open/stat/...（core/syscall.c、kernel/fs/vfs.c）
         │
         ▼
 VFS：vnode / file / fs_ops / 路径路由 / 挂载表
         │
-        ├── ext2（挂根）     fs/ext2/：ext2.c + block/ + inode/
-        ├── FAT32（数据盘）  fs/fat32/：fat32*.c + journal
+        ├── ext2（挂根）     kernel/fs/ext2/：ext2.c + block/ + inode/
+        ├── FAT32（数据盘）  kernel/fs/fat32/：fat32*.c + journal
         └── 无 vnode 的 flavour：pipe / shm / dipc
         │
         ▼
@@ -36,8 +36,8 @@ blk_io_read/write：每设备 io_lock + FIFO 队列
 | `kernel/fs/blk_cache.c` | 块缓存与请求队列入口 | `blk_cache_read/write`、`blk_cache_flush`、`blk_io_read/write` |
 | `kernel/fs/mbr.c` | MBR/GPT 解析 | `mbr_parse`、`gpt_parse`、`mbr_get_partition` |
 | `kernel/fs/ext2/ext2.c` | 挂载、路径、目录记录、`fs_ops` | `ext2_mount`、`ext2_walk`、`ext2_lookup(_nofollow)`、`ext2_read/write`、`ext2_create/mkdir/unlink/rmdir/rename`、`ext2_symlink/link/readlink` |
-| `kernel/fs/ext2/block/block.c` | 块层、bmap、组位图分配、截断 | `ext2_read_data_block`、`ext2_bmap`、`ext2_block_alloc`、`ext2_truncate_blocks` |
-| `kernel/fs/ext2/inode/inode.c` | inode 表读写与分配 | `ext2_read_inode`、`ext2_write_inode`、`ext2_inode_alloc` |
+| `kernel/fs/ext2/block.c` | 块层、bmap、组位图分配、截断 | `ext2_read_data_block`、`ext2_bmap`、`ext2_block_alloc`、`ext2_truncate_blocks` |
+| `kernel/fs/ext2/inode.c` | inode 表读写与分配 | `ext2_read_inode`、`ext2_write_inode`、`ext2_inode_alloc` |
 | `kernel/fs/fat32/fat32.c` | FAT 挂载、FAT 表、锁 wrapper | `fat_mount`、`fat_set_entry`、`fat32_ops` |
 | `kernel/fs/fat32/fat32_dir.c` | 8.3/LFN 扫描、getdent | `fat_scan_dir`、`fat_resolve_path`、`fat_dir_iter` |
 | `kernel/fs/fat32/fat32_file.c` | 文件读/写/扩链/截断 | `fat_read_impl`、`fat_write_impl`、`alloc_chain` |

@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Spinlock: busy-wait mutual exclusion for SMP.
  * The irqsave variant is the default: most locks in this kernel can be
@@ -39,9 +53,8 @@ void spin_unlock_irqrestore(spinlock_t *l, u64 flags);
  * handler, the tick, or panic() goes near them.  What the lock gives up is
  * ownership of IF, not a freeze it imposed: at today's IF=0 callers this
  * only drops the cli/popfq pair, and it becomes load-bearing the moment a
- * caller runs with interrupts on (GAP §3, the "syscall runs with interrupts
- * off" item), where irqsave would stop this CPU's tick for the length of
- * every FS operation.
+ * caller runs with interrupts on, where irqsave would stop this CPU's tick
+ * for the length of every FS operation.
  *
  * The contract two things depend on: never take such a lock from an IRQ
  * handler (AHCI's lifted poll window means an IRQ can land mid-hold), and

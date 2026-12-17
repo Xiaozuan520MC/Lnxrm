@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 #pragma once
 #include <stdint.h>
@@ -69,7 +83,7 @@ LNXRM_STATIC_ASSERT(PD_SLOT_OF(KHEAP_VMA) == 256, "KHEAP_VMA must sit in PD_HI[2
 /* Anonymous-mmap window, top-down: [MMAP_LO, MMAP_TOP).
  *
  * MMAP_TOP stops STACK_GUARD below the stack growth floor (USER_STACK_TOP
- * minus the 512 KiB USTACK_MAX_GROW in mm/pagefault.c); those STACK_GUARD
+ * minus the 512 KiB USTACK_MAX_GROW in kernel/mm/pagefault.c); those STACK_GUARD
  * bytes are the stack guard, mapped by NOBODY -- no VMA may cover them (the
  * window ends here) and demand_page() refuses them outright -- so a stack
  * overflow crossing the floor dies as SIGSEGV instead of being demand-paged

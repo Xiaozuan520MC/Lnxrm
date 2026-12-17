@@ -1,14 +1,28 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* running out of memory is an error return, never a panic.  pmm_inject_oom()
  * makes the next frame allocation behave as if the buddy were dry, so the OOM
  * branches are driven on a box with plenty of RAM; a user fault that cannot be
- * answered at all goes to the OOM killer (mm/oom.c).  Every case must leave
+ * answered at all goes to the OOM killer (kernel/mm/oom.c).  Every case must leave
  * both allocators exactly as it found them. */
 #include <sys/ktest.h>
 #include <sys/sched.h>
 #include <sys/vfs.h>      /* syscall_probe: mmap through the real dispatch */
-#include <sys/cpu.h>      /* struct intr_frame: a caller-built #PF */
+#include <cpu.h>      /* struct intr_frame: a caller-built #PF */
 #include <console.h>      /* memset: the synthetic #PF frame */
 #include <mm/mm.h>
 #include <mm/pagefault.h> /* page_fault_try_fix: the entry isr_common takes */
@@ -109,7 +123,7 @@ static void test_vmm_oom_is_an_error_not_a_panic(void)
     K_EXPECT_EQ(pmm_free_bytes(), free0);
 }
 
-/* ================= T-OOM: the out-of-memory killer (mm/oom.c) =================
+/* ================= T-OOM: the out-of-memory killer (kernel/mm/oom.c) =================
  *
  * The policy is a pure function of the task table, so the heuristic is
  * pinned without emptying a real machine: fake slots stand in for the
@@ -137,8 +151,19 @@ static struct task *fake_task(u32 pid, u64 pages, enum task_state st)
     if (!t) return NULL;
     t->pid = pid;
     t->state = st;
-    t->mem_pages = pages;
-    t->mem_peak = pages;
+    /* The account lives in the mm, and a freshly claimed slot owns no
+     * resources yet (task_alloc_slot leaves them NULL).  A fabricated task
+     * therefore has to bring its own mm -- the selector under test reads
+     * t->mm->mem_pages. */
+    if (!t->mm) {
+        t->mm = mm_alloc();
+        if (!t->mm) {
+            task_free_slot(t);
+            return NULL;
+        }
+    }
+    t->mm->mem_pages = pages;
+    t->mm->mem_peak = pages;
     t->signal_pending = 0;
     return t;
 }
@@ -258,13 +283,16 @@ static void test_oom_wakes_a_stopped_victim(void)
  * way an empty buddy fails it, so no memory is really short here. */
 static void test_oom_fault_kills_the_hog_before_refusing(void)
 {
-    K_ASSERT(current->vmas == NULL); /* the window t_mmap.c leaves behind */
-    u64 count_before = vmm_count_user_pages(current->pml4);
-    u64 fb_before = pmm_free_bytes();
+    K_ASSERT(current->mm->vmas == NULL); /* the window t_mmap.c leaves behind */
+    u64 count_before = vmm_count_user_pages(current->mm->pml4);
     struct task *hog = fake_task(6141, 4096, T_RUNNABLE);
     K_ASSERT(hog);
     K_EXPECT_EQ(oom_select_victim(), hog);
     oom_latch_reset();
+    /* After the fabricated task, which allocates its own mm: the baseline
+     * must not include frames/chunks this case is about to hold. */
+    u64 fb_before = pmm_free_bytes();
+    u64 cached_before = kheap_cached_bytes();
 
     long base = syscall_probe(SYS_mmap, 0, 0x1000, LNXRM_PROT_READ | LNXRM_PROT_WRITE);
     K_ASSERT(base > 0);
@@ -273,22 +301,27 @@ static void test_oom_fault_kills_the_hog_before_refusing(void)
     memset(&f, 0, sizeof(f));
     f.cs = 3;   /* user mode, the way isr_common() gates the real thing */
     f.err = 0;  /* not present, read: a plain first touch */
-    pmm_inject_oom(1);
+    /* A fault tries reclaim once before giving up, so "the buddy is
+     * dry" is two consecutive failures: the first alloc and the retry. */
+    pmm_inject_oom(2);
     bool fixed = page_fault_try_fix(&f, (u64)base);
     pmm_inject_oom(0);
 
     K_EXPECT(!fixed);                                          /* refused */
-    K_EXPECT_EQ(vmm_translate_in(current->pml4, (u64)base), 0); /* nothing mapped */
+    K_EXPECT_EQ(vmm_translate_in(current->mm->pml4, (u64)base), 0); /* nothing mapped */
     K_EXPECT(hog->signal_pending & (1ULL << SIGKILL));          /* the hog pays */
 
     K_EXPECT_EQ(syscall_probe(SYS_munmap, (u64)base, 0x1000, 0), 0);
-    K_EXPECT(current->vmas == NULL);
+    K_EXPECT(current->mm->vmas == NULL);
     hog->signal_pending = 0;
     task_free_slot(hog);
     oom_latch_reset();
-    K_EXPECT_EQ(vmm_count_user_pages(current->pml4), count_before);
-    K_EXPECT_EQ(current->mem_pages, count_before);
-    K_EXPECT_EQ(pmm_free_bytes(), fb_before);
+    K_EXPECT_EQ(vmm_count_user_pages(current->mm->pml4), count_before);
+    K_EXPECT_EQ(current->mm->mem_pages, count_before);
+    /* The reclaim pass may have moved cached heap pages to the buddy (and
+     * an evictable file page would add one more); what must hold is that
+     * nothing was LOST -- a leak would shrink this total. */
+    K_EXPECT(pmm_free_bytes() + kheap_cached_bytes() >= fb_before + cached_before);
 }
 
 KTEST("oom", KTEST_MM, test_kmalloc_buddy_oom_returns_null);

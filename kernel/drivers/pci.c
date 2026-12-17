@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* PCI configuration-space enumeration (port IO, bus 0..255). */
 #include <pci.h>
@@ -31,7 +45,7 @@ static void probe_bus(u8 bus);
  * a visited set nor a depth limit.  A root port whose secondary bus number
  * the firmware never assigned reads back 0, points straight at bus 0, and
  * the walk restarts forever -- every level silently, this whole path prints
- * nothing.  The boot stack is 16 KiB (arch/kernel.ld) with no guard page and
+ * nothing.  The boot stack is 16 KiB (arch/x86_64/boot/kernel.ld) with no guard page and
  * no IST, so it runs down through cpu_gdt_tab and idt in .bss and into the
  * kernel image itself; the next exception then lands on a trashed IDT and
  * the machine resets.  QEMU/VMware's flat i440FX topology never exercises

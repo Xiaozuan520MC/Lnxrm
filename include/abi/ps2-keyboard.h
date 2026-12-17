@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* The keyboard's scancode set 1 decode: the SINGLE source of it, compiled
  * into both halves of the keyboard channel.
@@ -22,7 +36,7 @@ extern "C" {
 #endif
 
 /* The dipc channel IRQ1 pushes its raw bytes into, named here so the
- * producer (kernel/irq/isr.c), the binder (drivers/ps2-keyboard.c) and the
+ * producer (arch/x86_64/isr.c), the binder (kernel/drivers/ps2-keyboard.c) and the
  * consumer (userland/mod/ps2-keyboard.c) cannot disagree about it. */
 #define LNXRM_KBD_CHANNEL "kbd"
 
@@ -55,7 +69,7 @@ struct lnxrm_kbd_event {
     unsigned short keycode; /* LNXRM_KEY_*, 0: no key behind this byte */
     unsigned char value;    /* 0 release, 1 press, 2 typematic repeat */
     unsigned char mods;     /* INPUT_MOD_* after this byte settled */
-    char ch;                /* the ASCII product under the old rules, 0: none */
+    char ch;                /* the ASCII product (KEY event), 0: none */
 };
 
 /* The module's return record: one per byte that produced anything.  Four

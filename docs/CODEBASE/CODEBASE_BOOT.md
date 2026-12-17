@@ -1,6 +1,6 @@
 # §2 启动：从 bootloader 到 idle_loop
 
-> 本文回答：`bzImage` 里的几段东西怎么接力、`start_kernel` 为什么是这个顺序、UEFI/BIOS 两条路径在哪里分叉。具体物理地址与偏移以 `arch/*.S`、`arch/*.ld` 为准。
+> 本文回答：`bzImage` 里的几段东西怎么接力、`start_kernel` 为什么是这个顺序、UEFI/BIOS 两条路径在哪里分叉。具体物理地址与偏移以 `arch/x86_64/boot/*.S`、`arch/x86_64/boot/*.ld` 为准。
 
 ## 2.1 全景
 
@@ -19,10 +19,10 @@ bootloader（BIOS -kernel / GRUB BIOS linux / GRUB EFI）
 
 | 文件 | 职责 |
 |---|---|
-| `arch/setup.asm` | 实模式 setup：boot header、暂存 loader 参数、切长模式、跳到解压 stub |
-| `arch/decompress_head.S` | 解压 stub 的四个入口与 64 位主体 |
+| `arch/x86_64/boot/setup.asm` | 实模式 setup：boot header、暂存 loader 参数、切长模式、跳到解压 stub |
+| `arch/x86_64/boot/decompress_head.S` | 解压 stub 的四个入口与 64 位主体 |
 | `kernel/lib/inflate.c` | gzip/DEFLATE 解压；同一份源码也单独链成 `inflate.elf` |
-| `arch/entry64.S` | `_start32`/`_start64`、初始页表、BSP 早期入口 |
+| `arch/x86_64/boot/entry64.S` | `_start32`/`_start64`、初始页表、BSP 早期入口 |
 | `kernel/main.c` | `start_kernel`：所有初始化的顺序表 |
 | `scripts/bzimage.py` | 构建期回填 header、检查解压预算 |
 
@@ -88,18 +88,18 @@ bootloader（BIOS -kernel / GRUB BIOS linux / GRUB EFI）
 
 以下三处共享同一组物理页表/地址常量，改一处必须改另两处：
 
-- `arch/kernel.ld`（段布局与边界符号）
-- `arch/entry64.S`（初始页表物理地址）
+- `arch/x86_64/boot/kernel.ld`（段布局与边界符号）
+- `arch/x86_64/boot/entry64.S`（初始页表物理地址）
 - `kernel/mm/vmm.c`（同一组常量 + `__text_end`/`__rodata_end`/`__bss_end` 决定 W^X）
 
 `t_mm.c` 的 `test_vmm_kernel_wx` 钉住 W^X 落点；启动链的串口标记钉住解压路径。
 
 ## 2.9 阅读顺序
 
-`arch/setup.asm` → `arch/decompress_head.S` → `_start64`（`arch/entry64.S`）→ `kernel/main.c:start_kernel` → `kernel_spawn` → `idle_loop`。
+`arch/x86_64/boot/setup.asm` → `arch/x86_64/boot/decompress_head.S` → `_start64`（`arch/x86_64/boot/entry64.S`）→ `kernel/main.c:start_kernel` → `kernel_spawn` → `idle_loop`。
 
 ## 2.10 维护提示
 
 - 初始化顺序变了只改 2.7 的表；不要在别处重复一遍。
-- 地址/偏移不抄全文，写"见 `arch/*.S`"。
+- 地址/偏移不抄全文，写"见 `arch/x86_64/boot/*.S`"。
 - 某次启动问题的根因写 `GAP_ANALYSIS_DONE.md` 或 `../BUILD/ERROR.md`。

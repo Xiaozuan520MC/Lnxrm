@@ -23,8 +23,8 @@
 
 | 主线 | 入口 | 顺着读 |
 |---|---|---|
-| 启动 | `arch/setup.asm` / `arch/decompress_head.S` → `kernel/main.c:start_kernel` | `CODEBASE_BOOT.md` 的 `start_kernel` 顺序表 |
-| 系统调用 | `arch/entry64.S:entry_SYSCALL_64` → `kernel/core/syscall.c:syscall_do` | `CODEBASE_SYSCALL.md` 的"两道门→分发" |
+| 启动 | `arch/x86_64/boot/setup.asm` / `arch/x86_64/boot/decompress_head.S` → `kernel/main.c:start_kernel` | `CODEBASE_BOOT.md` 的 `start_kernel` 顺序表 |
+| 系统调用 | `arch/x86_64/boot/entry64.S:entry_SYSCALL_64` → `kernel/syscall.c:syscall_do` | `CODEBASE_SYSCALL.md` 的"两道门→分发" |
 | 缺页 | `kernel/mm/pagefault.c:page_fault_try_fix` | `CODEBASE_MEMORY.md` 的三段分发 |
 | 文件读 | `sys_read` → `vfs_read_file` → `fs_ops->read` | `CODEBASE_FS.md` 的 VFS 分层 |
 | 进程创建 | `sys_fork` / `sys_execve` → `kernel/sched/task.c` | `CODEBASE_PROC.md` 的生命周期 |

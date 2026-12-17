@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* CPU-hardware self-tests: the irqsave spinlock contract, the TSC, the
  * kernel text-range predicate and the CR0.WP / CR4.SMEP mitigations.  The
@@ -7,7 +21,7 @@
  * cpu_init() has had its say about SMEP. */
 #include <sys/ktest.h>
 #include <sys/spinlock.h>
-#include <sys/cpu.h>
+#include <cpu.h>
 
 /* declared in kernel/main.c, used by vfs.c to validate function pointers */
 extern bool kern_text_ptr(u64 p);
@@ -122,8 +136,8 @@ static void test_cr4_smap_on(void)
  * delivers; a gate that is missing, mistyped, IST-carrying or open to
  * ring 3 sends the fault it should catch somewhere else instead.  This
  * walks all 256 entries as sidt reads them back and pins the whole shape
- * idt_init() promises: present 64-bit interrupt gates on kernel CS, IST 0
- * everywhere (no fault stack exists -- GAP 3.4), DPL 3 on exactly the two
+ * idt_init() promises: present 64-bit interrupt gates on kernel CS, IST 1
+ * on the #DF gate and IST 0 everywhere else, DPL 3 on exactly the two
  * user-entry vectors, and the stub every vector must target. */
 struct idt_gate16 {
     u16 off_lo;
@@ -163,7 +177,10 @@ static void test_idt_gate_table(void)
         if ((g[v].type & 0x1F) != 0x0E) bad_type++;           /* 64-bit interrupt gate */
         if (g[v].zero != 0) bad_type++;                        /* packed pad dword */
         if (g[v].sel != 0x08) bad_sel++;                       /* kernel CS */
-        if (g[v].ist != 0) bad_ist++;                          /* no IST configured anywhere */
+        /* #DF runs on IST1: a fault that arrives while the normal stack
+         * is unusable must still be able to report itself), every other gate
+         * uses the interrupted context's stack (ist == 0). */
+        if (v == 8 ? g[v].ist != 1 : g[v].ist != 0) bad_ist++;
         if ((i64)off >> 47 != -1) bad_canon++;                 /* kernel-half target */
 
         /* DPL: ring 3 only on int 0x30 (48) and int 0x80 (128) */

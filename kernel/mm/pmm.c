@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Physical frame buddy allocator (MAX_ORDER 10 => 4 MiB blocks).
  * Free lists are intrusive: the first 8 bytes of each free block hold the
@@ -51,9 +65,9 @@ static u16 frame_ref[REF_SLOTS];
 
 /* Drop one owner.  Returns true when another owner still holds the frame
  * (so the caller must NOT free it), false when this was the last one --
- * or when nothing tracked the frame at all (a seed frame, or a path
- * predating the counter), which is handed back exactly as it always was:
- * a count of 0 must never make a frame un-freeable. */
+ * or when nothing tracked the frame at all (a seed frame, or one that never
+ * entered the count table), which must still be freed: a count of 0 must
+ * never make a frame un-freeable. */
 static bool frame_ref_drop(u64 pa)
 {
     u16 *r = &frame_ref[pa >> 12];
@@ -214,7 +228,7 @@ void pmm_inject_oom(int n)
     oom_inject = n;
 }
 
-/* ---- four.4: raw take/put on the global free lists (caller holds pmm_lock) ----
+/* ---- raw take/put on the global free lists (caller holds pmm_lock) ----
  * These deliberately do NOT touch free_pg: accounting happens at the boundary
  * where a frame actually changes hands between a CPU's stash and a caller, so
  * that moving a batch between the global lists and a per-CPU stash (which does
@@ -314,7 +328,7 @@ u64 pmm_alloc_order(int order)
             __atomic_store_n(&frame_ref[addr >> 12], 1, __ATOMIC_RELAXED);
         irq_restore(f);
         /* A frame changed hands: memory flows again, so a shortage that
-         * killed somebody earlier may kill again (mm/oom.c). */
+         * killed somebody earlier may kill again (kernel/mm/oom.c). */
         oom_frame_granted();
         return addr;
     }
@@ -359,6 +373,29 @@ void pmm_free_order(u64 pa, int order)
     buddy_put_locked(pa, order);
     __atomic_fetch_add(&free_pg, 1UL << order, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&pmm_lock, flags);
+}
+
+/* Pressure reclaim: hand this CPU's stashed frames back to the buddy.  The
+ * stash is private to its CPU and only touched here with IRQs off, so no IPI
+ * or cross-CPU protocol is needed -- a fault path calls this on its own CPU.
+ * free_pg does not move: a frame in the stash already counts as free, this
+ * only shortens the path back to the global lists. */
+u32 pmm_drain_stash(void)
+{
+    struct cpu_info *ci = this_cpu_data();
+    u64 f = irq_save();
+    u32 n = (u32)ci->pcache_n;
+    if (!n) {
+        irq_restore(f);
+        return 0;
+    }
+    u64 flags;
+    spin_lock_irqsave(&pmm_lock, &flags);
+    for (u32 i = 0; i < n; i++) buddy_put_locked(ci->pcache[i], 0);
+    ci->pcache_n = 0;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    irq_restore(f);
+    return n;
 }
 
 u64 pmm_free_bytes(void)

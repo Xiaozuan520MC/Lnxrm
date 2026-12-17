@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* MAP_SHARED's shared-frame cache -- see include/mm/filepage.h for the
  * contract (who owns a reference, why MAP_PRIVATE stays out of it, and why
@@ -139,6 +153,34 @@ void filepage_drop_file(struct file *f)
         }
     }
     spin_unlock_irqrestore(&fp_lock, iflags);
+}
+
+/* Pressure reclaim: drop entries only the cache can still reach.  The
+ * frame's owner count is the whole test -- one holder means the cache
+ * itself (no PTE maps it and no channel's own reference pins it), and
+ * whoever unmapped it already wrote the bytes back (munmap/exit/exec).
+ * Entries at two or more are somebody's live memory and stay. */
+u32 filepage_reclaim(void)
+{
+    u32 n = 0;
+    u64 iflags;
+    spin_lock_irqsave(&fp_lock, &iflags);
+    for (u32 b = 0; b < FP_BUCKETS; b++) {
+        struct filepage **link = &fp_tab[b];
+        while (*link) {
+            struct filepage *e = *link;
+            if (pmm_refcount(e->pa) != 1) {
+                link = &e->next;
+                continue;
+            }
+            *link = e->next;
+            kfree(e);
+            pmm_free(e->pa);
+            n++;
+        }
+    }
+    spin_unlock_irqrestore(&fp_lock, iflags);
+    return n;
 }
 
 #ifdef CONFIG_KTEST

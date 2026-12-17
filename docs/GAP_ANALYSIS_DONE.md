@@ -50,7 +50,7 @@
 
 - **2026-11-15 PP2 可观测性最小集**：新增 `klog.h`/`klog.c`/`backtrace.c`/`t_klog.c`。loglevel 四级、只过滤控制台、环恒录；崩溃环 96 槽 ×160 B，panic 路径锁一律 `spin_trylock`；backtrace 帧指针走链，`Makefile` 加 `-fno-omit-frame-pointer`。
 
-- **2026-11-15 PP3 `pipe(47)`**：新增 `pipe.h`/`fs/pipe.c`/`t_pipe.c`；`LNXRM_SYSCALL_LAST` 46→47、`LNXRM_EPIPE=-32`（信号表无 SIGPIPE 号，只回 errno 不发信号）。
+- **2026-11-15 PP3 `pipe(47)`**：新增 `pipe.h`/`kernel/fs/pipe.c`/`t_pipe.c`；`LNXRM_SYSCALL_LAST` 46→47、`LNXRM_EPIPE=-32`（信号表无 SIGPIPE 号，只回 errno 不发信号）。
 
 - **2026-11-15 PP4 shell `\|`/`<`/`>`**：只改用户态 `lsh.c`/`cat.c`，内核与 ABI 零改动。
 
@@ -116,7 +116,7 @@
 
 - **2026-12-02 ld.so RELRO + BIND_NOW**：`ld.so` 记录主程序（`AT_PHDR` 的 phdrs）和每个 DT_NEEDED 对象的 `PT_GNU_RELRO`，并校验按页外扩后的区间完整落在一个 `PF_W && !PF_X` 的 PT_LOAD 内（畸形布局直接失败，避免误封 text 或相邻段）；所有对象完成 eager 重定位后，逐个 `mprotect(PROT_READ)` 封死 RELRO。绑定本来就是 eager（`.rela.plt` 在返回 entry 前全部 apply），本次补上 `DT_BIND_NOW`/`DT_FLAGS(DF_BIND_NOW)`/`DT_FLAGS_1(DF_1_NOW)` 解析与 PLT 元数据硬校验（`DT_JMPREL` 与 `DT_PLTRELSZ` 必须同现、`PLTRELSZ` 是 `Elf64_Rela` 整数倍、`DT_PLTREL == DT_RELA`），确保封印前每个 GOT 槽都已写。用户态所有 PIE/共享库/`.km` 链接加 `-Wl,-z,relro,-z,now`，readelf 审计：20 个动态程序、`libs4.so`、`libulib.so`、两个模块均有 `GNU_RELRO` + `BIND_NOW`；静态 `init` 不受影响。新增 `/bin/relro`：子进程写自己 `xputs` 的 GOT 槽（RELRO 内）应被 SIGSEGV 杀死、写 `.data` 应成功，输出 `relro.got=-9`/`relro.data=0`/`relro.PASS`，已并入 smoke shell 步骤；`make smoke` 290/290。
 
-- **2026-12-02 ld.so GNU hash + 符号版本化**：`nsyms` 不再只依赖 SYSV `DT_HASH`——GNU hash 从最大 bucket 沿 `chain[]` 走到 LSB 得到符号数（`DT_HASH.nchain` 存在时取较大值，缺失时用硬上限防畸形表），`[1, symoffset)` 的符号先线性补扫；查找按 bloom → bucket → chain，hash/名字命中后还要过版本匹配，版本不符必须继续走链。版本表通过 `DT_VERSYM/VERDEF(NUM)/VERNEED(NUM)` 读取：引用版本名按符号来源取（本对象已定义查 Verdef，未定义查 Verneed）；无版本引用绑定 base（index<=1）或默认版本（hidden 位为 0），显式版本引用按名字匹配（hidden 定义也可命中）；Verdef/Verneed 遍历有计数/硬上限与 `DT_STRSZ` 边界检查。构建改为程序、`libulib.so`、模块 `--hash-style=gnu`，`libs4.so` 保留 `--hash-style=sysv` 以同时覆盖回退路径；`libs4` 加 `lib/libs4.map` 与 `.symver`，导出 `s4_ver@VERS_1`（非默认）和 `s4_ver@@VERS_2`（默认）。`s4test` 同时引用两者，输出 `s4.ver.default=2`、`s4.ver.old=1`、`s4.pass`，smoke 新增 3 条检查；`make smoke` 293/293。
+- **2026-12-02 ld.so GNU hash + 符号版本化**：`nsyms` 不再只依赖 SYSV `DT_HASH`——GNU hash 从最大 bucket 沿 `chain[]` 走到 LSB 得到符号数（`DT_HASH.nchain` 存在时取较大值，缺失时用硬上限防畸形表），`[1, symoffset)` 的符号先线性补扫；查找按 bloom → bucket → chain，hash/名字命中后还要过版本匹配，版本不符必须继续走链。版本表通过 `DT_VERSYM/VERDEF(NUM)/VERNEED(NUM)` 读取：引用版本名按符号来源取（本对象已定义查 Verdef，未定义查 Verneed）；无版本引用绑定 base（index<=1）或默认版本（hidden 位为 0），显式版本引用按名字匹配（hidden 定义也可命中）；Verdef/Verneed 遍历有计数/硬上限与 `DT_STRSZ` 边界检查。构建改为程序、`libulib.so`、模块 `--hash-style=gnu`，`libs4.so` 保留 `--hash-style=sysv` 以同时覆盖回退路径；`libs4` 加 `kernel/lib/libs4.map` 与 `.symver`，导出 `s4_ver@VERS_1`（非默认）和 `s4_ver@@VERS_2`（默认）。`s4test` 同时引用两者，输出 `s4.ver.default=2`、`s4.ver.old=1`、`s4.pass`，smoke 新增 3 条检查；`make smoke` 293/293。
 
 - **2026-12-02 ld.so PT_TLS + TLS 重定位**：`ld.so` 读取主程序与每个 DSO 的 `PT_TLS`（校验模板落在一个 `PT_LOAD` 内、`filesz<=memsz`、对齐为 2 的幂且不超过一页），按 x86-64 Variant II 布局静态 TLS：依赖块从低地址依次对齐放置，**主程序块最后、紧贴 TP 下方**（lld 对 PIE 的 local-exec 偏移按 `st_value - ALIGN_UP(memsz, align)` 写死，必须如此），模块 ID 为 1-based 对象下标，每块基址记入 TCB 的 `module_base[]`。loader 分配 `total + struct lnxrm_tcb` 的匿名 RW 页，拷贝各模板的 `filesz`、清零其余，把 `self/nmod` 写入 TCB，并用 `arch_prctl(SET_FS)` 设 TP；`fork` 复制 FS 与地址空间，TLS 天然隔离。新增 `abi/lnxrm_tls.h` 统一 TCB/`tls_index` 布局，`libulib.so` 提供 `__tls_get_addr()`（静态块，无 DTV；本内核无 dlopen/线程）。`lookup` 改为返回“定义对象 + 原始 `st_value`”，新增 `DTPMOD64/DTPOFF64/DTPOFF32/TPOFF64/TPOFF32/GOTTPOFF` 处理；`TLSGD/TLSLD` 若残留则失败，`TLSDESC` 明确提示改用 `-mtls-dialect=gnu`。测试：`libs4.so` 的 `__thread s4_tls=5`/`s4_tls_zero` 产生 DTPMOD64/DTPOFF64 + `JUMP_SLOT __tls_get_addr`，`s4test` 的 `static __thread` 走 local-exec 并覆盖 `.tbss`；输出 `s4.tls.main=9`、`s4.tls.lib=5`、`s4.tls.zero=0`、`s4.tls.child.ok=1`、父进程值不变。`make smoke` 295/295。
 
@@ -159,3 +159,41 @@
   - **设备节点**：`/dev/fb0`（`FBIO_INFO/CLEAR/FILL/CHAR/PUTS/FLIP`）、`/dev/kbd0`、`/dev/mouse0`、`/dev/input0`（`read` 取事件/字节，`ioctl` 取 info，`INPUTIO_WAIT` 阻塞读）、`/dev/ps2-kbd`、`/dev/ps2-mouse`（open=claim、close=release、`PS2IO_CMD/IRQ`）、`/dev/dipc-kbd`、`/dev/dipc-mouse`（backing file 复用通道的 read/write/mmap/close）。open 时做能力门：fb 需 `CAP_FB`，其余需 `CAP_SYS_ADMIN`。
   - **编号**：删除 23 个私有号（fb 23-27/32、kbd 34-36、mouse 37-38、input 39-41、dipc 53-55、ps2 60-65），剩余 48 项压紧为 `0..47`，`ioctl=47`；`LNXRM_SYSCALL_LAST` 70→47。`ulib` 删除 `kkbd_*/kmouse_*/kinput_*/kdipc_*/kps2_*` 包装，`systest` 与 `ktest` 改为走 `/dev`（t_abi 硬钉 `SYS_rename=25`、`SYS_ioctl=47`）。
   - **实测**：`make smoke` **PASS 1446/1446 checks**（默认档 + 伪造 ext2 + `mem128`/`mem2048`/`dual-disk`/`iso`；`kvm` 档本机 SKIP）；ktest **177 cases / 5668 checks，0 failed，2 skipped**；`e2fsck -n build/disk.img` 无问题。另修 `userland/Makefile` 的模块依赖文件路径（`usero/mod/*.d` → `usero/pic/mod/*.d`）：此前头文件改动不会触发 `.km` 重编译，镜像里的模块仍带旧号（`ioctl=70`），`PS2IO_IRQ` 失败后模块静默退出、角色无人持有。
+
+- **2026-12-14 多线程/进程模型（M1–M6）**：
+  - **资源与执行流分开**：`struct task` 只留 `mm`/`files`/`fs`/`sig` 四个引用计数对象（`kernel/sched/process.c`）；每个对象**只有最后一个 `*_put` 能销毁**，`sys_exit` 只递减，reap 与无主 corpse 回收才真正释放；idle/内核上下文共用静态 `kernel_*` 资源集。`fork` 走全复制，`clone` 按 `CLONE_VM/FILES/FS/SIGHAND` 改取引用；`CLONE_THREAD` 要求 VM+SIGHAND，`CLONE_CHILD_CLEARTID` 由 `sys_exit` 清零。
+  - **信号**：处置表进入 `sighand`，进程内线程共享（每线程的屏蔽字与 pending 位仍在 `struct task`）；同步故障用 `send_signal(current, ...)` 精确投递，`kill(pid)` 走 `send_signal_group`（任一未屏蔽线程接手，全组屏蔽挂 `sighand->pending`，由 `do_signal_check` 原子领取），SIGKILL/SIGSTOP 发给全组。
+  - **futex**：仅 WAIT/WAKE，键 `(mm, uaddr)`，256 桶自旋锁；等待节点内嵌在 task 里，`sys_exit` 先 `futex_cleanup` 再放槽位。
+  - **内核栈**：每线程 32 KiB + 栈底一页不映射的 guard（`KSTACK_VMA` 的物理帧由 `pmm_reserve` 排除）；`#DF` 走 IST1，溢出时报 double fault 而不是 triple fault。
+  - **锁**：新增 `mm->lock`（VMA、`brk`、内存账）、`files->lock`（fd 表）与 futex 桶锁；缺页路径在锁内用 `vma_snapshot()` 取快照并加文件引用，分配帧与读文件全部出锁做。
+  - **测试**：systest 新增 `clone.*`/`futex.*` 判据；ktest 的 dipc 生命周期用例改为 `pmm_free_bytes() + kheap_cached_bytes()` 对照基线并核对 `kheap_used_bytes()`——`kfree` 不把腾空的堆页还给 buddy，原先"buddy 总量前后相等"的断言在本用例触发 bin 扩容时会误报泄漏一页。
+  - **实测**：`make smoke` **PASS 1488/1488 checks**（默认档 + 伪造 ext2 + `mem128`/`mem2048`/`dual-disk`/`iso`；`kvm` 档本机 SKIP，QEMU 报 `failed to initialize kvm: Permission denied`）；ktest **179 cases / 5741 checks，0 failed，2 skipped，1 个刻意警告**。
+
+- **2026-12-15 futex REQUEUE、内存回收与 pthread 压测**：
+  - **futex 扩展**：新增 `REQUEUE(3)`/`CMP_REQUEUE(4)`，六参形状 `(uaddr, op, nr_wake, nr_requeue, uaddr2, expected)`（与 Linux 同槽位）；两桶按桶地址升序取锁、同桶只取一次，返回"被唤醒数"（被搬走仍在睡的不计），`CMP_REQUEUE` 在双锁内复读用户字，不符回 `EAGAIN`。`sys_exit` 的 CLEARTID 唤醒走新增的 `futex_wake_word()`：按新键整链摘除、锁外唤醒。
+  - **pthread 层**：新增 `userland/lib/pthread.h`（header-only：create/join/mutex/cond）；cond 的 signal 是 `WAKE(1)`，broadcast 是"REQUEUE 到互斥字 + 在互斥字上 WAKE"，等待者回到普通加锁路径而不是被一起抛上运行队列。
+  - **ptest**：新增 `/bin/ptest`：互斥计数精确性、signal 恰好唤醒一个、broadcast 唤醒全部、6 波 create/join churn（每线程摸自己栈的两页，逼内核栈与堆页进出）；`smoke_test.py` 增加 ptest 步骤与 4 条判据。
+  - **内存回收**：`kheap_trim()` 把整页空闲 chunk 还给 buddy；`pmm_drain_stash()` 排空 per-CPU 帧缓存；新增 `filepage_reclaim()`（只回收 `pmm_refcount == 1` 的文件页）与统一入口 `mm_reclaim()`；缺页取帧失败时先回收再重试，仍失败才 OOM。ktest 新增 `t_reclaim` 三例，`t_oom` 增加注入用例并改为回收感知断言。
+  - **竞态修复一（僵尸内核栈）**：`switch_to` 不再在 `swtch` 前清 `prev->cpu_id`，改为切前发布 `this_cpu_data()->switch_prev`，由切入侧 `switch_finish()`（被唤醒任务从 `swtch` 返回后 / 新任务 `glue_first` 的 `swapgs` 前）清 `cpu_id`；reap 与无主 corpse 回收一律 `kstack_free_off_cpu()`（等 `cpu_id == -1`，超时宁可泄漏）。原实现允许回收方在 `swtch` 还没返回时释放当前栈，实测 #DF（rip=`vmm_switch_to`、rsp 落在已回收栈上）。
+  - **竞态修复二（futex 假唤醒）**：`futex_wait` 未设 `sleep_until`，`sched_tick` 的 `jiffies >= sleep_until`（默认 0）每个 tick 把全部 futex 等待者假唤醒——WAKE(1) 退化成广播、REQUEUE 与定时器赛跑。现按 pipe/input 同一写法置 `~0ULL`（无期限），只有 WAKE/信号能结束等待。修前默认档 smoke 稳定报 `ptest.cond.signal=0` 与 `futex.requeue` 偶发失败，修后隔离连跑两次与 smoke 均绿。
+  - **测试**：systest 新增 `futex.requeue*` 三条与 `clone join sleeps on CLEARTID`；ktest 新增 `futex/test_futex_requeue`（假等待者钉桶，覆盖部分搬移/CMP 拒绝/退出摘链）。
+  - **实测**：`smoke_test.py --flavours default` **PASS 363/363 checks**（含伪造 ext2 两例；`kvm` 档本机 SKIP，QEMU 报 `failed to initialize kvm: Permission denied`）；ktest **183 cases / 5791 checks，0 failed，2 skipped**（early 25/415、mm 18/462、late 140/4914）。
+
+- **2026-12-15 目录重组与测试合并**：
+  - **目录**：`kernel/` 只留核心文件与 `sched/`；`drivers/`、`fs/`、`ipc/`、`lib/`、`mm/` 提到项目顶层（2026-12-17 移回 `kernel/`，见末条）；原 `kernel/irq/` 的 ACPI/APIC 进 `arch/x86_64/acpi/`、ISR 进 `arch/x86_64/`；启动汇编与三个链接脚本进 `arch/x86_64/boot/`；x86_64 专用头文件集中在 `arch/x86_64/include/`（`boot.h`、`io.h`、`cpu.h`、`acpi.h`、`apic.h`），包含写法不变、由 `-Iarch/x86_64/include` 解析。`include/fs/{ext2,fat32,disk}.h` 与 `kernel/fs/ext2` 单层化同批落地。
+  - **合并**：`kernel/percpu.c`（per-CPU 表/GS base）与 `kernel/smp.c`（trampoline/`smp_init`/`ap_main`）合成 `kernel/smp_percpu.c`——同一份"一颗 CPU 从 reset 到调度"的阅读顺序。
+  - **测试合并**：`userland/lib/tlib/` 收纳所有测试专用件（`pthread.h`、`s4lib.c`/`libs4.map`、`dl1lib.c`、`m2*.c`）与四个套件实现（`t_ptest.c`/`t_relro.c`/`t_s4.c`/`t_dl.c`，入口 `run_*()` 见 `tlib.h`）；`bin/` 里 `ptest/relro/s4test/dltest` 四个程序删除，统一为 `/bin/systest` 的 `argv[1]` 子命令（`systest ptest|relro|s4test|dltest`，无参数跑原 syscall 全集）。systest 的链接并入原 dltest 的 `-lulib -ls4 -lm2base`、`-z nocopyreloc` 与 `rpath=/lib/m2`；smoke 的四步改为子命令调用。
+  - **实测**：KTEST=0/1 构建通过；ktest **183 cases / 5791 checks，0 failed，2 skipped**；默认档 `smoke_test.py --flavours default` **PASS 355/355 checks**（较合并前 363 少 8 条，正是四个被删二进制各自的 "user ELF" 与 "/bin/… on image" 产物检查）；目录重排后的普通内核实测 5.9 s 到 `root@lnxrm$`。
+
+- **2026-12-17 源码注释清理**：
+  - **范围**：`kernel/ arch/ include/ ktest/ userland/ scripts/` 下的 `.c/.h/.S/.asm/.ld/.py`；`docs/` 不动。
+  - **删除**：日期；里程碑/任务号（S1–S5.x、M1–M6、C1–C72、P0-2、four.x、PP2/PP3、OBS-x）；历史叙事（`was`/`used to`/`previously`/`原先`/`此前`/`收口`/`落地`）；逐行复述代码的注释；超过 6 行且无约束含义的设计哲学段；对已删除实现的引用（`kernel/rust/smp.rs`、`smp.cpp`、`lib.rs`、`ide.c`、`knew.cpp`/`ahci.cpp`、`uart.rs`）。
+  - **保留**：锁序/并发不变式、失败路径与回滚原因、ABI 与汇编偏移契约、盘上格式边界、测试输出 tag。代码注释不再引用 C/S/M 编号，编号只留在 GAP 账目里。
+  - **顺带修正的过期断言**：`include/mm/vma.h` 的 VMA 链表由 `mm->lock` 保护（原写 “single owner and unlocked”）；`ktest/t_cpu.c` 的 IDT 说明改为 `#DF` 使用 IST1（原写 “无 fault stack”）；`ktest/t_vfs.c` 删掉 Rust/C++ 迁移删除史；`kernel/main.c` 修好残缺的 `kernel_spawn` 注释。
+  - **实测**：`make -j8 all build/disk.img` 与 `make -j8 KTEST=1 all` 通过；普通内核 **5.7 s** 到 `root@lnxrm$`，无 panic/#PF；零行为改动。
+
+- **2026-12-17 子目录收回 `kernel/`、`image` 移入 `docs/`**：
+  - `drivers/`、`fs/`、`ipc/`、`lib/`、`mm/` 从项目顶层移回 `kernel/`；`Makefile` 的 `KERN_SRC_C` 改为 `find kernel`，`inflate` 规则指向 `kernel/lib/inflate.c`。
+  - `image/bitcat.svg` → `docs/image/bitcat.svg`，README 图标路径同步。
+  - 源码注释与文档中的 `drivers/…`、`fs/…`、`ipc/…`、`lib/…`、`mm/…` 路径统一加 `kernel/` 前缀；`CODEBASE_OVERVIEW.md` 目录地图与 `BUILD.md` 构建链重画。
+  - **实测**：`make clean && make -j8 all build/disk.img`、`make -j8 KTEST=1 all` 通过；普通内核 5.7 s 到 `root@lnxrm$`，无 panic/#PF。

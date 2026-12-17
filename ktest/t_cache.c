@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* Block cache tests: victim policy, coherence and lock discipline.
  *
@@ -17,8 +31,8 @@
  * of their own behind. */
 #include <sys/ktest.h>
 #include <console.h>
-#include <disk.h>
-#include <fat32.h>
+#include <fs/disk.h>
+#include <fs/fat32.h>
 #include "kblk.h"
 
 /* The mounted volume, or a skip if there is none (same rule as t_ioerr.c). */
@@ -91,7 +105,7 @@ static void test_lru_victim_is_the_least_recently_used(void)
     u8 buf[CACHE_SECTOR_SIZE];
     for (int i = 0; i < CACHE_ENTRIES; i++)
         K_ASSERT_EQ(blk_cache_read(dev, base + i, buf), 0);
-    K_ASSERT_EQ(blk_cache_read(dev, base, buf), 0);    /* touch S0 -> MRU */
+    K_ASSERT_EQ(blk_cache_read(dev, base, buf), 0);    /* touch sector 0 -> MRU */
     K_ASSERT_EQ(blk_cache_read(dev, base + 64, buf), 0); /* needs a slot */
 
     struct blk_cache_stats s;

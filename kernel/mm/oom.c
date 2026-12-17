@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* The out-of-memory killer.
  *
@@ -38,7 +52,11 @@ static bool oom_killable(const struct task *t)
     if (t->cred.kind == CRED_KXLD) return false;   /* kernel threads */
     if (t->state == T_EMBRYO || t->state == T_ZOMBIE) return false;
     if (t->signal_pending & (1ULL << SIGKILL)) return false; /* already dying */
-    if (t->mem_pages == 0) return false;           /* nothing to reclaim */
+    /* A task with no address space (a half-built slot, or a kernel context
+     * that never got one) would free nothing; t->mm is checked before the
+     * dereference because the ktest fakes and the slot recycler can leave it
+     * NULL for an instant. */
+    if (!t->mm || t->mm->mem_pages == 0) return false; /* nothing to reclaim */
     return true;
 }
 
@@ -53,7 +71,7 @@ struct task *oom_select_victim(void)
     int i = 0;
     for (struct task *t = task_iter(&i); t; t = task_iter(&i)) {
         if (!oom_killable(t)) continue;
-        if (!best || t->mem_pages > best->mem_pages) best = t;
+        if (!best || t->mm->mem_pages > best->mm->mem_pages) best = t;
     }
     return best;
 }
@@ -76,7 +94,7 @@ bool oom_kill_largest(void)
 
     __atomic_store_n(&oom_killed, true, __ATOMIC_RELAXED);
     kprintf("[oom] frame allocation failed: killing pid %u (%s), %lu pages\n",
-            (unsigned)v->pid, v->name, v->mem_pages);
+            (unsigned)v->pid, v->name, v->mm->mem_pages);
     send_signal(v, SIGKILL);
     return true;
 }

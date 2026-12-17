@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* shm_open(51) / shm_unlink(52) -- named shared-memory objects.  NOTHING HERE
  * MAY PARK (no LAPIC timer at KTEST_LATE); cases start on vmas==NULL and
@@ -59,7 +73,7 @@ static void shm_name_done(void)
  * a kernel self-test has no user-mode store of its own. */
 static void set_name(const char *s)
 {
-    u64 pa = vmm_translate_in(current->pml4, name_va);
+    u64 pa = vmm_translate_in(current->mm->pml4, name_va);
     K_EXPECT(pa != 0);
     if (pa) memcpy((void *)PHYS_TO_VIRT(pa), s, strlen(s) + 1);
 }
@@ -71,7 +85,7 @@ static void set_name(const char *s)
  * rather than only at the end. */
 static void test_shm_names(void)
 {
-    K_EXPECT(current->vmas == NULL);
+    K_EXPECT(current->mm->vmas == NULL);
     u32 live0 = shm_live_objects();
 
     if (!shm_name_page()) return;
@@ -135,7 +149,7 @@ static void test_shm_names(void)
         K_EXPECT(b >= 0);
         if (b >= 0) {
             K_EXPECT(b != a);
-            K_EXPECT(current->fds[a] == current->fds[b]); /* one object, one file */
+            K_EXPECT(current->files->fds[a] == current->files->fds[b]); /* one object, one file */
             K_EXPECT_EQ(shm_live_objects(), live0 + 1);
             K_EXPECT_EQ(syscall_probe(SYS_close, (u64)b, 0, 0), 0);
         }
@@ -156,16 +170,16 @@ static void test_shm_names(void)
     }
 
     shm_name_done();
-    K_EXPECT(current->vmas == NULL);
+    K_EXPECT(current->mm->vmas == NULL);
 }
 KTEST("shm", KTEST_LATE, test_shm_names);
 
 /* ================= one frame for two descriptors ================= */
 static void test_shm_shared_frame(void)
 {
-    K_EXPECT(current->vmas == NULL);
+    K_EXPECT(current->mm->vmas == NULL);
     u64 fp0 = filepage_resident();
-    u64 pages0 = vmm_count_user_pages(current->pml4);
+    u64 pages0 = vmm_count_user_pages(current->mm->pml4);
     u64 free0 = pmm_free_bytes();
     u32 live0 = shm_live_objects();
 
@@ -181,8 +195,8 @@ static void test_shm_shared_frame(void)
     long m1 = -1, m2 = -1;
     if (fd1 >= 0 && fd2 >= 0) {
         /* The design, in one line: two INDEPENDENT opens of one name share
-         * one struct file, so mm/filepage.c cannot tell them apart. */
-        K_EXPECT(current->fds[fd1] == current->fds[fd2]);
+         * one struct file, so kernel/mm/filepage.c cannot tell them apart. */
+        K_EXPECT(current->files->fds[fd1] == current->files->fds[fd2]);
         K_EXPECT_EQ(shm_live_objects(), live0 + 1);
 
         m1 = syscall_probe6(SYS_mmap, 0, PAGE_SIZE, LNXRM_PROT_READ | LNXRM_PROT_WRITE,
@@ -202,13 +216,13 @@ static void test_shm_shared_frame(void)
 
         /* Writable at once and never copy-on-write: MAP_SHARED shares the
          * frame's ownership, it does not fork it. */
-        K_EXPECT(vmm_user_pte(current->pml4, (u64)m1) & PG_W);
-        K_EXPECT(!(vmm_user_pte(current->pml4, (u64)m1) & PG_COW));
+        K_EXPECT(vmm_user_pte(current->mm->pml4, (u64)m1) & PG_W);
+        K_EXPECT(!(vmm_user_pte(current->mm->pml4, (u64)m1) & PG_COW));
 
         /* A store into the frame is every mapping of it, immediately. */
         memcpy((void *)PHYS_TO_VIRT(pa1), "SHM!", 5);
         K_EXPECT_EQ(memcmp((void *)PHYS_TO_VIRT(pa2), "SHM!", 5), 0);
-        K_EXPECT_EQ(memcmp((void *)PHYS_TO_VIRT(vmm_translate_in(current->pml4, (u64)m2)),
+        K_EXPECT_EQ(memcmp((void *)PHYS_TO_VIRT(vmm_translate_in(current->mm->pml4, (u64)m2)),
                            "SHM!", 5),
                     0);
     }
@@ -227,9 +241,9 @@ static void test_shm_shared_frame(void)
     K_EXPECT_EQ(shm_live_objects(), live0);
 
     shm_name_done();
-    K_EXPECT(current->vmas == NULL);
-    K_EXPECT_EQ(vmm_count_user_pages(current->pml4), pages0);
-    K_EXPECT_EQ(current->mem_pages, pages0);
+    K_EXPECT(current->mm->vmas == NULL);
+    K_EXPECT_EQ(vmm_count_user_pages(current->mm->pml4), pages0);
+    K_EXPECT_EQ(current->mm->mem_pages, pages0);
     K_EXPECT_EQ(pmm_free_bytes(), free0);
 }
 KTEST("shm", KTEST_LATE, test_shm_shared_frame);
@@ -237,9 +251,9 @@ KTEST("shm", KTEST_LATE, test_shm_shared_frame);
 /* ================= lifetime: name, bytes, and the door between them ====== */
 static void test_shm_lifecycle(void)
 {
-    K_EXPECT(current->vmas == NULL);
+    K_EXPECT(current->mm->vmas == NULL);
     u64 fp0 = filepage_resident();
-    u64 pages0 = vmm_count_user_pages(current->pml4);
+    u64 pages0 = vmm_count_user_pages(current->mm->pml4);
     u64 free0 = pmm_free_bytes();
     u32 live0 = shm_live_objects();
 
@@ -285,14 +299,14 @@ static void test_shm_lifecycle(void)
 
         /* ---- write-back reports the page clean and stores nothing: the
          * frames ARE the object, so a flush has nowhere to put bytes ---- */
-        u64 pte = vmm_user_pte(current->pml4, (u64)m2);
-        vmm_user_pte_write(current->pml4, (u64)m2, pte | PG_D);
-        K_EXPECT_EQ(vma_writeback(current, current->pml4, 0, MMAP_TOP), 1);
-        K_EXPECT(!(vmm_user_pte(current->pml4, (u64)m2) & PG_D));
-        K_EXPECT_EQ(memcmp((void *)PHYS_TO_VIRT(vmm_translate_in(current->pml4, (u64)m2)),
+        u64 pte = vmm_user_pte(current->mm->pml4, (u64)m2);
+        vmm_user_pte_write(current->mm->pml4, (u64)m2, pte | PG_D);
+        K_EXPECT_EQ(vma_writeback(current, current->mm->pml4, 0, MMAP_TOP), 1);
+        K_EXPECT(!(vmm_user_pte(current->mm->pml4, (u64)m2) & PG_D));
+        K_EXPECT_EQ(memcmp((void *)PHYS_TO_VIRT(vmm_translate_in(current->mm->pml4, (u64)m2)),
                            "LIVE", 5),
                     0); /* still there -- nothing overwrote it */
-        K_EXPECT_EQ(vfs_file_size_now(current->fds[fd2]), PAGE_SIZE); /* fixed */
+        K_EXPECT_EQ(vfs_file_size_now(current->files->fds[fd2]), PAGE_SIZE); /* fixed */
     }
 
     /* ---- unlink while a descriptor is open: the NAME goes, the object
@@ -312,7 +326,7 @@ static void test_shm_lifecycle(void)
     if (m3 > 0 && m2 > 0) {
         u64 pa3 = map_in(m3);
         K_EXPECT(pa3 != 0);
-        K_EXPECT_EQ(pa3, vmm_translate_in(current->pml4, (u64)m2));
+        K_EXPECT_EQ(pa3, vmm_translate_in(current->mm->pml4, (u64)m2));
         K_EXPECT_EQ(filepage_resident(), fp0 + 1);
     }
 
@@ -325,9 +339,9 @@ static void test_shm_lifecycle(void)
     K_EXPECT_EQ(filepage_resident(), fp0);
 
     shm_name_done();
-    K_EXPECT(current->vmas == NULL);
-    K_EXPECT_EQ(vmm_count_user_pages(current->pml4), pages0);
-    K_EXPECT_EQ(current->mem_pages, pages0);
+    K_EXPECT(current->mm->vmas == NULL);
+    K_EXPECT_EQ(vmm_count_user_pages(current->mm->pml4), pages0);
+    K_EXPECT_EQ(current->mm->mem_pages, pages0);
     K_EXPECT_EQ(pmm_free_bytes(), free0);
 }
 KTEST("shm", KTEST_LATE, test_shm_lifecycle);

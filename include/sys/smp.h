@@ -1,8 +1,20 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
-/* SMP initialization: AP startup via INIT-SIPI-SIPI.
- * C-compatible header — the former include/cpp/smp.hpp wrapper was folded
- * in with the pure-C rewrite (kernel/core/smp.c). */
+/* SMP initialization: AP startup via INIT-SIPI-SIPI. */
 #pragma once
 #include <types.h>
 
@@ -18,7 +30,7 @@ extern "C" {
 /* How long to wait for an AP to signal ready. QEMU APs respond within
  * ~20 ms; a dead APIC ID probe burns this full budget (twice on the
  * fallback probe path), so keep it tight — 100 ms is still 5x the
- * observed time.  (Lived in include/cpp/smp.hpp until the C rewrite.) */
+ * observed time. */
 #define AP_STARTUP_TIMEOUT_MS 100
 
 /* AP trampoline code (must be at physical address < 1 MiB). */
@@ -58,7 +70,7 @@ struct trampoline_data {
 /* Located at a fixed physical address for trampoline access. */
 #define TRAMPOLINE_CODE_PHYS 0x8000UL
 /* Shared data block the trampoline reads (layout of struct trampoline_data
- * above; identity-mapped).  Was rust/smp.rs's TRAMPOLINE_DATA_PHYS. */
+ * above; identity-mapped). */
 #define TRAMPOLINE_DATA_PHYS 0x9000UL
 
 /* AP GDT placed right after trampoline code (physical, below 1 MiB).

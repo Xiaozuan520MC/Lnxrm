@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 #pragma once
 #include <stdint.h>
@@ -67,9 +81,20 @@ static inline long sys_call6(long n, long a, long b, long c, long d, long e, lon
     return r;
 }
 
+static inline long sys_call5(long n, long a, long b, long c, long d, long e)
+{
+    long r;
+    register long arg4 asm("r10") = d;
+    register long arg5 asm("r8") = e;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(arg4), "r"(arg5)
+                     : "rcx", "r11", "memory");
+    return r;
+}
+
 static inline long kread(int fd, void *buf, size_t n)
-{ return sys_call3(SYS_read, fd, (long)buf, n); }
-static inline long kwrite(int fd, const void *buf, size_t n)
+{ return sys_call3(SYS_read, fd, (long)buf, n); }static inline long kwrite(int fd, const void *buf, size_t n)
 { return sys_call3(SYS_write, fd, (long)buf, n); }
 /* open takes (path, flags) only: this kernel has no permission bits to
  * pass along, so there is deliberately no mode argument. */
@@ -81,6 +106,30 @@ static inline long klseek(int fd, long off, int whence)
 { return sys_call3(SYS_lseek, fd, off, whence); }
 static inline long kfork(void)
 { return syscall1(SYS_fork, 0); }
+/* futex(49): wait until *uaddr changes from `val` (op WAIT), or wake up to
+ * `val` sleepers on it (op WAKE).  Keyed on (mm, uaddr), so threads of one
+ * process meet here and two processes never do.  The kernel reads all six
+ * arguments (REQUEUE's count lives in the fourth), so the unused ones are
+ * passed as zero rather than left as whatever registers held. */
+static inline long kfutex(int *uaddr, long op, long val)
+{ return sys_call6(SYS_futex, (long)uaddr, op, val, 0, 0, 0); }
+/* The six-argument shape: REQUEUE(uaddr, op, nr_wake, nr_requeue, uaddr2)
+ * and CMP_REQUEUE(..., expected).  `nr_requeue` rides in the fourth slot
+ * (the `timeout` position) exactly as Linux arranges it, and the return is
+ * the number of waiters WOKEN. */
+static inline long kfutex6(int *uaddr, long op, long val, long val2, int *uaddr2,
+                           long val3)
+{
+    return sys_call6(SYS_futex, (long)uaddr, op, val, val2, (long)uaddr2, val3);
+}
+/* clone(48): flags, child stack top, parent-set-tid, child-set-tid, tls.
+ * `stack` is the child's %rsp on entry (0 keeps the caller's, which is what
+ * a plain fork-style clone wants); the child resumes after the syscall with
+ * rax = 0. */
+static inline long kclone(long flags, void *stack, int *ptid, int *ctid, void *tls)
+{
+    return sys_call5(SYS_clone, flags, (long)stack, (long)ptid, (long)ctid, (long)tls);
+}
 static inline long kexecve(const char *p, char **argv, char **envp)
 { return sys_call3(SYS_execve, (long)p, (long)argv, (long)envp); }
 static inline void kexit(int c)
@@ -183,7 +232,7 @@ static inline long krmdir(const char *path)
 static inline long krename(const char *oldpath, const char *newpath)
 { return sys_call3(SYS_rename, (long)oldpath, (long)newpath, 0); }
 
-/* M3: names with more than one reference.  `target` is the symlink's
+/* Names with more than one reference.  `target` is the symlink's
  * content, not a path this process resolves. */
 static inline long ksymlink(const char *target, const char *path)
 { return syscall2(SYS_symlink, (long)target, (long)path); }

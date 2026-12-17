@@ -1,4 +1,18 @@
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * Copyright 2026 Xiaozuan520MC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 
 /* VMA list -- see include/mm/vma.h for the contract.
  * Sorted singly-linked list, kmalloc'd nodes, one list per task, and every
@@ -30,27 +44,68 @@ static void vma_file_drop(const struct vma *v)
     if (v->file) vfs_close_file(v->file);
 }
 
-struct vma *vma_find(const struct task *t, u64 va)
+/* ---- list access ----
+ *
+ * Every reader and writer takes the owning mm's lock: threads share one
+ * address space, and the #PF demand pager walks the same list from interrupt
+ * context -- hence irqsave.  Callers that need MULTIPLE list operations to be
+ * atomic (mmap's check-then-insert) rely on each primitive doing its own
+ * check under the same lock; see vma_insert. */
+static struct vma *find_locked(struct mm_struct *mm, u64 va)
 {
-    if (!t) return NULL;
-    for (struct vma *v = t->vmas; v && v->start <= va; v = v->next)
+    for (struct vma *v = mm->vmas; v && v->start <= va; v = v->next)
         if (va < v->end) return v;
     return NULL;
 }
 
+struct vma *vma_find(const struct task *t, u64 va)
+{
+    if (!t || !t->mm) return NULL;
+    u64 fl;
+    spin_lock_irqsave(&t->mm->lock, &fl);
+    struct vma *v = find_locked(t->mm, va);
+    spin_unlock_irqrestore(&t->mm->lock, fl);
+    return v;
+}
+
 bool vma_overlaps(const struct task *t, u64 start, u64 end)
 {
-    if (!t || start >= end) return false;
+    if (!t || !t->mm || start >= end) return false;
+    u64 fl;
+    spin_lock_irqsave(&t->mm->lock, &fl);
+    bool hit = false;
     /* list is sorted: stop once the next VMA starts at or past the end */
-    for (struct vma *v = t->vmas; v && v->start < end; v = v->next)
-        if (v->end > start) return true;
-    return false;
+    for (struct vma *v = t->mm->vmas; v && v->start < end; v = v->next)
+        if (v->end > start) {
+            hit = true;
+            break;
+        }
+    spin_unlock_irqrestore(&t->mm->lock, fl);
+    return hit;
+}
+
+bool vma_snapshot(struct task *t, u64 va, struct vma *out)
+{
+    if (!t || !t->mm) return false;
+    u64 fl;
+    spin_lock_irqsave(&t->mm->lock, &fl);
+    struct vma *v = find_locked(t->mm, va);
+    bool found = v != NULL;
+    if (found) {
+        *out = *v;
+        out->next = NULL;
+        /* The fault runs with the lock dropped (it allocates frames and may
+         * read a file), so the file must outlive the snapshot. */
+        if (out->file) __sync_fetch_and_add(&out->file->refcnt, 1);
+    }
+    spin_unlock_irqrestore(&t->mm->lock, fl);
+    return found;
 }
 
 int vma_insert(struct task *t, u64 start, u64 end, u32 prot, u32 flags,
                u64 file_off, struct file *file, struct dev *dev)
 {
-    if (!t || start >= end) return LNXRM_EINVAL;
+    if (!t || !t->mm || start >= end) return LNXRM_EINVAL;
     struct vma *v = kmalloc(sizeof(*v));
     if (!v) return LNXRM_ENOMEM;
     v->start = start;
@@ -61,11 +116,24 @@ int vma_insert(struct task *t, u64 start, u64 end, u32 prot, u32 flags,
     v->file = file; /* takes over the caller's reference (see vma.h) */
     v->dev = dev;
 
-    /* insert in start order (ascending), keeping `head` on the task */
-    struct vma **link = &t->vmas;
+    u64 fl;
+    spin_lock_irqsave(&t->mm->lock, &fl);
+    /* The overlap gate lives here too, not only in sys_mmap: two threads can
+     * pass the syscall-level check concurrently, and an overlapping insert
+     * would make routing and munmap ambiguous.  The loser gets EINVAL and
+     * its file reference back via the caller's failure path. */
+    for (struct vma *o = t->mm->vmas; o && o->start < end; o = o->next) {
+        if (o->end > start) {
+            spin_unlock_irqrestore(&t->mm->lock, fl);
+            kfree(v);
+            return LNXRM_EINVAL;
+        }
+    }
+    struct vma **link = &t->mm->vmas;
     while (*link && (*link)->start < start) link = &(*link)->next;
     v->next = *link;
     *link = v;
+    spin_unlock_irqrestore(&t->mm->lock, fl);
     return 0;
 }
 
@@ -90,10 +158,13 @@ static int vma_recut(struct task *t, struct vma *v, u64 vs, u64 ve)
 
 int vma_erase(struct task *t, u64 start, u64 end)
 {
-    if (!t || start >= end) return LNXRM_EINVAL;
+    if (!t || !t->mm || start >= end) return LNXRM_EINVAL;
+    u64 fl;
+    spin_lock_irqsave(&t->mm->lock, &fl);
     bool hit = false;
-    struct vma **link = &t->vmas;
+    struct vma **link = &t->mm->vmas;
 
+    int rc = LNXRM_EINVAL;
     while (*link) {
         struct vma *v = *link;
         if (v->start >= end) break;        /* sorted: nothing past here intersects */
@@ -113,7 +184,8 @@ int vma_erase(struct task *t, u64 start, u64 end)
              * BEFORE the start is rewritten (it is measured from the old one). */
             v->file_off += end - v->start;
             v->start = end;
-            return 0;
+            rc = 0;
+            goto out;
         }
         if (v->end <= end) {
             /* range cuts off the TAIL: v ends inside the range.  The
@@ -126,10 +198,13 @@ int vma_erase(struct task *t, u64 start, u64 end)
          * [v->start, start) and add the surviving tail [end, v->end) */
         u64 tail_lo = end, tail_hi = v->end;
         v->end = start;
-        if (vma_recut(t, v, tail_lo, tail_hi) < 0) return LNXRM_ENOMEM;
-        return 0;
+        rc = vma_recut(t, v, tail_lo, tail_hi) < 0 ? LNXRM_ENOMEM : 0;
+        goto out;
     }
-    return hit ? 0 : LNXRM_EINVAL;
+    rc = hit ? 0 : LNXRM_EINVAL;
+out:
+    spin_unlock_irqrestore(&t->mm->lock, fl);
+    return rc;
 }
 
 /* Re-protect [start, end): count the re-cuts first, allocate every node
@@ -140,12 +215,24 @@ int vma_erase(struct task *t, u64 start, u64 end)
  * A new node inherits the file identity with its own start, which is what
  * keeps a split range's byte offsets right and its file reference counted
  * once per node. */
+static int vma_protect_locked(struct task *t, u64 start, u64 end, u32 prot);
+
 int vma_protect(struct task *t, u64 start, u64 end, u32 prot)
+{
+    if (!t || !t->mm || start >= end) return LNXRM_EINVAL;
+    u64 fl;
+    spin_lock_irqsave(&t->mm->lock, &fl);
+    int rc = vma_protect_locked(t, start, end, prot);
+    spin_unlock_irqrestore(&t->mm->lock, fl);
+    return rc;
+}
+
+static int vma_protect_locked(struct task *t, u64 start, u64 end, u32 prot)
 {
     if (!t || start >= end) return LNXRM_EINVAL;
 
     int need = 0;
-    for (const struct vma *v = t->vmas; v && v->start < end; v = v->next) {
+    for (const struct vma *v = t->mm->vmas; v && v->start < end; v = v->next) {
         if (v->end <= start) continue;                 /* stops before the range */
         if (v->start >= start && v->end <= end) continue; /* whole: re-prot in place */
         if (v->start < start && v->end > end) { need += 2; continue; } /* hole */
@@ -163,7 +250,7 @@ int vma_protect(struct task *t, u64 start, u64 end, u32 prot)
         pool = n;
     }
 
-    struct vma **link = &t->vmas;
+    struct vma **link = &t->mm->vmas;
     while (*link) {
         struct vma *v = *link;
         if (v->start >= end) break;                    /* sorted: past the range */
@@ -217,16 +304,24 @@ int vma_protect(struct task *t, u64 start, u64 end, u32 prot)
 
 int vma_dup(const struct task *src, struct task *dst)
 {
-    dst->vmas = NULL;
+    dst->mm->vmas = NULL;
     if (!src) return 0;
 
-    struct vma **link = &dst->vmas;
-    for (const struct vma *s = src->vmas; s; s = s->next) {
+    /* dst is a brand-new address space (nobody else can see it yet), but the
+     * SOURCE list is live: another thread may be mmap'ing.  Take src's lock
+     * for the walk; dst needs none. */
+    u64 fl = 0;
+    bool locked = src->mm && src->mm != dst->mm;
+    if (locked) spin_lock_irqsave(&src->mm->lock, &fl);
+
+    struct vma **link = &dst->mm->vmas;
+    for (const struct vma *s = src->mm->vmas; s; s = s->next) {
         /* Device memory is the mapping process's own: the child has not
          * claimed the device, so it must not inherit the window either. */
         if (s->dev) continue;
         struct vma *n = kmalloc(sizeof(*n));
         if (!n) {
+            if (locked) spin_unlock_irqrestore(&src->mm->lock, fl);
             vma_free_all(dst);
             return LNXRM_ENOMEM;
         }
@@ -236,14 +331,12 @@ int vma_dup(const struct task *src, struct task *dst)
         *link = n;
         link = &n->next;
     }
+    if (locked) spin_unlock_irqrestore(&src->mm->lock, fl);
     return 0;
 }
 
-void vma_free_all(struct task *t)
+void vma_free_list(struct vma *v)
 {
-    if (!t) return;
-    struct vma *v = t->vmas;
-    t->vmas = NULL;
     while (v) {
         struct vma *n = v->next;
         vma_file_drop(v);
@@ -252,13 +345,21 @@ void vma_free_all(struct task *t)
     }
 }
 
-/* ---- MAP_SHARED write-back (mm/filepage.h has the frame side of this) -- */
+void vma_free_all(struct task *t)
+{
+    if (!t || !t->mm) return;
+    struct vma *v = t->mm->vmas;
+    t->mm->vmas = NULL;
+    vma_free_list(v);
+}
+
+/* ---- MAP_SHARED write-back (kernel/mm/filepage.h has the frame side of this) -- */
 u64 vma_writeback(struct task *t, u64 pml4, u64 lo, u64 hi)
 {
     if (!t || !pml4 || lo >= hi) return 0;
     u64 npages = 0;
 
-    for (struct vma *v = t->vmas; v; v = v->next) {
+    for (struct vma *v = t->mm->vmas; v; v = v->next) {
         if (v->start >= hi) break;        /* sorted: nothing past the range */
         if (v->end <= lo) continue;       /* stops before the range */
         if (v->dev) continue;             /* device memory: nothing to write back */
@@ -304,7 +405,7 @@ void vma_fork_shared(struct task *t, u64 parent_pml4, u64 child_pml4)
 {
     if (!t || !parent_pml4 || !child_pml4) return;
 
-    for (struct vma *v = t->vmas; v; v = v->next) {
+    for (struct vma *v = t->mm->vmas; v; v = v->next) {
         if (v->dev) continue; /* not COW'd, so nothing to undo */
         if (!v->file || !(v->flags & LNXRM_MAP_SHARED)) continue;
         for (u64 va = v->start; va < v->end; va += PAGE_SIZE) {

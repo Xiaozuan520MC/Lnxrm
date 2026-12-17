@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xiaozuan520MC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """lnxrm end-to-end gate: host build-script tests + build + QEMU boot + matrix.
 
@@ -64,11 +76,11 @@ SERIAL_LOG = os.path.join(SMOKE_DIR, "serial.log")
 def serial_log_path(smp, flavour="default"):
     """Transcript path for one boot flavour.
 
-    The -smp 2 default keeps the historical serial.log that other tooling
-    greps; every other CPU count gets its own file so running one flavour
-    does not silently overwrite the transcript of the other.  C68: a matrix
-    flavour gets a name of its own, so "the 128 MiB boot" and "the ISO boot"
-    leave separate evidence behind."""
+    The -smp 2 default keeps serial.log, the name other tooling greps; every
+    other CPU count gets its own file so running one flavour does not
+    silently overwrite the transcript of the other.  A matrix flavour gets a
+    name of its own, so "the 128 MiB boot" and "the ISO boot" leave separate
+    evidence behind."""
     if flavour == "default":
         return SERIAL_LOG if smp == 2 else os.path.join(
             SMOKE_DIR, "serial-smp%d.log" % smp)
@@ -293,11 +305,10 @@ def abi_define(name):
 
     A child killed by a signal exits with `-sig`, and the ENOSYS tags below
     spell the last legal syscall number, so those tags all depend on numbers
-    this file must not restate.  Writing them here was fine while the tables
-    were frozen; the 2026-11-07 signal compaction (15 numbers nothing used)
-    moved SIGTERM 15 -> 10 and SIGSEGV 11 -> 9, and the mmap batch pushed
-    LNXRM_SYSCALL_LAST 31 -> 44, each of which would have quietly falsified
-    tags.  Reading the header keeps the next change from doing the same."""
+    this file must not restate: a restated value would quietly falsify them
+    after any header change (a renumbered signal, a larger SIGNO max, a new
+    syscall number).  Reading the header keeps the next change from doing
+    the same."""
     path = os.path.join(ROOT, "include", "abi", "lnxrm_abi.h")
     with open(path, encoding="utf-8") as fh:
         m = re.search(r"^#define\s+LNXRM_%s\s+(\d+)\s*$" % name, fh.read(), re.M)
@@ -312,13 +323,13 @@ SYSCALL_LAST = abi_define("SYSCALL_LAST")
 SYSTEST_TAGS = [
     ("uname.ret", br"uname\.ret=0"),
     ("unknown.99 = -ENOSYS", br"unknown\.99=-38"),
-    # 钉住内核回显的 "unknown syscall N" 再等 -38：过去只等一个 -38，
-    # 当 33 成为合法编号（sync）时会跨行误匹配到下一条的 -38 而假通过。
- # 39/40 在 （统一输入队列 input_pop/info）成为真编号，钉号
-    # 随表尾走：systest 的 past 表总是 LAST+1..+3，这里跟着同一个表尾。
- # mmap 批次把 LAST 从 31 提到 44 时，这里还写着 42/43，
-    # 三条判据全落空（past.45 打出来没人验），故与 systest 的 past 表
-    # 一起从表尾现算。
+    # Pin the kernel's "unknown syscall N" echo before accepting -38: a bare
+    # -38 could match across lines once 33 became a legal number (sync),
+    # passing falsely.
+    # A number that later becomes real (e.g. 39/40, the unified input queue)
+    # must not be hard-coded here, so these values follow the table tail:
+    # systest's past table is always LAST+1..+3 and this file computes the
+    # same tail.
 ] + [
     ("past.%d = -ENOSYS" % _n,
      br"past\.%d=[\s\S]{0,60}?unknown syscall %d[\s\S]{0,60}?-38"
@@ -562,10 +573,12 @@ SYSTEST_TAGS = [
     # is synced (and the volume still usable), before the long tail above
     ("sync returns zero", br"sync\.ret=0"),
     ("sync write landed", br"sync\.wrote=12"),
-    # M3: 硬链接与软链接。ext2 是唯一支持它们的根卷，所以这组判据检查：
-    # 两个名字一个 inode、删一个另一个仍可读；软链接自己的类型/长度、
-    # stat/open 跟随、readlink 原文返回；以及路径解析的三条边界（路径中间
-    # 的目录链接、悬空、循环、file/）。
+    # Hard links and symlinks.  ext2 is the only root volume that supports
+    # them, so this group of criteria checks: two names sharing one inode,
+    # with the other still readable after one is removed; a symlink's own
+    # type and length, stat/open following it, readlink returning the stored
+    # bytes; and the three path-resolution edges (a directory link in the
+    # middle of a path, dangling, a loop, file/).
     ("m3 dir created", br"m3\.dir\.mkdir=0\b"),
     ("m3 file written", br"m3\.file\.write=12\b"),
     ("m3 hard link created", br"m3\.hard\.create=0\b"),
@@ -609,6 +622,11 @@ SYSTEST_TAGS = [
     ("m3 trailing-slash probe link created", br"m3\.sym\.trailing\.create=0\b"),
     ("m3 link-to-file with a slash = -ENOTDIR",
      br"m3\.sym\.file\.trailing=-20\b"),
+    # 48/49: a joiner sleeps on the CLEARTID word instead of polling it, and
+    # REQUEUE moves a sleeper to another word before that word wakes it.
+    ("clone join sleeps on CLEARTID", br"clone\.join\.futex=1\b"),
+    ("futex.requeue moved a sleeper", br"futex\.requeue=1\b"),
+    ("futex wake happened on the requeued word", br"futex\.requeue\.wake=1\b"),
     ("systest.done = 1", br"systest\.done=1"),
 ]
 
@@ -1105,8 +1123,8 @@ def run_shell_steps(report, guest, args):
          "modinfo reads the .km manifest")
     step("modinfo /mod/ps2-keyboard.km", br"kmod\.flags=1",
          "modinfo reports the managed flag")
-    step("relro", br"relro\.PASS", "RELRO/BIND_NOW enforced")
-    region = step("s4test", br"s4\.pass", "s4test versioned symbols")
+    step("systest relro", br"relro\.PASS", "RELRO/BIND_NOW enforced")
+    region = step("systest s4test", br"s4\.pass", "s4test versioned symbols")
     if region is not None:
         report.add("s4test default version", b"s4.ver.default=2" in region,
                    "unversioned reference did not bind VERS_2")
@@ -1125,7 +1143,7 @@ def run_shell_steps(report, guest, args):
     # P3: dlopen/dlclose against /lib/libdl1.so, which is never a link-time
     # dependency of any program -- the module, its libs4 dependency and its
     # constructors/destructors can only come from the loader.
-    region = step("dltest", br"dltest\.pass", "dltest dlopen/dlclose")
+    region = step("systest dltest", br"dltest\.pass", "dltest dlopen/dlclose")
     if region is not None:
         report.add("dltest constructor/destructor",
                    region.count(b"dl1.ctor") >= 4 and
@@ -1165,7 +1183,7 @@ def run_shell_steps(report, guest, args):
                    region.find(b"m2.alt.d1") > region.find(b"m2.alt.d2"),
                    "interposition or INIT/FINI_ARRAY order wrong")
     step("cat /README.md", re.escape(README_LINE), "cat /README.md")
-    # M3: /bin/ln from the shell.  The cleanup runs first because every
+    # /bin/ln from the shell.  The cleanup runs first because every
     # matrix flavour boots the same disk image -- the second flavour would
     # otherwise find the names the first one left and ln would answer EEXIST.
     # Short names on purpose: the 16550 can still lose a byte inside a
@@ -1202,6 +1220,21 @@ def run_shell_steps(report, guest, args):
                    b"[PANIC]" not in region)
     else:
         report.add("shell: send 'systest'", False, "stdin closed")
+
+    # pthread stress: mutex contention, cond signal/broadcast (broadcast is
+    # the futex REQUEUE path) and create/join churn.  These are behaviour
+    # tags, not mere output: a lost wakeup or a broken requeue turns one of
+    # them to 0 instead of hanging the step.
+    region = step("systest ptest", br"ptest\.done=1", "ptest pthread stress")
+    if region is not None:
+        report.add("ptest mutex exact under contention",
+                   b"ptest.mutex=1" in region, "counted increments lost")
+        report.add("ptest cond signal wakes exactly one",
+                   b"ptest.cond.signal=1" in region, "signal woke 0 or 2+")
+        report.add("ptest cond broadcast (requeue) wakes all",
+                   b"ptest.cond.broadcast=1" in region, "broadcast left sleepers")
+        report.add("ptest create/join churn", b"ptest.churn=6" in region,
+                   "a create/join wave failed or a worker did not finish")
 
     tail_bytes = bytes(guest.buf)[-4096:]
     report.add("console still alive at shutdown", b"[PANIC]" not in tail_bytes)
@@ -1515,7 +1548,7 @@ def phase_iso(report):
         return ph.ok
 
 def matrix_flavours(report, args, iso_ok):
-    """The extra boot shapes C68 puts under the gate, in a deterministic
+    """The extra boot shapes the gate runs, in a deterministic
     order.  Each one inherits the caller's qemu args (so -machine q35 stays
     in force) and gets its own transcript name."""
     out = []
@@ -1561,7 +1594,7 @@ def matrix_flavours(report, args, iso_ok):
     return out
 
 def save_failed_serial(args, rnd, flavour="default"):
-    """OBS-1: copy this round's serial transcript aside before the next
+    """Copy this round's serial transcript aside before the next
     round overwrites it.  Returns the kept path (or None if the round died
     before a transcript existed)."""
     src = serial_log_path(args.smp, flavour)

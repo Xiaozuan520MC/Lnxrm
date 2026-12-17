@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Xiaozuan520MC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 CROSS   ?=
 CC      := $(CROSS)clang
@@ -42,7 +54,7 @@ USER_ALL_C := $(shell find bin -maxdepth 1 -name '*.c' 2>/dev/null)
 UIMG      := $(patsubst bin/%.c,%,$(USER_ALL_C))
 
 STATIC_PROGS := init
-DYN_PROGS    := $(filter-out $(STATIC_PROGS) s4test dltest,$(UIMG))
+DYN_PROGS    := $(filter-out $(STATIC_PROGS) systest,$(UIMG))
 
 MOD_ALL_C := $(shell find mod -maxdepth 1 -name '*.c' 2>/dev/null)
 MODIMG    := $(patsubst mod/%.c,%,$(MOD_ALL_C))
@@ -50,9 +62,9 @@ MODIMG    := $(patsubst mod/%.c,%,$(MOD_ALL_C))
 USER_OBJDIR := $(BUILD)/usero
 DYN_ELFS    := $(addprefix $(BUILD)/user/,$(DYN_PROGS))
 STATIC_ELFS := $(addprefix $(BUILD)/user/,$(STATIC_PROGS))
-S4_ELF      := $(BUILD)/user/s4test
-DLTEST_ELF  := $(BUILD)/user/dltest
-USER_ELFS   := $(DYN_ELFS) $(STATIC_ELFS) $(S4_ELF) $(DLTEST_ELF)
+SYSTEST_ELF := $(BUILD)/user/systest
+SYSTEST_TOBJS := $(addprefix $(USER_OBJDIR)/pic/tlib/,$(addsuffix .o,t_ptest t_relro t_s4 t_dl))
+USER_ELFS   := $(DYN_ELFS) $(STATIC_ELFS) $(SYSTEST_ELF)
 
 MOD_ELFS    := $(addprefix $(BUILD)/mod/,$(addsuffix .km,$(MODIMG)))
 
@@ -95,17 +107,22 @@ $(USER_OBJDIR)/pic/mod/%.o: mod/%.c | $(BUILD)
 	@printf "  CC      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -MMD -MP -c -o $@ $<
 
-$(USER_OBJDIR)/pic/s4lib.o: lib/s4lib.c | $(BUILD)
+$(USER_OBJDIR)/pic/s4lib.o: lib/tlib/s4lib.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  CC      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -MMD -MP -c -o $@ $<
 
-$(USER_OBJDIR)/pic/dl1lib.o: lib/dl1lib.c | $(BUILD)
+$(USER_OBJDIR)/pic/dl1lib.o: lib/tlib/dl1lib.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  CC      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -MMD -MP -c -o $@ $<
 
-$(USER_OBJDIR)/pic/m2%.o: lib/m2%.c | $(BUILD)
+$(USER_OBJDIR)/pic/m2%.o: lib/tlib/m2%.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	@printf "  CC      $(SHORT)\n"
+	@$(CC) $(DYNFLAGS) -MMD -MP -c -o $@ $<
+
+$(USER_OBJDIR)/pic/tlib/%.o: lib/tlib/%.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  CC      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -MMD -MP -c -o $@ $<
@@ -137,14 +154,15 @@ $(DYN_ELFS): $(BUILD)/user/%: $(USER_OBJDIR)/pic/%.o $(USER_OBJDIR)/crt0.o $(LIB
 	@$(CC) $(DYNFLAGS) $(DYNLDFLAGS) -L$(LIBDIR) -lulib \
 	   -o $@ $(filter-out %.so,$^)
 
-$(DLTEST_ELF): $(USER_OBJDIR)/pic/dltest.o $(USER_OBJDIR)/crt0.o $(LIBULIB) $(M2BASE) $(M2DEEP) | $(BUILD)
+$(SYSTEST_ELF): $(USER_OBJDIR)/pic/systest.o $(SYSTEST_TOBJS) $(USER_OBJDIR)/crt0.o \
+                $(LIBULIB) $(S4LIB) $(M2BASE) $(M2DEEP) | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  LD      $(SHORT)\n"
-	@$(CC) $(DYNFLAGS) $(DYNLDFLAGS) \
+	@$(CC) $(DYNFLAGS) $(DYNLDFLAGS) -Wl,-z,nocopyreloc \
 	   -Wl,--enable-new-dtags -Wl,-rpath,/lib/m2 \
 	   -Wl,-rpath-link,$(LIBDIR) -Wl,-rpath-link,$(LIBDIR)/m2 \
-	   -Wl,--no-as-needed -L$(LIBDIR) -lulib -lm2base \
-	   -o $@ $(USER_OBJDIR)/pic/dltest.o $(USER_OBJDIR)/crt0.o
+	   -Wl,--no-as-needed -L$(LIBDIR) -lulib -ls4 -lm2base \
+	   -o $@ $(USER_OBJDIR)/pic/systest.o $(SYSTEST_TOBJS) $(USER_OBJDIR)/crt0.o
 
 $(LIBULIB): $(USER_OBJDIR)/pic/ulib.o | $(BUILD)
 	@mkdir -p $(dir $@)
@@ -158,7 +176,7 @@ $(S4LIB): $(USER_OBJDIR)/pic/s4lib.o $(LIBULIB) | $(BUILD)
 	@printf "  LD      $(SHORT)\n"
 	@$(CC) $(DYNFLAGS) -nostdlib -fuse-ld=lld -shared \
 	   -Wl,--hash-style=sysv -Wl,-z,relro,-z,now -Wl,-soname,libs4.so \
-	   -Wl,--version-script=lib/libs4.map \
+	   -Wl,--version-script=lib/tlib/libs4.map \
 	   -L$(LIBDIR) -lulib -o $@ $(USER_OBJDIR)/pic/s4lib.o
 
 $(DL1LIB): $(USER_OBJDIR)/pic/dl1lib.o $(S4LIB) $(LIBULIB) | $(BUILD)
@@ -214,13 +232,6 @@ $(M2BASE): $(USER_OBJDIR)/pic/m2base.o $(M2DEEP) | $(BUILD)
 	   -Wl,-rpath-link,$(LIBDIR)/m2 -L$(LIBDIR)/m2 -lm2deep \
 	   -o $@ $(USER_OBJDIR)/pic/m2base.o
 
-$(BUILD)/user/s4test: $(USER_OBJDIR)/pic/s4test.o $(USER_OBJDIR)/crt0.o $(S4LIB) | $(BUILD)
-	@mkdir -p $(dir $@)
-	@printf "  LD      $(SHORT)\n"
-	@$(CC) $(DYNFLAGS) $(DYNLDFLAGS) -Wl,-z,nocopyreloc \
-	   -Wl,-rpath-link,$(LIBDIR) -L$(LIBDIR) -ls4 \
-	   -o $@ $(filter-out %.so,$^)
-
 $(LDSO): $(USER_OBJDIR)/ldso/entry.o $(USER_OBJDIR)/ldso/dljmp.o $(USER_OBJDIR)/pic/ldso/ldso.o $(USER_OBJDIR)/pic/ulib.o | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  LD      $(SHORT)\n"
@@ -243,5 +254,6 @@ clean:
          $(USER_OBJDIR)/pic/s4lib.d \
          $(USER_OBJDIR)/pic/dl1lib.d \
          $(USER_OBJDIR)/pic/ldso/ldso.d \
-         $(patsubst lib/%.c,$(USER_OBJDIR)/pic/%.d,$(wildcard lib/m2*.c)) \
+         $(patsubst lib/tlib/m2%.c,$(USER_OBJDIR)/pic/m2%.d,$(wildcard lib/tlib/m2*.c)) \
+         $(patsubst lib/tlib/%.c,$(USER_OBJDIR)/pic/tlib/%.d,$(wildcard lib/tlib/t_*.c)) \
          $(MOD_ALL_C:mod/%.c=$(USER_OBJDIR)/pic/mod/%.d)
