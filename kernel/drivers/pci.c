@@ -39,6 +39,55 @@ void pci_write(u8 bus, u8 dev, u8 fn, u8 off, u32 val)
 static pci_match_fn matcher;
 static void *match_ctx;
 
+/* The device table: filled by the walk below, read by drivers afterwards. */
+static struct pci_device pci_devs[PCI_MAX_DEVICES];
+static u32 pci_dev_n;
+
+u32 pci_device_count(void)
+{ return pci_dev_n; }
+
+const struct pci_device *pci_device_at(u32 i)
+{ return i < pci_dev_n ? &pci_devs[i] : NULL; }
+
+/* Copy one function's configuration space into the table.  BARs are
+ * decoded the way the header says: a 64-bit memory BAR consumes the next
+ * slot for its high half, an I/O BAR keeps only the address bits. */
+static void pci_record(u8 bus, u8 dev, u8 fn, u32 id, u32 classrev)
+{
+    if (pci_dev_n >= PCI_MAX_DEVICES) return;
+    struct pci_device *d = &pci_devs[pci_dev_n++];
+    memset(d, 0, sizeof(*d));
+    d->bus = bus;
+    d->dev = dev;
+    d->fn = fn;
+    d->vendor = (u16)(id & 0xFFFF);
+    d->device = (u16)(id >> 16);
+    d->base_class = (u8)(classrev >> 24);
+    d->sub_class = (u8)(classrev >> 16);
+    d->prog_if = (u8)(classrev >> 8);
+    d->header_type = (u8)(pci_read(bus, dev, fn, 0x0C) >> 16);
+    d->command = (u16)pci_read(bus, dev, fn, 0x04);
+    d->has_cap = (u8)((pci_read(bus, dev, fn, 0x06) >> 20) & 1);
+
+    for (int b = 0; b < 6; b++) {
+        u32 lo = pci_read(bus, dev, fn, (u8)(0x10 + b * 4));
+        int slot = b;
+        if ((lo & 0x6) == 0x4 && b < 5) { /* 64-bit memory BAR */
+            u64 hi = pci_read(bus, dev, fn, (u8)(0x14 + b * 4));
+            d->bar[slot] = ((u64)lo | (hi << 32)) & ~0xFULL;
+            b++; /* the high half is not a BAR of its own */
+        } else if (lo & 1) {
+            d->bar[slot] = (u64)lo & ~0xFULL; /* I/O space address */
+        } else {
+            d->bar[slot] = (u64)lo & ~0xFULL;
+        }
+    }
+
+    u32 irq = pci_read(bus, dev, fn, 0x3C);
+    d->irq_line = (u8)irq;
+    d->irq_pin = (u8)(irq >> 8);
+}
+
 static void probe_bus(u8 bus);
 
 /* PCI-to-PCI bridges are followed recursively (probe_fn below) with neither
@@ -61,11 +110,21 @@ static void probe_fn(u8 bus, u8 dev, u8 fn)
     u32 classrev = pci_read(bus, dev, fn, 0x08);
     u8 base_class = classrev >> 24;
 
+    pci_record(bus, dev, fn, id, classrev);
+
     if (matcher && matcher(match_ctx, bus, dev, fn, id & 0xFFFF, id >> 16, base_class))
         return; /* claimed */
 
-    if (base_class == 6 && ((classrev >> 16) & 0xFF) == 4)
-        probe_bus(pci_read(bus, dev, fn, 0x18) >> 8); /* PCI-to-PCI bridge */
+    if (base_class == 6 && ((classrev >> 16) & 0xFF) == 4) {
+        /* Follow a bridge only when it declares a forward bus range.  A
+         * secondary number the firmware never assigned reads back 0 (or at
+         * or below the primary), and following that walks back into a bus
+         * already seen -- or, worse, a bus number no chipset decodes, so
+         * every read returns 0xFFFFFFFF and the scan silently stops. */
+        u32 b = pci_read(bus, dev, fn, 0x18);
+        u8 pri = (u8)(b >> 8), sec = (u8)(b >> 16);
+        if (sec != 0 && sec > pri) probe_bus(sec);
+    }
 }
 
 static void probe_dev(u8 bus, u8 dev)
@@ -89,9 +148,18 @@ static void probe_bus(u8 bus)
 
 void pci_scan(pci_match_fn fn, void *ctx)
 {
+    /* Boot-time sanity: there is exactly one configuration mechanism this
+     * kernel speaks (type 1 via 0xCF8/0xCFC).  If 00:00.0 does not answer,
+     * no bridge a higher bus could be reached through exists either --
+     * scanning would walk 256 buses of 0xFFFFFFFF. */
+    if (pci_read(0, 0, 0, 0) == 0xFFFFFFFF) {
+        kprintf("[pci] no host bridge at 00:00.0; configuration space unavailable\n");
+        return;
+    }
     matcher = fn;
     match_ctx = ctx;
     memset(bus_seen, 0, sizeof(bus_seen)); /* per scan, not per boot */
     probe_depth = 0;
+    pci_dev_n = 0;
     probe_bus(0);
 }

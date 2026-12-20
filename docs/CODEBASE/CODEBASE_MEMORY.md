@@ -25,9 +25,12 @@
 
 **初始化顺序**：`main.c` 先 `boot_collect_e820`，再把内核镜像、页表、LFB、双缓冲、ACPI 等固定窗用 `pmm_reserve(lo, hi)` 登记，最后 `pmm_init` 播种。
 
-- 播种只取**最大的一块可用 E820 区**并钳到 `PMM_WINDOW_TOP`；其余区域当前不参与分配（已知缺口，见 `GAP_ANALYSIS.md` C69）。
+- 播种覆盖**全部可用 E820 区**并各自钳到 `PMM_WINDOW_TOP`；区之间的洞不置位，buddy 不会跨洞合并（C69 已收口）。位图紧跟在 `.bss` 之后，播种前断言不越过 2 MiB 安全边距（C57）。
+- `init_on_alloc`：`pmm_alloc_order()` 交出帧之前整块清零（order 0 也覆盖页表/用户页），堆层 kmalloc 再清零调用方请求的长度。
 - buddy 的空闲链是侵入式的，每个 order 有一张位图；`buddy_of(pa, order)` 用异或找伙伴。
-- 每个帧有引用计数：`pmm_ref` 加，`pmm_free` 减，减到 0 才回空闲链。**共享帧（COW、文件页、fork）靠它活到最后一个用户退出。**
+- **每个 order-0 帧有一份 `struct page` 元数据**（`pmm_page(pa)`）：`refcount`（COW/共享所有者）、`mapcount`（PTE 映射数）、`lru_prev/lru_next`（回收 LRU 链，`PAGE_LRU_NONE` 为空）。当前只驱动 `refcount`，其余字段是下一步完整回收的基座。
+- `pmm_ref` 加、`pmm_free` 减，减到 0 才回空闲链。**共享帧（COW、文件页、fork）靠它活到最后一个用户退出。**
+- **每 CPU 页框缓存（PCP）**：`cpu_info.pcache[]`（`PCACHE_N` 个帧）在 IRQ 关闭下由本 CPU 独占，`pmm_alloc` 先取、`pmm_free` 先放；批量排空走 `pmm_drain_stash()`，buddy 锁只在批量边界出现。
 - `pmm_reserve` 只登记范围，真正生效在播种时；凡固定虚拟窗背后的物理帧都必须同时登记，否则会被 buddy 二次分配。
 - 每次真正把帧交给调用者都会通知 `oom_frame_granted()`，这是 OOM 闩的开启点。
 

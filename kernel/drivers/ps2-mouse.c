@@ -28,8 +28,8 @@
 #include <sys/spinlock.h>
 #include <sys/dipc.h>
 #include <sys/ps2.h>
-#include <abi/lnxrm_abi.h>
-#include <abi/ps2-mouse.h>
+#include <uapi/lnxrm_abi.h>
+#include <uapi/ps2-mouse.h>
 
 #define MS_DATA   0x60
 #define MS_STATUS 0x64
@@ -130,7 +130,7 @@ void mouse_reset_state(void)
  * and one cursor nudge.  In wheel mode the 4th byte carries a
  * sign-extended 4-bit scroll delta.
  *
- * The reassembly itself is lnxrm_mouse_decode() in abi/ps2-mouse.h, shared
+ * The reassembly itself is lnxrm_mouse_decode() in uapi/ps2-mouse.h, shared
  * with the ring3 module; this function keeps only what is kernel-local --
  * the lock, the resync counter and the decoder state.  Writers run under
  * ms_lock, so the ISR and a ktest caller cannot race a half-assembled
@@ -157,7 +157,7 @@ void ms_feed_byte(u8 b)
 
 /* The ring3 module's return path: one packet lnxrm_mouse_decode
  * finished over there, sent with dipc_send(55) in the shape both
- * syscalls already want (abi/ps2-mouse.h).  One struct, one event -- the copy
+ * syscalls already want (uapi/ps2-mouse.h).  One struct, one event -- the copy
  * dipc_send makes is cheaper than a second ring, which is the reason the
  * reverse direction exists (include/sys/dipc.h).  Anything that is not
  * exactly one packet is refused rather than half-applied.  Called outside
@@ -325,6 +325,7 @@ void ps2_mouse_init(void)
     ioapic_set_irq(12, 44, 0);
     ioapic_unmask_irq(12);
     irq_install(12, mouse_irq_handler);
+    irq_set_name(12, "i8042");
 
     __atomic_store_n(&ms_inited, 1u, __ATOMIC_RELAXED);
     kprintf("[mouse] PS/2 aux ready, IRQ12 -> vector 44, 3-byte fallback\n");

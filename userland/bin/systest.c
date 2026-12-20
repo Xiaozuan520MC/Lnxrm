@@ -15,18 +15,18 @@
  */
 
 /* End-to-end coverage of every callable number in
- * include/abi/lnxrm_syscalls.def, printing tag=value for an out-of-tree
+ * arch/lnxrm_syscalls.def, printing tag=value for an out-of-tree
  * checker.
  *
  * Not called here on purpose (their contract is asserted kernel-side):
- *  - 48 reboot / 57 shutdown end the machine on success;
- *  - 49 chdir / 50 getcwd would move this process's cwd under the steps
+ *  - 34 reboot / 40 shutdown end the machine on success;
+ *  - 35 chdir / 36 getcwd would move this process's cwd under the steps
  *    after them -- driven from lsh instead;
- *  - 51 shm_open / 52 shm_unlink publish objects outliving the process
+ *  - 37 shm_open / 38 shm_unlink publish objects outliving the process
  *    (ktest/t_shm.c);
- *  - 53..55 dipc_* need channels only the kernel creates (ktest/t_dipc.c).
+ *  - dipc_* need channels only the kernel creates (ktest/t_dipc.c).
  *
- * 56 arch_prctl runs last because it sleeps and forks; it restores both
+ * 39 arch_prctl runs last because it sleeps and forks; it restores both
  * bases to 0 so later calls see the state they would have without it.
  * Numbers above LNXRM_SYSCALL_LAST must answer -ENOSYS, checked at the end. */
 #include "ulib.h"
@@ -385,6 +385,86 @@ static void t_sleep_eintr(void)
     say("sleep.eintr.handler", got_sig);
     int st = 0;
     kwaitpid(pid, &st, 0);
+}
+
+/* ---- ASLR black box: exec /bin/aslrtest twice and compare the three
+ * addresses it prints (image bias, initial RSP, first anonymous mmap). ---- */
+static u64 hex_at(const char **pp)
+{
+    const char *p = *pp;
+    while (*p == ' ') p++;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+    u64 v = 0;
+    for (;;) {
+        char c = *p;
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else break;
+        v = (v << 4) | (u64)d;
+        p++;
+    }
+    *pp = p;
+    return v;
+}
+
+static int aslr_capture(u64 out[3])
+{
+    int fds[2];
+    if (kpipe(fds) < 0) return -1;
+
+    long pid = kfork();
+    if (pid == 0) {
+        kdup2(fds[1], 1);
+        kclose(fds[0]);
+        kclose(fds[1]);
+        char *av[] = {"/bin/aslrtest", 0};
+        kexecve("/bin/aslrtest", av, 0);
+        kexit(127);
+    }
+    kclose(fds[1]);
+
+    char buf[128];
+    size_t n = 0;
+    while (n + 1 < sizeof(buf)) {
+        long r = kread(fds[0], buf + n, sizeof(buf) - 1 - n);
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    buf[n] = 0;
+    kclose(fds[0]);
+
+    int st = -1;
+    if (kwaitpid(pid, &st, 0) < 0 || st != 0) return -1;
+
+    const char *p = buf;
+    while (*p && *p != ' ') p++; /* skip the "aslr" word */
+    out[0] = hex_at(&p);
+    out[1] = hex_at(&p);
+    out[2] = hex_at(&p);
+    return (out[0] && out[1] && out[2]) ? 0 : -1;
+}
+
+static void t_aslr_exec(void)
+{
+    u64 a[3], b[3];
+    int ok = aslr_capture(a) == 0 && aslr_capture(b) == 0;
+    say("aslr.capture", ok);
+    if (!ok) return;
+    int diff = (a[0] != b[0]) + (a[1] != b[1]) + (a[2] != b[2]);
+    say("aslr.diff", diff);
+}
+
+/* sysfs st_ino is a counter, not a heap address: two stats of the same
+ * attribute must agree, and neither may be the 0 "no inode" sentinel. */
+static void t_sysfs_ino(void)
+{
+    struct lnxrm_stat a, b;
+    long r1 = kstat("/sys/kernel/osrelease", &a);
+    long r2 = kstat("/sys/kernel/osrelease", &b);
+    say("sysfs.ino.ret", (r1 == 0 && r2 == 0));
+    say("sysfs.ino.same", (r1 == 0 && r2 == 0 && a.st_ino == b.st_ino && a.st_ino != 0));
 }
 
 /* ---- 10 fork, 11 execve, 12 exit, 13 wait4 ---- */
@@ -766,6 +846,186 @@ static void t_cap_gates(void)
          * control cannot terminate the shell sitting above us */
         say("root.kill.all.probe", kkill(-1, 0));
     }
+}
+
+/* ---- the permission model, seen from both sides ----
+ *
+ * The root half builds a fixture tree and proves the owner-side calls
+ * (umask, chmod, chown, access, fstat/fchmod) land.  The child half drops
+ * to uid/gid 1000 -- the tier the capability checkpoints already use --
+ * and hits each gate: a private file, a writable file, a directory it may
+ * not modify, a sticky directory, and a 0000 search path.  Finally, root
+ * execs a 04755 program owned by uid 1000; whoami reports the euid it
+ * actually got, which is the only visible proof the set-user-ID bit was
+ * applied.
+ *
+ * Everything here prints `perm.*=value`; the child prints before it
+ * exits and the parent prints only after reap, so the console stays
+ * legible on -smp 1. */
+static char perm_stack[8192] __attribute__((aligned(16)));
+static volatile int perm_tid;
+static volatile int perm_thr_set;
+static volatile int perm_thr_go;
+
+/* A sibling thread's setresuid must move the whole thread group. */
+static void t_perm_thread_group(void)
+{
+    int st = -1;
+    long cp = kfork();
+    if (cp == 0) {
+        perm_tid = 0;
+        perm_thr_set = 0;
+        perm_thr_go = 0;
+        long tid = kclone(LNXRM_CLONE_VM | LNXRM_CLONE_FS | LNXRM_CLONE_FILES |
+                              LNXRM_CLONE_SIGHAND | LNXRM_CLONE_THREAD |
+                              LNXRM_CLONE_CHILD_SETTID |
+                              LNXRM_CLONE_CHILD_CLEARTID,
+                          perm_stack + sizeof(perm_stack), 0, (int *)&perm_tid, 0);
+        if (tid == 0) {
+            ksetresgid(1000, 1000, 1000);
+            ksetresuid(1000, 1000, 1000);
+            perm_thr_set = 1;
+            while (!perm_thr_go) ksleep_ms(2, 0);
+            kexit(0);
+        }
+        for (int i = 0; i < 300 && !perm_thr_set; i++) ksleep_ms(5, 0);
+        say("perm.thread.set", perm_thr_set);
+        say("perm.thread.euid", kgeteuid());
+        say("perm.thread.egid", kgetegid());
+        perm_thr_go = 1;
+        kfutex((int *)&perm_tid, LNXRM_FUTEX_WAIT, (int)tid);
+        kexit(0);
+    }
+    say("perm.thread.reap", kwaitpid(cp, &st, 0) > 0);
+    say("perm.thread.exit", st);
+}
+
+static void t_perm(void)
+{
+    struct lnxrm_stat st;
+
+    /* The shell started with umask 022; every create below is measured
+     * against it.  (Set it explicitly so a caller's environment cannot
+     * change what this case means.) */
+    u32 oldmask = (u32)kumask(022);
+    say("perm.umask.old", (long)oldmask);
+
+    kmkdir("/pt");
+    kchmod("/pt", 0755);
+
+    static const struct { const char *p; u32 mode; } files[] = {
+        { "/pt/root600", 0600 },
+        { "/pt/root644", 0644 },
+        { "/pt/root666", 0666 },
+        { "/pt/um", 0666 },
+    };
+    for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+        kopenat(LNXRM_AT_FDCWD, files[i].p, LNXRM_O_CREAT | 1 | 01000,
+                (int)files[i].mode); /* O_WRONLY | O_TRUNC */
+
+    kmkdir("/pt/rootdir");
+    kmkdir("/pt/dir0777");
+    kchmod("/pt/dir0777", 0777);
+    kmkdir("/pt/sticky");
+    kchmod("/pt/sticky", 01777);
+    kmkdir("/pt/nosearch");
+    kchmod("/pt/nosearch", 0000);
+    kopenat(LNXRM_AT_FDCWD, "/pt/rootdir/f", LNXRM_O_CREAT | 1 | 01000, 0644);
+    kopenat(LNXRM_AT_FDCWD, "/pt/dir0777/f", LNXRM_O_CREAT | 1 | 01000, 0644);
+    kopenat(LNXRM_AT_FDCWD, "/pt/sticky/f", LNXRM_O_CREAT | 1 | 01000, 0644);
+
+    /* O_CREAT mode 0666 through umask 022 lands at 0644. */
+    say("perm.umask.mode",
+        kstat("/pt/um", &st) == 0 ? (long)(st.st_mode & 0777) : -1);
+
+    /* owner-side calls */
+    say("perm.chmod", kchmod("/pt/root600", 0600));
+    say("perm.stat.mode",
+        kstat("/pt/root600", &st) == 0 ? (long)(st.st_mode & 0777) : -1);
+    say("perm.chown", kchown("/pt/root600", 0, 0));
+    say("perm.access.root", kaccess("/pt/root600", LNXRM_R_OK));
+    say("perm.access.none", kaccess("/pt/no-such", LNXRM_F_OK)); /* -ENOENT */
+
+    long fd = kopen("/pt/root600", 2); /* O_RDWR */
+    say("perm.fstat", kfstat(fd, &st) == 0 && st.st_ino != 0);
+    say("perm.fchmod", kfchmod(fd, 0640));
+    kclose(fd);
+    say("perm.fchmod.visible",
+        kstat("/pt/root600", &st) == 0 && (st.st_mode & 0777) == 0640);
+
+    /* the unprivileged view */
+    long cp = kfork();
+    if (cp == 0) {
+        long f;
+
+        say("perm.child.setgid", ksetgid(1000));
+        say("perm.child.setuid", ksetuid(1000));
+        say("perm.child.uid", kgetuid());
+        say("perm.child.euid", kgeteuid());
+        say("perm.child.gid", kgetgid());
+        say("perm.child.egid", kgetegid());
+
+        f = kopen("/pt/root600", 0);
+        say("perm.child.read600", f); /* -13 */
+        if (f >= 0) kclose(f);
+        f = kopen("/pt/root644", 0);
+        say("perm.child.read644", f >= 0);
+        if (f >= 0) kclose(f);
+        f = kopen("/pt/root644", 1);
+        say("perm.child.write644", f); /* -13 */
+        if (f >= 0) kclose(f);
+        f = kopen("/pt/root666", 1);
+        say("perm.child.write666", f >= 0);
+        if (f >= 0) kclose(f);
+
+        say("perm.child.chmod", kchmod("/pt/root644", 0600)); /* -13 */
+        say("perm.child.chown", kchown("/pt/root644", 1000, (u32)-1)); /* -13 */
+        say("perm.child.access.r", kaccess("/pt/root644", LNXRM_R_OK));
+        say("perm.child.access.w", kaccess("/pt/root644", LNXRM_W_OK)); /* -13 */
+        say("perm.child.access.x", kaccess("/pt/root644", LNXRM_X_OK)); /* -13 */
+
+        say("perm.child.unlink.ro", kunlink("/pt/rootdir/f")); /* -13 */
+        say("perm.child.unlink.rw", kunlink("/pt/dir0777/f")); /* 0 */
+        say("perm.child.sticky.no", kunlink("/pt/sticky/f"));  /* -13 */
+
+        f = kopenat(LNXRM_AT_FDCWD, "/pt/sticky/own",
+                    LNXRM_O_CREAT | 1 | 01000, 0644);
+        say("perm.child.sticky.own", f >= 0 ? kunlink("/pt/sticky/own") : f);
+        if (f >= 0) kclose(f);
+
+        say("perm.child.mkdir", kmkdir("/pt/sub"));      /* -13 */
+        say("perm.child.chdir", kchdir("/pt/nosearch")); /* -13 */
+
+        f = kopenat(LNXRM_AT_FDCWD, "/pt/dir0777/new",
+                    LNXRM_O_CREAT | 1 | 01000, 0666);
+        say("perm.child.create.rw", f >= 0);
+        if (f >= 0) kclose(f);
+        say("perm.child.create.mode",
+            kstat("/pt/dir0777/new", &st) == 0 ? (long)(st.st_mode & 0777) : -1);
+        kexit(0);
+    }
+
+    int st2 = -1;
+    say("perm.child.reap", kwaitpid(cp, &st2, 0) > 0);
+    say("perm.child.exit", st2);
+
+    /* set-user-ID exec: a 04755 program owned by uid 1000, run by root.
+     * whoami prints the ids it ended up with. */
+    say("perm.suid.chown", kchown("/bin/whoami", 1000, 1000));
+    say("perm.suid.chmod", kchmod("/bin/whoami", 04755));
+    long ep = kfork();
+    if (ep == 0) {
+        char *av[2];
+        av[0] = (char *)"/bin/whoami";
+        av[1] = 0;
+        long r = kexecve("/bin/whoami", av, 0);
+        kexit(r < 0 ? 9 : 1); /* only reachable when exec refused */
+    }
+    st2 = -1;
+    say("perm.suid.reap", kwaitpid(ep, &st2, 0) > 0);
+    say("perm.suid.exit", st2); /* 0 when whoami ran */
+    t_perm_thread_group();
+    say("perm.done", 1);
 }
 
 /* ---- numbers past LNXRM_SYSCALL_LAST and unknown ones -> -38 ---- */
@@ -1583,7 +1843,7 @@ static void t_links(void)
     krmdir("/m3_d");
 }
 
-/* ---- arch_prctl(56): the TLS door ----
+/* ---- arch_prctl(39): the TLS door ----
  *
  * Three separate claims, each with its own way of being wrong:
  *   round trip  -- what SET installs is what GET reads back, off two
@@ -1921,15 +2181,18 @@ int main(int argc, char **argv)
     t_sigreturn_nohandler();
     t_sleep_eintr();
     t_fork_exec();
+    t_aslr_exec();
     t_wait_wnohang();
     t_ps();
     t_diskinfo();
     t_dir_ops();
+    t_sysfs_ino();
     t_path_limits();
     t_fb_owner();
     t_fb_draw();
     t_fb_blit();
     t_cap_gates();
+    t_perm();
     t_clone();
     t_futex();
     t_enosys();

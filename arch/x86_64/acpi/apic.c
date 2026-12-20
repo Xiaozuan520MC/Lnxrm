@@ -26,6 +26,7 @@
 #include <io.h>
 #include <mm/mm.h>
 #include <console.h>
+#include <sys/sched.h> /* cpu_table + the irq affinity table */
 
 /* LAPIC mapped at DEV_VMA + 0, IOAPIC at DEV_VMA + 0x1000.
  * Each is a single 4 KiB MMIO page (xAPIC mode only). */
@@ -174,6 +175,15 @@ void apic_send_sipi(u32 dest_apic_id, u32 vector)
 /* ---- IOAPIC ---- */
 static volatile u32 *ioapic_base;
 
+/* What each line is routed to.  `routed` distinguishes "never programmed"
+ * (a redirection entry that no driver owns) from "programmed to CPU 0";
+ * `aff` is the EFFECTIVE destination as a logical-CPU bitmask, which is
+ * what /proc/irq/<n>/smp_affinity reports. */
+static struct {
+    u64 aff;
+    u8 routed;
+} irq_routes[NR_IRQ_LINES];
+
 static u32 ioapic_read(u32 reg)
 {
     ioapic_base[0] = reg;
@@ -207,11 +217,69 @@ void ioapic_init(void)
     for (u32 i = 0; i <= max; i++) ioapic_mask_irq(i);
 }
 
+/* Program a redirection entry and record where it points.  Every boot-time
+ * caller (keyboard, serial, mouse, AHCI) comes through here, so the table is
+ * the truth about the routes that exist -- /proc/irq enumerates it. */
 void ioapic_set_irq(u32 irq, u32 vector, u32 dest_apic_id)
 {
     u32 base = IOAPIC_REDIR_BASE + irq * 2;
     ioapic_write(base, vector);                      /* low: vector */
     ioapic_write(base + 1, (u32)dest_apic_id << 24); /* high: dest APIC ID */
+
+    if (irq < NR_IRQ_LINES) {
+        u64 bit = 1; /* the BSP is the fallback before cpu_table is filled */
+        for (u32 i = 0; i < MAX_CPUS; i++)
+            if (cpu_table[i].started && cpu_table[i].apic_id == dest_apic_id) {
+                bit = 1ULL << i;
+                break;
+            }
+        irq_routes[irq].aff = bit;
+        irq_routes[irq].routed = 1;
+    }
+}
+
+/* Online CPUs as a logical mask. */
+static u64 irq_online_mask(void)
+{
+    u64 m = 0;
+    for (u32 i = 0; i < MAX_CPUS; i++)
+        if (cpu_table[i].started) m |= 1ULL << i;
+    return m;
+}
+
+bool irq_line_routed(u32 irq)
+{ return irq < NR_IRQ_LINES && irq_routes[irq].routed; }
+
+u64 irq_get_affinity(u32 irq)
+{ return irq < NR_IRQ_LINES ? irq_routes[irq].aff : 0; }
+
+/* Move a line's destination.  The mask is intersected with the online set
+ * and the LOWEST set bit wins: this IOAPIC delivers to one APIC id per
+ * line, so a multi-CPU mask is accepted (Linux's interface) but collapsed
+ * to one target, and the read-back reports what is really in effect.
+ * Order matters: mask the line, reprogram it, unmask -- an interrupt
+ * arriving in between must not be delivered to the old destination after
+ * the table moved. */
+int irq_set_affinity(u32 irq, u64 mask)
+{
+    if (irq >= NR_IRQ_LINES || !irq_routes[irq].routed) return LNXRM_EINVAL;
+
+    u64 online = irq_online_mask();
+    if (!online) online = 1;
+    if (!mask) mask = online;
+    mask &= online;
+    if (!mask) return LNXRM_EINVAL;
+
+    u32 cpu = 0;
+    while (cpu < MAX_CPUS && !(mask & (1ULL << cpu))) cpu++;
+    if (cpu >= MAX_CPUS) return LNXRM_EINVAL;
+
+    u32 apic = cpu_table[cpu].apic_id;
+    ioapic_mask_irq(irq);
+    ioapic_set_irq(irq, 32 + irq, apic);
+    ioapic_unmask_irq(irq);
+    irq_routes[irq].aff = 1ULL << cpu;
+    return 0;
 }
 
 void ioapic_mask_irq(u32 irq)

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-/* shm_open(51) / shm_unlink(52): named shared-memory objects.
+/* shm_open(37) / shm_unlink(38): named shared-memory objects.
  *
  * The kernel keeps a NAME -> object table and hands every opener the SAME
  * struct file, so kernel/mm/filepage.c's pointer-keyed shared-frame cache finds one

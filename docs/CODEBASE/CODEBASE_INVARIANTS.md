@@ -4,10 +4,10 @@
 
 ## 10.1 ABI 与系统调用
 
-- **`include/abi/lnxrm_syscalls.def` 是编号唯一来源，只追加不重排。** 编号是 ABI；未知编号回 `-ENOSYS`。唯一例外是 `/dev` 抽象（2026-12-06）退役 23 个私有号后的一次性压紧：现为 `0..47`（`ioctl=47`），之后恢复只追加。盯着：`lnxrm_abi.h` 的编译期断言。
+- **`arch/lnxrm_syscalls.def` 是编号唯一来源，只追加不重排。** 编号是 ABI；未知编号回 `-ENOSYS`。唯一例外是 `/dev` 抽象（2026-12-06）退役 23 个私有号后的一次性压紧：现为 `0..72`（权限模型块 50..72，`faccessat=72`），之后恢复只追加。盯着：`lnxrm_abi.h` 的编译期断言。
 - **参数是 Linux 六寄存器 `rdi/rsi/rdx/r10/r8/r9`。** `syscall` 门、`int 0x80` 门、用户态 stub、signal restorer 必须同改；第 4 参是 `r10`，不是 `rcx`。
 - **ABI 结构体改字段 = 用户态全量重编。** 每个结构体都有 `_Static_assert` 锁布局。
-- **门顺序：先能力门，后 `fb_owner_gate`。** 拒绝一律 `-EACCES` 且打印回执。
+- **门顺序：先能力门，后 `fb_owner_gate`，最后 DAC。** 拒绝一律 `-EACCES` 且打印回执。文件权限只有 `cred_perm()` 一个判定点（owner→group→other，root 绕过读写、执行仍需 x 位）；`O_TRUNC` 必须在权限门之后执行，否则被拒绝的 open 会先清空文件。
 
 ## 10.2 启动与地址布局
 
@@ -40,8 +40,9 @@
 - **futex 等待必须把 `sleep_until` 置 `~0ULL`（无期限）。** 否则 `sched_tick` 的 `jiffies >= sleep_until` 每个 tick 假唤醒全部等待者：WAKE(1) 退化成广播，REQUEUE 变成与定时器赛跑。盯着：`futex_wait` 与 pipe/input 用同一个"永不"值。
 - **`cpu_id == -1` 是"已离开 CPU"的唯一凭据，由切入侧 `switch_finish()` 发布。** `switch_to` 在 `swtch` 前只写 `switch_prev`；释放内核栈（`kstack_free_off_cpu`）与无主 corpse 回收都必须等 `cpu_id == -1`——提前清会让回收方释放仍在 `swtch`/`sys_exit` 里使用的栈（实测 #DF，rsp 落在已回收栈上）。
 - **CLEARTID 先清零再唤醒。** `sys_exit` 清零 `clear_child_tid` 后调 `futex_wake_word()`；等待者若在这之前重读就会拿到 `EAGAIN`，之后才睡就会被这次唤醒接住，两条路都不漏。
-- **运行队列尾插 FIFO/RR。** `enqueue_on` 追尾、`pick_next` 取头且在 `runq_lock` 内；重排 current 走 `runqueue_add_local()`。
-- **`sched_wake_task` 不得持 `runq_lock` 调 `runqueue_add`。** 唤醒一律锁外。
+- **运行队列尾插 FIFO/RR。** `enqueue_on` 追尾、`pick_next` 取头且在**该 CPU 自己的 `rq_lock`** 内（同时摘链并发布 `cpu_id`/`rq_cpu=-1`）；重排 current 走 `runqueue_add_local()`。
+- **唤醒仍在 CPU 上的睡眠者只能置状态，不能入队。** 从 `state = T_SLEEPING` 到 `swtch()` 之间任务仍占着内核栈（`cpu_id != -1`）；`runqueue_add` 见到这种任务直接返回，由切入侧 `switch_finish()` 在本地队列锁内把 `T_RUNNABLE` 且未排队的任务补入。两边用一对全屏障 + `cpu_id` 的 release 存储串行（store-buffer 形状：只靠普通读写会两边都读到旧值而丢唤醒）。`runqueue_add_local` 不受此限——它服务的正是正在切出的 current。
+- **`sched_wake_task` 不得持生产者锁调 `runqueue_add`。** 取的是目标 CPU 的 `rq_lock`，唤醒一律锁外。
 - **信号只在 iretq 前的 ring-3 守卫处投递，一次一帧。** `current->tf` 只发布 ring-3 帧；restorer 页是唯一 `exec=true` 的用户页。
 - **启动构造函数由 ld.so 在返回程序入口前运行。** 依赖先、`DT_INIT` 先于 `DT_INIT_ARRAY` 正序；`dlclose` 反序（依赖者先、`FINI_ARRAY` 逆序后 `DT_FINI`）。crt0 只负责 `main`，不碰构造/析构。
 - **dlopen 映射的 BSS 尾必须显式清零。** 最后一页仍是文件映射，`p_filesz` 之后可能是节头/节名；"越过 EOF 读零"只覆盖尾页整页在 EOF 之后的情况。
@@ -59,12 +60,19 @@
 - **FAT journal 的 COMMIT 是唯一提交点。** apply 失败必须保留 COMMIT；失败路径也必须 commit。
 - **shm 两条线一扇门。** 表项 file 引用只由 `shm_unlink` 放；`close_node` 恒在其后并无条件释放；`shm_unlink` 锁内摘表 → 解锁 → close。
 - **dipc 同一扇门。** `dipc_destroy` 只摘表 + 解锁后放引用；`dipc_close_node` 先 `pmm_free(ring_pa)` 再 `kfree`；wake 恒在锁外且先取 `next`；`EFAULT` 不消耗数据。
+- **合成文件系统的 per-open 状态只走 `open_node/read_ctx/write_ctx/close_ctx` 四件套。** `open_node` 在描述符发布前运行，失败按原 errno 回滚 vnode；`read_ctx/write_ctx` 是 `reg_read/reg_write` 的首选门（存在即优先于 `read/write`），`close_ctx` 与 `close_node` 同一次 close 内成对调用。磁盘文件系统四个门全 NULL。
+- **`/proc` 与 `/sys` 是 builtin 挂载。** 它们不可 umount、不被 mount(2) 覆盖；`/sys` 树在 `sysfs_init()`（AP 起来后）一次性生成，之后只读；`/proc` 每次 lookup 分配节点、每次 open 生成内容，不缓存。
 
 ## 10.6 锁与中断
 
-- **自旋锁默认 irqsave。** 唯一例外 `spin_lock_irqon` 只给 `fat_fs_lock`/`ext2_fs_lock`：它们永不进中断路径。
-- **只有变更 `fs_ops` 持 FS 锁；只读回调不取。** 锁序：变更 `FS 锁 → cache_lock → io_lock`；只读只有 `cache_lock → io_lock`。
-- **`cache_lock` 不跨 `blk_io_*`。** `busy` 槽不可被 victim/purge 选中。
+- **自旋锁默认 irqsave。** 只有能睡眠的 FS 变更序列例外：`fat_fs_lock` 与 ext2 的 inode/group mutex 是 `struct mutex`（`include/sys/wait.h`），竞争方睡眠而不是关中断自旋；mutex 可嵌套自旋锁，反向不行。ext2 锁序 **inode → group → gd**，`ns_lock` 只包多 inode 命名操作。
+- **mutex 等待不可被信号打断。** `waitq_park_locked` 期间置 `no_signal_wake`：握手可能已把所有权交给该任务，提前唤醒会让它带着"无人持有"的锁返回。信号位仍记录，等它拿到锁返回用户态再投递。
+- **持自旋锁不得调度。** 每 CPU 的 `spin_depth` 在 `spin_lock_irqsave`/成功 `trylock` 加、释放减；`schedule()` 与 `mutex_lock()` 断言为 0。mutex 可以嵌套自旋锁，反向禁止。
+- **跨核改 PTE 必须 shootdown 并等到 ack。** 释放页表/帧之前调用 `tlb_shootdown_mm()`；COW 破裂（`page_cow_break`）与 fork 的写保护（`dup_user_aspace`）也算改 PTE，必须补一次范围 shootdown。`mm->active_cpus` 由 `switch_to` 在 CR3 切换前后原子维护——离开的 CPU 写 CR3 已刷新自己的 TLB，只有仍活跃的 CPU 需要 IPI。发送锁只包住“发布序列号 + 发 IPI”，等待必须在锁外并开中断；ack 判定用 `ack >= seq`，容忍后来者已推进序列号。把锁带进等待会在 -smp 2 下两核互射时死锁。
+- **copy_to_user 的"检查后失效"由 #PF 兜底。** `user_ptr_writable` 检查/破裂 COW 之后，同进程另一线程的 fork 可能再次写保护该页；ring-0 写用户只读页且 PTE 带 `PG_COW` 时，`isr_common` 就地 `page_cow_break` 并返回重试，其余 supervisor 写仍按内核 bug 处理。
+- **struct page 的 refcount 0 仍必须可回收。** 0 表示"未跟踪"（播种帧/初始帧），不是"永久占用"；`pmm_ref`/`pmm_free` 的 CAS 语义由 `t_page` 钉住。
+- **只有变更 `fs_ops` 持 inode/group 锁；只读回调不取。** 锁序：变更 `inode → group → gd → cache_shard → io_lock`；只读只有 `cache_shard → io_lock`。
+- **`cache_shard->lock` 不跨 `blk_io_*`。** `busy` 槽不可被 victim/purge 选中；一个 sector 只属一片，跨片操作逐片取放。
 - **tick 不在 IRQ 里做 I/O。** 只置 `sync_armed`，由 idle 的 `blk_cache_kick()` 执行。
 - **EOI 在 handler 之前写；IPI 向量必须显式覆盖 catch-all。**
 - **AP 的 `ready` 必须先于任何控制台输出；trampoline 传 `ap_main` 的虚拟地址。**
@@ -75,7 +83,7 @@
 
 - **AHCI 写以 `0xE7` FLUSH 收尾；flush 失败不改写的结果。** 完成判定先 `IS_TFES` 后 `PxTFD.ERR`。
 - **PS/2 的 0x60 读取必须在锁内；IRQ 只做字节泵。** 设备协议归 `.km`，内核保留 fallback。
-- **解码器单源：`include/abi/ps2-*.h`。** 内核与模块各持自己的状态，不共享可变位。
+- **解码器单源：`include/uapi/ps2-*.h`。** 内核与模块各持自己的状态，不共享可变位。
 - **`init` 是 `/mod` 唯一发现者与 reaper。** 成功路径静默，失败逐条打印，pid 1 不因模块失败退出。
 - **`/mod` 文件名必须带 `.km`，安装只做 `basename` 搬运。** 后缀由链接期 `MOD_ELFS` 加。
 - **双缓冲呈现只拷脏区域、先写后标。** 逐行拷贝持 `console_out_lock`，拷贝尾 `mfence`；绕过 `fb_store_px` 的写自己补标。

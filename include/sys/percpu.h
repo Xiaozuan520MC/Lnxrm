@@ -17,17 +17,19 @@
 /* Per-CPU data: accessed via GS segment base. */
 #pragma once
 #include <types.h>
+#include <sys/spinlock.h>
 #include <sys/sched.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Per-CPU cache of order-0 (4 KiB) frames.  A small lock-free stash
- * that keeps the single most common allocation off the global buddy lock.
- * Only the owning CPU touches its own entry, always with interrupts off
- * (see pmm.c), so no cross-CPU synchronisation is needed. */
-#define PCACHE_N 32
+/* Per-CPU stash of free frames (PCP).  A small lock-free cache that keeps
+ * the common allocation orders off the global buddy lock.  Only the owning
+ * CPU touches its own slots, always with interrupts off (see pmm.c), so no
+ * cross-CPU synchronisation is needed; the per-order caps live in pmm.c. */
+#define PCP_ORDERS 3  /* orders 0..2 */
+#define PCACHE_N 32   /* widest stash; caps below it are smaller */
 
 struct cpu_info {
     /* SYSCALL entry (arch/x86_64/boot/entry64.S) reaches these two with a GS-relative
@@ -55,11 +57,26 @@ struct cpu_info {
     struct task *_current; /* current running task on this CPU */
     struct task *idle;     /* this CPU's idle task (never on a runqueue) */
     struct task runq_head; /* per-CPU run queue sentinel */
+    spinlock_t rq_lock;    /* protects THIS queue; no global runqueue lock */
+    u32 nr_running;        /* queued tasks (atomic, advisory reads) */
 
     /* Note: idle context/stack live in the idle TASK (task_table), not
-     * here; per-CPU run queues are guarded by sched.c's runq_lock. */
+     * here; each run queue is guarded by its OWN rq_lock (sched.c). */
 
     volatile bool need_resched; /* per-CPU reschedule flag */
+
+    /* lockdep-lite: how many spinlocks this CPU currently holds.  Zero is
+     * the only legal value at schedule()/mutex_lock(): either would block
+     * while a raw lock is held, which is the deadlock class this kernel
+     * cannot recover from.  IRQ nesting simply adds to the count. */
+    u32 spin_depth;
+    u32 lock_pad;
+
+    /* TLB shootdown mailbox.  A sender (serialised by tlb.c's global lock)
+     * bumps tlb_req, sends IPI_VECTOR_TLB and waits for tlb_ack to match;
+     * the handler flushes its current address space and publishes the ack. */
+    volatile u32 tlb_req;
+    volatile u32 tlb_ack;
 
     /* The task this CPU last switched AWAY from (finish_task_switch seam).
      * switch_to() parks it here before swtch(); whichever task the switch
@@ -69,15 +86,40 @@ struct cpu_info {
      * longer in use.  Only the owning CPU reads or writes this. */
     struct task *switch_prev;
 
-    u64 pcache[PCACHE_N]; /* order-0 frame stash */
-    int pcache_n;         /* frames currently in the stash */
+    /* Timer ticks charged to this CPU, split by what was interrupted:
+     * ring 3 (user), ring 0 outside idle (system), idle.  nice is constant
+     * 0 in this scheduler.  /proc/stat sums these into its cpu lines. */
+    u64 ticks[3];
+
+    /* P0 scalability instrumentation: how often this CPU acquired a lock
+     * without waiting (fast) and how often it had to spin/park (slow).
+     * Plain increments -- only the owning CPU touches them. */
+    u64 spin_fast;
+    u64 spin_slow;
+    u64 mutex_lock;
+    u64 mutex_slow;
+
+    /* Block requests this CPU issued (/proc/iostat).  Atomic: a reader on
+     * another CPU aggregates them. */
+    u64 blk_reads;
+    u64 blk_writes;
+
+    u64 pcache[PCP_ORDERS][PCACHE_N]; /* frame stash, one row per order */
+    u8 pcache_n[PCP_ORDERS];          /* frames currently stashed */
 };
+
+#define CPU_TICK_USER 0
+#define CPU_TICK_SYS  1
+#define CPU_TICK_IDLE 2
 
 /* GS-relative per-CPU struct. Size must be a power of 2 for easy addressing. */
 #define CPU_DATA_SIZE 4096
 
 /* Read/write the per-CPU pointer via GS. */
 struct cpu_info *this_cpu_data(void);
+/* Read-only views for aggregation (/proc/lockstat, /proc/stat). */
+u32 smp_online_count(void);
+struct cpu_info *cpu_info_at(u32 id);
 void cpu_set_gs_base(u64 base);
 void cpu_init_percpu(u32 cpu_id, u32 apic_id);
 

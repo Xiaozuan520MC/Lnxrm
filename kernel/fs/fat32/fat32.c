@@ -18,13 +18,14 @@
  * table.  Scanning: fat32_dir.c; file data: fat32_file.c; namespace:
  * fat32_meta.c; shared types: fat32.h. */
 #include <fs/fat32.h>
+#include <sys/sched.h> /* current->cred: the mounting task owns the volume */
 
 void *fat_priv; /* active mount or NULL */
 
 /* Serialises cluster allocation, directory scans and FAT updates across CPUs
  * (otherwise two CPUs cross-link the same free cluster).  Lock order: fat ->
- * cache -> driver; taken without touching IRQ state (see fat32.h). */
-spinlock_t fat_fs_lock = SPINLOCK_INIT;
+ * cache -> driver; a sleepable mutex (see fat32.h). */
+struct mutex fat_fs_lock = MUTEX_INIT;
 
 /* Corruption reporting is rate limited: a hostile image can trip it on every
  * operation, and an unbounded console flood is its own denial of service.
@@ -305,8 +306,9 @@ static int fat_write(void *mnt, void *node, u64 off, const void *buf, size_t n)
     return c < 0 ? c : r; /* a failed commit means the short count never landed */
 }
 
-static int fat_create(void *mnt, const char *path)
+static int fat_create(void *mnt, const char *path, u32 mode)
 {
+    (void)mode; /* FAT32 stores no permission bits */
     FAT_ENTER();
     fat_journal_begin(mnt);
     int r = fat_create_impl(mnt, path);
@@ -315,8 +317,9 @@ static int fat_create(void *mnt, const char *path)
     return r ? r : c;
 }
 
-static int fat_mkdir(void *mnt, const char *path)
+static int fat_mkdir(void *mnt, const char *path, u32 mode)
 {
+    (void)mode; /* FAT32 stores no permission bits */
     FAT_ENTER();
     fat_journal_begin(mnt);
     int r = fat_mkdir_impl(mnt, path);
@@ -385,6 +388,7 @@ struct fs_ops fat32_ops = {
     .rmdir = fat_rmdir,
     .rename = fat_rename,
     .freespace = fat_freespace,
+    .name = "fat32",
 };
 
 /* ---------------- mount ---------------- */
@@ -618,6 +622,8 @@ void *fat_mount(struct blkdev *dev)
     if (!m) return NULL; /* mount reports failure, it does not die */
     memset(m, 0, sizeof(*m));
     m->dev = dev;
+    m->m_uid = current ? current->cred.uid : CRED_UID_PRIV;
+    m->m_gid = current ? current->cred.gid : CRED_UID_PRIV;
 
     /* BPB fields, straight off sector 0.  fatsz and totsec each come in a
      * 16-bit and a 32-bit flavour; the 32-bit one only counts when the

@@ -97,6 +97,9 @@ u64 rdtsc(void);
                                     * raises #PF instead of landing */
 #define CR4_OSFXSR     (1UL << 9)
 #define CR4_OSXMMEXCPT (1UL << 10)
+#define CR4_UMIP       (1UL << 11) /* user-mode instruction prevention: CPL=3
+                                    * SGDT/SIDT/SLDT/STR/SMSW #GP instead of
+                                    * disclosing kernel descriptor bases */
 #define CR4_SMEP       (1UL << 20) /* supervisor-mode execution prevention:
                                     * CPL=0 cannot fetch from a user page */
 #define CR4_SMAP       (1UL << 21) /* supervisor-mode access prevention:
@@ -109,6 +112,8 @@ bool cpu_has_smep(void);
 /* CPUID.7.0:EBX.SMAP (bit 20, same register as SMEP) -- same trap: writing
  * CR4.SMAP on a model without it is a reserved-bit #GP. */
 bool cpu_has_smap(void);
+/* CPUID.7.0:ECX.UMIP (bit 2) -- same reserved-bit trap as SMEP/SMAP. */
+bool cpu_has_umip(void);
 /* CPUID.1:ECX.x2APIC (bit 21): the LAPIC is reachable through MSRs
  * 0x800 + reg/16.  Required before setting IA32_APIC_BASE.EXTD -- doing
  * that on a model without the bit is a #GP, which is exactly what QEMU's
@@ -168,8 +173,12 @@ typedef void (*irq_handler_t)(struct intr_frame *);
 void isr_common(struct intr_frame *f);
 void irq_install(int irq, irq_handler_t h);
 irq_handler_t irq_get_handler(int irq);
+/* Human name of an IRQ line, set by whoever installs the handler; NULL
+ * when nobody named it (/proc/interrupts). */
+void irq_set_name(int irq, const char *name);
+const char *irq_get_name(int irq);
 
-/* IPI handler registration (for vectors 0xF0..0xF2) */
+/* IPI handler registration (for vectors 0xF0..0xF3) */
 typedef void (*ipi_handler_t)(void);
 void ipi_handler_install(u32 vector, ipi_handler_t h);
 void ipi_dispatch(u32 vector);
@@ -193,12 +202,12 @@ void kbd_stats(struct lnxrm_kbd_info *k);         /* counters snapshot */
 void kbd_inject_scancode(u8 sc); /* ktest: one scancode down the real decode path */
 
 /* keyboard decode + the channel kernel/drivers/ps2-keyboard.c; the tables and
- * state machine are in abi/ps2-keyboard.h, which userland/mod/ps2-keyboard.c shares) */
+ * state machine are in uapi/ps2-keyboard.h, which userland/mod/ps2-keyboard.c shares) */
 void kbd_process_sc(u8 sc); /* one byte -> the console and input queues */
 void kbd_decode_init(void); /* bind IRQ1's raw stream to the dipc channel */
 
 /* mouse syscalls 37-38 land in kernel/drivers/ps2-mouse.c; same split.
- * The reassembly/field decode is shared with ring3 through abi/ps2-mouse.h. */
+ * The reassembly/field decode is shared with ring3 through uapi/ps2-mouse.h. */
 struct lnxrm_mouse_state;
 struct lnxrm_mouse_info;
 void ps2_mouse_init(void);

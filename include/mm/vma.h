@@ -46,7 +46,7 @@ struct dev;
 
 struct vma {
     u64 start, end;   /* page-aligned, [start, end) */
-    u32 prot;         /* LNXRM_PROT_* bits (abi/lnxrm_abi.h) */
+    u32 prot;         /* LNXRM_PROT_* bits (uapi/lnxrm_abi.h) */
     u32 flags;        /* LNXRM_MAP_* bits; 0 is never stored (sys_mmap
                        * normalises it to MAP_PRIVATE before inserting) */
     u64 file_off;     /* byte offset in `file` (or in `dev`'s memory) of `start` */

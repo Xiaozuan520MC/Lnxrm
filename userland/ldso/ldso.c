@@ -24,8 +24,8 @@
                     * the kernel maps with, so a segment cannot be placed
                     * one way here and rounded another way there. */
 #include <elf.h>
-#include <abi/lnxrm_tls.h>
-#include <abi/lnxrm_dl.h>
+#include <uapi/lnxrm_tls.h>
+#include <uapi/lnxrm_dl.h>
 
 /* The program plus its DT_NEEDED closure.  These are hard stops rather
  * than overruns, and they are deliberately larger than the current tree

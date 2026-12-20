@@ -39,6 +39,19 @@
 #define PTH_NW   4
 #define PTH_WAVES 6
 
+/* ---- 4: two threads unmapping in lockstep ----
+ *
+ * Both workers share this address space, so an unmap on one CPU must reach
+ * the other CPU's TLB before the frames are reused.  The barrier puts both
+ * munmap() calls in flight at the same instant: each side fires its IPI
+ * while the peer is inside its own shootdown, which is exactly the shape
+ * that deadlocks if the send lock ever covers the ack wait.  MAP_FIXED on a
+ * per-thread address keeps the two ranges apart without racing on the
+ * top-down placement scan. */
+#define PTH_MM_NT     2
+#define PTH_MM_ROUNDS 240
+#define PTH_MM_LEN    (2 * 4096)
+
 static void say(const char *tag, long v)
 {
     xputs(tag);
@@ -108,6 +121,104 @@ static void *churn_worker(void *arg)
     buf[0] = 1;
     buf[sizeof(buf) - 1] = 2;
     churn_done++;
+    return 0;
+}
+
+/* ---- 4: concurrent munmap on a shared address space ---- */
+
+static volatile int mm_bar_count;
+static volatile int mm_bar_gen;
+static volatile long mm_rounds[PTH_MM_NT];
+static volatile long mm_err;
+static struct lnxrm_ps_entry mm_ps[64];
+
+/* Two-arrival barrier.  The last arrival opens the gate before returning;
+ * the other spins on the generation.  Preemption only delays the spinner --
+ * the peer it waits for is runnable, so the gate always opens. */
+static void mm_barrier(void)
+{
+    int gen = mm_bar_gen;
+    if (__sync_add_and_fetch(&mm_bar_count, 1) == PTH_MM_NT) {
+        __sync_lock_test_and_set(&mm_bar_count, 0);
+        __sync_add_and_fetch(&mm_bar_gen, 1);
+        return;
+    }
+    while (mm_bar_gen == gen) __asm__ volatile("pause");
+}
+
+static long self_mem_kib(void)
+{
+    long pid = kgetpid();
+    long n = kps(mm_ps, 64);
+    for (long i = 0; i < n; i++)
+        if (mm_ps[i].pid == (int)pid) return mm_ps[i].mem_kib;
+    return -1;
+}
+
+static void *mm_worker(void *arg)
+{
+    int id = (int)(long)arg;
+    long base = -1;
+    int have_base = 0; /* `base` names an address this thread owns */
+    int mapped = 0;
+
+    for (int r = 0; r < PTH_MM_ROUNDS; r++) {
+        int ok = 1;
+
+        mm_barrier(); /* both enter the mapping half together */
+        if (!have_base) {
+            /* First round (or after a failed fixed map): let the kernel pick
+             * an address.  Two threads scanning the same gap can collide --
+             * vma_insert refuses the loser -- so retry instead of failing. */
+            base = -1;
+            for (int t = 0; t < 64 && base < 0; t++) {
+                base = kmmap(PTH_MM_LEN, LNXRM_PROT_READ | LNXRM_PROT_WRITE);
+                if (base < 0) ksleep_ms(1, 0);
+            }
+            if (base < 0) {
+                mm_err++;
+                ok = 0;
+            } else {
+                have_base = 1;
+            }
+        } else {
+            long got = kmmap_fixed(base, PTH_MM_LEN,
+                                   LNXRM_PROT_READ | LNXRM_PROT_WRITE,
+                                   LNXRM_MAP_PRIVATE | LNXRM_MAP_FIXED, -1, 0);
+            if (got != base) {
+                mm_err++;
+                have_base = 0; /* pick a fresh address next round */
+                ok = 0;
+            }
+        }
+        if (ok) mapped = 1;
+
+        if (ok) {
+            /* A stale translation would make this write (or the read-back)
+            * land in a frame the peer already owns -- the mismatch is the
+            * shootdown failing, not a test artefact. */
+            u64 w = ((u64)id << 60) ^ ((u64)r * 0x9e3779b97f4a7c15ULL) ^ 0x5a5a;
+            volatile u64 *p0 = (volatile u64 *)base;
+            volatile u64 *p1 = (volatile u64 *)(base + 4096);
+            p0[0] = w;
+            p0[511] = w ^ 0xdead;
+            p1[0] = w ^ 0x5555;
+            p1[511] = ~w;
+            if (p0[0] != w || p0[511] != (w ^ 0xdead) ||
+                p1[0] != (w ^ 0x5555) || p1[511] != ~w)
+                mm_err++;
+        }
+
+        mm_barrier(); /* both call munmap at the same instant */
+
+        if (mapped) {
+            if (kmunmap(base, PTH_MM_LEN) < 0) mm_err++;
+            mapped = 0;
+        }
+        if (ok) mm_rounds[id]++;
+    }
+
+    if (mapped) kmunmap(base, PTH_MM_LEN);
     return 0;
 }
 
@@ -190,6 +301,32 @@ int run_ptest(void)
         waves++;
     }
     say("ptest.churn", waves);
+
+    /* ---- 4: both workers munmap one shared mm at the same instant ---- */
+    long mem_before = self_mem_kib();
+    mm_bar_count = 0;
+    mm_bar_gen = 0;
+    mm_err = 0;
+    mm_rounds[0] = 0;
+    mm_rounds[1] = 0;
+    ok = 1;
+    for (int i = 0; i < PTH_MM_NT; i++)
+        if (pth_create(&th[i], mm_worker, (void *)(long)i) < 0) ok = 0;
+    for (int i = 0; i < PTH_MM_NT; i++)
+        if (th[i].stack) pth_join(&th[i]);
+
+    long rounds = mm_rounds[0] < mm_rounds[1] ? mm_rounds[0] : mm_rounds[1];
+    long mem_after = self_mem_kib();
+    long delta = (mem_before >= 0 && mem_after >= 0) ? mem_after - mem_before : 0;
+    say("ptest.munmap.rounds", rounds);
+    say("ptest.munmap.err", mm_err);
+    say("ptest.munmap.kib", delta);
+    /* Every round unmaps both pages again, so a working kernel hands the
+     * process back at its starting size.  The slack (4 pages) absorbs the
+     * unlocked re-count munmap does while the peer is mid-unmap. */
+    bool no_leak = mem_before < 0 || mem_after < 0 || delta <= 4 * 4;
+    say("ptest.munmap", ok && rounds == PTH_MM_ROUNDS && mm_err == 0 && no_leak);
+
     say("ptest.done", 1);
     return 0;
 }

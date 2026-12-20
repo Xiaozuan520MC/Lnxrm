@@ -18,8 +18,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#include <abi/lnxrm_abi.h>
-#include <abi/lnxrm_dl.h>
+#include <uapi/lnxrm_abi.h>
+#include <uapi/lnxrm_dl.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -94,7 +94,8 @@ static inline long sys_call5(long n, long a, long b, long c, long d, long e)
 }
 
 static inline long kread(int fd, void *buf, size_t n)
-{ return sys_call3(SYS_read, fd, (long)buf, n); }static inline long kwrite(int fd, const void *buf, size_t n)
+{ return sys_call3(SYS_read, fd, (long)buf, n); }
+static inline long kwrite(int fd, const void *buf, size_t n)
 { return sys_call3(SYS_write, fd, (long)buf, n); }
 /* open takes (path, flags) only: this kernel has no permission bits to
  * pass along, so there is deliberately no mode argument. */
@@ -243,7 +244,7 @@ static inline long klink(const char *oldpath, const char *newpath)
 static inline long kreadlink(const char *path, char *buf, size_t n)
 { return sys_call3(SYS_readlink, (long)path, (long)buf, n); }
 
-/* stat 45: a file's metadata without opening it -- st_mode tells type and
+/* stat 31: a file's metadata without opening it -- st_mode tells type and
  * (as far as this filesystem stores them) permissions, st_ino is stable
  * for the file, st_size is the length it has RIGHT NOW (not the one an
  * open had at the time).  Kernel struct, same bytes ring 0 fills. */
@@ -254,7 +255,7 @@ static inline long kstat(const char *path, struct lnxrm_stat *st)
 static inline long klstat(const char *path, struct lnxrm_stat *st)
 { return syscall2(SYS_lstat, (long)path, (long)st); }
 
-/* gettimeofday 46: seconds since 1970-01-01 UTC plus microseconds.
+/* gettimeofday 32: seconds since 1970-01-01 UTC plus microseconds.
  * `tz` may be NULL (the normal case) -- the kernel writes zeros there
  * either way, because it keeps no DST rule of its own. */
 static inline long kgettimeofday(struct lnxrm_timeval *tv, struct lnxrm_timezone *tz)
@@ -264,12 +265,18 @@ static inline long kgettimeofday(struct lnxrm_timeval *tv, struct lnxrm_timezone
 static inline long ksync(void)
 { return syscall1(SYS_sync, 0); }
 
-/* shutdown(57): halt / power off / reset.  cmd is one of LNXRM_RB_* from
+/* shutdown(40): halt / power off / reset.  cmd is one of LNXRM_RB_* from
  * lnxrm_abi.h.  Gated CAP_SYS_ADMIN; the success path never returns. */
 static inline long kshutdown(int cmd)
 { return syscall1(SYS_shutdown, (long)cmd); }
 
-/* mount(58)/umount(59): explicit namespace control, CAP_SYS_ADMIN.
+/* reboot(34): the older no-argument door, kept as an alias of
+ * shutdown(LNXRM_RB_REBOOT) so every number in the table has a wrapper.
+ * Same CAP_SYS_ADMIN gate; it never returns either. */
+static inline long kreboot(void)
+{ return syscall1(SYS_reboot, 0); }
+
+/* mount(41)/umount(42): explicit namespace control, CAP_SYS_ADMIN.
  * mount resolves `dev` (a name from diskinfo/ldisk) and probes ONLY ext2 or
  * FAT32 on that exact device; anything else answers -EINVAL.  "/" is the
  * boot root: neither call can detach it. */
@@ -278,18 +285,27 @@ static inline long kmount(const char *dev, const char *dir)
 static inline long kumount(const char *dir)
 { return syscall1(SYS_umount, (long)dir); }
 
-/* chdir(49): move THIS task's working directory.  A shell's `cd` is a
+/* shm_open(37)/shm_unlink(38): named shared-memory objects.  `flags` takes
+ * the O_* bits, `size` sizes the object on creation; every open of the same
+ * name maps the same frames.  unlink drops the name, the object lives until
+ * the last descriptor closes. */
+static inline long kshm_open(const char *name, int flags, u64 size)
+{ return sys_call3(SYS_shm_open, (long)name, flags, (long)size); }
+static inline long kshm_unlink(const char *name)
+{ return syscall1(SYS_shm_unlink, (long)name); }
+
+/* chdir(35): move THIS task's working directory.  A shell's `cd` is a
  * builtin because of exactly this: a forked child would chdir its own
  * copy and take it along on exit, leaving the parent where it was. */
 static inline long kchdir(const char *path)
 { return syscall1(SYS_chdir, (long)path); }
 
-/* getcwd(50): the cwd, NUL-terminated, into buf.  0 on success,
+/* getcwd(36): the cwd, NUL-terminated, into buf.  0 on success,
  * LNXRM_ERANGE when len is too small to hold it. */
 static inline long kgetcwd(char *buf, size_t len)
 { return syscall2(SYS_getcwd, (long)buf, (long)len); }
 
-/* pipe 47: a unidirectional byte stream.  Writes fds[0] (read end) and
+/* pipe 33: a unidirectional byte stream.  Writes fds[0] (read end) and
  * fds[1] (write end) and answers 0, or a negative errno (EFAULT when
  * `fds` is not a writable user address, EMFILE when fewer than two
  * descriptor slots are free, ENOMEM when the pipe cannot be allocated).
@@ -320,6 +336,55 @@ static inline long karch_prctl(int code, u64 addr)
  * checkpoints below reachable from a test. */
 static inline long ksetuid(u32 uid)
 { return syscall1(SYS_setuid, (long)uid); }
+
+/* ---- permission model (50..72) ----
+ *
+ * The identity read-back, the POSIX set-id transitions, group membership,
+ * umask, and the calls that change or interrogate a file's owner/mode.
+ * openat is the O_CREAT door that carries a mode; faccessat is access's
+ * AT_ form (only AT_FDCWD is honoured). */
+static inline long kgetuid(void) { return syscall1(SYS_getuid, 0); }
+static inline long kgeteuid(void) { return syscall1(SYS_geteuid, 0); }
+static inline long kgetgid(void) { return syscall1(SYS_getgid, 0); }
+static inline long kgetegid(void) { return syscall1(SYS_getegid, 0); }
+static inline long ksetgid(u32 gid)
+{ return syscall1(SYS_setgid, (long)gid); }
+static inline long kseteuid(u32 uid)
+{ return syscall1(SYS_seteuid, (long)uid); }
+static inline long ksetegid(u32 gid)
+{ return syscall1(SYS_setegid, (long)gid); }
+static inline long ksetreuid(u32 r, u32 e)
+{ return syscall2(SYS_setreuid, (long)r, (long)e); }
+static inline long ksetregid(u32 r, u32 e)
+{ return syscall2(SYS_setregid, (long)r, (long)e); }
+static inline long ksetresuid(u32 r, u32 e, u32 s)
+{ return sys_call3(SYS_setresuid, (long)r, (long)e, (long)s); }
+static inline long ksetresgid(u32 r, u32 e, u32 s)
+{ return sys_call3(SYS_setresgid, (long)r, (long)e, (long)s); }
+static inline long kgetgroups(int size, u32 *list)
+{ return syscall2(SYS_getgroups, size, (long)list); }
+static inline long ksetgroups(int size, const u32 *list)
+{ return syscall2(SYS_setgroups, size, (long)list); }
+static inline long kumask(u32 mask)
+{ return syscall1(SYS_umask, (long)mask); }
+static inline long kchmod(const char *path, u32 mode)
+{ return syscall2(SYS_chmod, (long)path, (long)mode); }
+static inline long kfchmod(int fd, u32 mode)
+{ return syscall2(SYS_fchmod, fd, (long)mode); }
+static inline long kchown(const char *path, u32 uid, u32 gid)
+{ return sys_call3(SYS_chown, (long)path, (long)uid, (long)gid); }
+static inline long kfchown(int fd, u32 uid, u32 gid)
+{ return sys_call3(SYS_fchown, fd, (long)uid, (long)gid); }
+static inline long klchown(const char *path, u32 uid, u32 gid)
+{ return sys_call3(SYS_lchown, (long)path, (long)uid, (long)gid); }
+static inline long kaccess(const char *path, int mode)
+{ return syscall2(SYS_access, (long)path, mode); }
+static inline long kfstat(int fd, struct lnxrm_stat *st)
+{ return syscall2(SYS_fstat, fd, (long)st); }
+static inline long kopenat(int dirfd, const char *path, int flags, int mode)
+{ return sys_call6(SYS_openat, dirfd, (long)path, flags, mode, 0, 0); }
+static inline long kfaccessat(int dirfd, const char *path, int mode, int flags)
+{ return sys_call6(SYS_faccessat, dirfd, (long)path, mode, flags, 0, 0); }
 
 /* ---- ioctl(47) --------------------------------------------------------
  * The dispatcher interprets neither scalar: a device owns its whole command
@@ -474,7 +539,7 @@ void xphex(u64 v);
 
 /* ---- dlopen (P3) ------------------------------------------------------- *
  * Implemented by ld.so; these wrappers dispatch through the vtable the
- * loader fills at startup.  RTLD_* values live in abi/lnxrm_dl.h. */
+ * loader fills at startup.  RTLD_* values live in uapi/lnxrm_dl.h. */
 void *dlopen(const char *path, int flags);
 void *dlsym(void *handle, const char *name);
 int dlclose(void *handle);

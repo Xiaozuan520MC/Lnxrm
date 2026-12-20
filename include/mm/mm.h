@@ -21,6 +21,13 @@
 extern "C" {
 #endif
 
+struct mm_struct;
+
+/* Invalidate [va, va+len) in `mm` on this CPU (if it is the live address
+ * space) and on every other CPU whose active_cpus bit is set.  Returns after
+ * every target acknowledged, so the caller may then free page tables. */
+void tlb_shootdown_mm(struct mm_struct *mm, u64 va, u64 len);
+
 /* ---- physical frame buddy allocator (kernel/mm/pmm.c) ---- */
 
 /* Identity map and high-half alias cover exactly 2 GiB: PHYS_TO_VIRT(p) wraps
@@ -41,9 +48,32 @@ u32 pmm_drain_stash(void);
  * many pages/entries were released; zero means "nothing left to give". */
 u32 mm_reclaim(void);
 u64 pmm_free_bytes(void);  /* bytes currently on the buddy free lists */
+u64 pmm_total_bytes(void); /* bytes the buddy manages (all usable RAM) */
+/* Free blocks of exactly `order` (2^order frames each); /proc/buddyinfo. */
+u64 pmm_order_free(int order);
 int pmm_max_order(void);   /* first refused order (0..max-1 are valid) */
 
-/* ---- order-0 frame reference counts (kernel/mm/pmm.c) ----
+/* ---- per-frame metadata (kernel/mm/pmm.c) ----
+ *
+ * One entry per order-0 frame of the managed window.  Today it carries the
+ * COW reference count and the mapcount/LRU links that the reclaim work will
+ * drive; the buddy itself keeps only free-list bookkeeping.  A frame with
+ * refcount 0 is untracked (boot/seed frames) and must still be freeable --
+ * the count can never make a frame un-freeable. */
+#define PAGE_LRU_NONE 0xffffffffu
+
+struct page {
+    u32 flags;      /* PG_page_* reserved for reclaim/swap */
+    u16 refcount;   /* order-0 owners (COW, shared mappings) */
+    u16 mapcount;   /* PTE mappings of this frame */
+    u32 lru_prev;   /* LRU links as frame indices; PAGE_LRU_NONE = none */
+    u32 lru_next;
+};
+
+/* Metadata for a physical frame, or NULL outside the managed window. */
+struct page *pmm_page(u64 pa);
+
+/* ---- order-0 frame reference counts ----
  *
  * Only order-0 frames are tracked: they are the only ones a user mapping can
  * hold, and a COW page shared by two address spaces is one frame with two

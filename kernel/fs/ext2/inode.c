@@ -31,6 +31,7 @@
  * both bitmaps -- superblock, group descriptor and bitmap must agree or the
  * volume does not check out after the kernel has written to it. */
 #include <fs/ext2.h>
+#include <sys/percpu.h> /* this_cpu_data(): the per-CPU group hint */
 
 /* Where inode `ino`'s record starts: the block that holds it and the byte
  * offset inside that block.  Refuses an inode outside the volume rather
@@ -69,11 +70,20 @@ int ext2_write_inode(struct ext2_mount *fs, u32 ino, const struct ext2_inode *in
 
     u8 *buf = (u8 *)kmalloc(fs->block_size);
     if (!buf) return LNXRM_ENOMEM;
+
+    /* The update is a read-modify-write of the whole block, and one block
+     * holds several inode records.  The inode stripes do not cover that:
+     * two writers in different stripes but the same block would each write
+     * back their own snapshot of the neighbour, silently reverting its
+     * i_size or block pointers. */
+    struct mutex *bl = ext2_itable_mutex(fs, blk);
+    mutex_lock(bl);
     rc = ext2_read_data_block(fs, blk, buf);
     if (!rc) {
         memcpy(buf + off, in, sizeof(struct ext2_inode));
         rc = ext2_write_data_block(fs, blk, buf);
     }
+    mutex_unlock(bl);
     kfree(buf);
     return rc;
 }
@@ -90,10 +100,13 @@ static void wipe_inode(struct ext2_mount *fs, u32 ino)
 
     u8 *buf = (u8 *)kmalloc(fs->block_size);
     if (!buf) return;
+    struct mutex *bl = ext2_itable_mutex(fs, blk);
+    mutex_lock(bl);
     if (!ext2_read_data_block(fs, blk, buf)) {
         memset(buf + off, 0, fs->inode_size);
         ext2_write_data_block(fs, blk, buf);
     }
+    mutex_unlock(bl);
     kfree(buf);
 }
 
@@ -102,9 +115,21 @@ int ext2_inode_alloc(struct ext2_mount *fs, u32 *out)
     u8 *bm = (u8 *)kmalloc(fs->block_size);
     if (!bm) return LNXRM_ENOMEM;
 
-    for (u32 g = 0; g < fs->groups; g++) {
+    /* Same per-CPU start as the block allocator: four creators on four
+     * CPUs usually touch four different inode bitmaps. */
+    u32 start = 0;
+    struct cpu_info *ci = this_cpu_data();
+    if (ci) start = ci->id % fs->groups;
+
+    for (u32 k = 0; k < fs->groups; k++) {
+        u32 g = (start + k) % fs->groups;
         if (!fs->gd[g].bg_free_inodes_count) continue;
+
+        struct mutex *gm = ext2_group_mutex(fs, g);
+        mutex_lock(gm);
+        if (!fs->gd[g].bg_free_inodes_count) { mutex_unlock(gm); continue; }
         if (ext2_read_data_block(fs, fs->gd[g].bg_inode_bitmap, bm)) {
+            mutex_unlock(gm);
             kfree(bm);
             return LNXRM_EIO;
         }
@@ -117,18 +142,19 @@ int ext2_inode_alloc(struct ext2_mount *fs, u32 *out)
 
             bm[i >> 3] |= (u8)(1u << (i & 7));
             if (ext2_write_data_block(fs, fs->gd[g].bg_inode_bitmap, bm)) {
+                mutex_unlock(gm);
                 kfree(bm);
                 return LNXRM_EIO;
             }
-            fs->gd[g].bg_free_inodes_count--;
-            fs->free_inodes--;
-            fs->space_dirty = true;
+            ext2_gd_account(fs, g, 0, -1, 0);
+            mutex_unlock(gm);
             kfree(bm);
 
             wipe_inode(fs, ino);
             *out = ino;
             return 0;
         }
+        mutex_unlock(gm);
     }
     kfree(bm);
     return LNXRM_ENOSPC;
@@ -155,26 +181,29 @@ void ext2_inode_free(struct ext2_mount *fs, u32 ino)
         kprintf("[ext2] inode %u free skipped: out of memory\n", ino);
         return;
     }
+    struct mutex *gm = ext2_group_mutex(fs, g);
+    mutex_lock(gm);
     if (ext2_read_data_block(fs, fs->gd[g].bg_inode_bitmap, bm)) {
         kprintf("[ext2] inode %u free skipped: bitmap unreadable\n", ino);
+        mutex_unlock(gm);
         kfree(bm);
         return;
     }
     if (!(bm[i >> 3] & (u8)(1u << (i & 7)))) {
+        mutex_unlock(gm);
         kfree(bm); /* already free */
         return;
     }
     bm[i >> 3] &= (u8)~(1u << (i & 7));
     if (ext2_write_data_block(fs, fs->gd[g].bg_inode_bitmap, bm)) {
         kprintf("[ext2] inode %u free skipped: bitmap unwritable\n", ino);
+        mutex_unlock(gm);
         kfree(bm);
         return;
     }
-    fs->gd[g].bg_free_inodes_count++;
-    fs->free_inodes++;
-    fs->space_dirty = true;
-    if (was_dir && fs->gd[g].bg_used_dirs_count)
-        fs->gd[g].bg_used_dirs_count--;
+    int ddir = (was_dir && fs->gd[g].bg_used_dirs_count) ? -1 : 0;
+    ext2_gd_account(fs, g, 0, +1, ddir);
+    mutex_unlock(gm);
     kfree(bm);
 
     /* i_links_count must read 0 while the bitmap says free, or e2fsck
@@ -185,15 +214,39 @@ void ext2_inode_free(struct ext2_mount *fs, u32 ino)
 /* Persist the superblock's free counts and every group descriptor.  Called
  * after any allocation or free: e2fsck -n compares the descriptor counters
  * against both bitmaps, so an update that never reaches the disk is a
- * volume that stops checking out the moment the kernel has written to it. */
+ * volume that stops checking out the moment the kernel has written to it.
+ *
+ * A consistent SNAPSHOT is taken under gd_lock (which every counter change
+ * also takes), then written with the lock released -- a slow descriptor
+ * write must not stop the allocators.  When a counter moved during the
+ * write, space_dirty is left set and the next ext2_finish() writes again. */
 void ext2_sync_space(struct ext2_mount *fs)
 {
     u32 bs = fs->block_size;
+    u32 ngd = fs->groups;
+    struct ext2_group_desc *snap =
+        (struct ext2_group_desc *)kmalloc((size_t)ngd * sizeof(*snap));
     u8 *buf = (u8 *)kmalloc(bs);
-    if (!buf) {
+    if (!snap || !buf) {
         kprintf("[ext2] free-space counters not persisted: out of memory\n");
+        kfree(snap);
+        kfree(buf);
         return;
     }
+
+    u64 fb = 0, fi = 0;
+    u32 gen;
+    u64 gdf;
+    spin_lock_irqsave(&fs->gd_lock, &gdf);
+    memcpy(snap, fs->gd, (size_t)ngd * sizeof(*snap));
+    gen = fs->gd_gen;
+    for (u32 g = 0; g < ngd; g++) {
+        fb += snap[g].bg_free_blocks_count;
+        fi += snap[g].bg_free_inodes_count;
+    }
+    __atomic_store_n(&fs->free_blocks, (u32)fb, __ATOMIC_RELAXED);
+    __atomic_store_n(&fs->free_inodes, (u32)fi, __ATOMIC_RELAXED);
+    spin_unlock_irqrestore(&fs->gd_lock, gdf);
 
     /* The primary superblock lives at byte 1024 of the volume, which is
      * block 1 on a 1 KiB filesystem and inside block 0 otherwise. */
@@ -201,8 +254,8 @@ void ext2_sync_space(struct ext2_mount *fs)
     if (!ext2_read_data_block(fs, sb_blk, buf)) {
         struct ext2_super_block *sb =
             (struct ext2_super_block *)(buf + (EXT2_SUPER_OFFSET % bs));
-        sb->s_free_blocks_count = fs->free_blocks;
-        sb->s_free_inodes_count = fs->free_inodes;
+        sb->s_free_blocks_count = (u32)fb;
+        sb->s_free_inodes_count = (u32)fi;
         ext2_write_data_block(fs, sb_blk, buf);
     } else {
         kprintf("[ext2] superblock free counts not written\n");
@@ -211,7 +264,7 @@ void ext2_sync_space(struct ext2_mount *fs)
     /* The descriptor table starts in the block right after the superblock
      * (first_data_block + 1: block 1 at 4 KiB, block 2 at 1 KiB). */
     u32 perblk = bs / sizeof(struct ext2_group_desc);
-    u32 ngd_blk = (fs->groups + perblk - 1) / perblk;
+    u32 ngd_blk = (ngd + perblk - 1) / perblk;
     u32 gd_blk = fs->first_data_block + 1;
     for (u32 b = 0; b < ngd_blk; b++) {
         if (ext2_read_data_block(fs, gd_blk + b, buf)) {
@@ -220,14 +273,18 @@ void ext2_sync_space(struct ext2_mount *fs)
         }
         for (u32 j = 0; j < perblk; j++) {
             u32 idx = b * perblk + j;
-            if (idx >= fs->groups) break;
-            memcpy(buf + j * sizeof(struct ext2_group_desc), &fs->gd[idx],
+            if (idx >= ngd) break;
+            memcpy(buf + j * sizeof(struct ext2_group_desc), &snap[idx],
                    sizeof(struct ext2_group_desc));
         }
         ext2_write_data_block(fs, gd_blk + b, buf);
     }
 
+    kfree(snap);
     kfree(buf);
-    /* Everything on disk now says what the counters say. */
-    fs->space_dirty = false;
+    /* Everything on disk says what the snapshot said.  A counter that moved
+     * while we were writing re-armed the flag for the next pass. */
+    spin_lock_irqsave(&fs->gd_lock, &gdf);
+    if (fs->gd_gen == gen) fs->space_dirty = false;
+    spin_unlock_irqrestore(&fs->gd_lock, gdf);
 }

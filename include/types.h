@@ -19,7 +19,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#include <abi/lnxrm_abi.h>
+#include <uapi/lnxrm_abi.h>
 
 #ifdef __cplusplus
 extern "C" {

@@ -111,9 +111,16 @@ def main(argv):
     # ---- 3. debugfs command script -----------------------------------
     cmds = []
     cmds.append("write %s /README.md" % readme)
+    # debugfs' `write` keeps the source file's mode, which depends on the
+    # builder's umask.  Pin it so stat's st_mode is the same everywhere.
+    cmds.append("sif /README.md mode 0100644")
     cmds.append("mkdir /bin")
     for f in user_elfs:
         cmds.append("write %s /bin/%s" % (f, os.path.basename(f)))
+        # debugfs' `write` creates 0644.  A program the permission model
+        # must let someone exec needs an x bit, so every packed program is
+        # 0755 -- the same mode a build tree's binary carries.
+        cmds.append("sif /bin/%s mode 0100755" % os.path.basename(f))
     cmds.append("mkdir /lib")
     lib_dirs = sorted({os.path.dirname(d) for _, d in lib_entries
                        if os.path.dirname(d) != "/lib"},
@@ -122,9 +129,13 @@ def main(argv):
         cmds.append("mkdir %s" % d)
     for src, dest in lib_entries:
         cmds.append("write %s %s" % (src, dest))
+        cmds.append("sif %s mode 0100755" % dest)
     cmds.append("mkdir /mod")
     for f in mods:
         cmds.append("write %s /mod/%s" % (f, os.path.basename(f)))
+    # The one world-writable place a uid 1000 shell can use.
+    cmds.append("mkdir /tmp")
+    cmds.append("sif /tmp mode 041777")
 
     cmds_path = os.path.join(build_dir, "disk.cmds")
     with open(cmds_path, "w") as f:
@@ -133,7 +144,7 @@ def main(argv):
     run(["debugfs", "-w", "-f", cmds_path, output])
 
     # ---- 4. verify every expected path has an inode ------------------
-    expected = ["/README.md", "/bin", "/lib", "/mod"]
+    expected = ["/README.md", "/bin", "/lib", "/mod", "/tmp"]
     expected += ["/bin/%s" % os.path.basename(f) for f in user_elfs]
     expected += [d for _, d in lib_entries]
     expected += [d for d in lib_dirs]

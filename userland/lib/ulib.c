@@ -15,7 +15,7 @@
  */
 
 #include "ulib.h"
-#include <abi/lnxrm_tls.h>
+#include <uapi/lnxrm_tls.h>
 
 size_t xstrlen(const char *s)
 {
@@ -28,7 +28,7 @@ void xputs(const char *s)
 { kwrite(1, s, xstrlen(s)); }
 
 /* The compiler's general-dynamic TLS entry point.  The loader lays every
- * module out statically (see abi/lnxrm_tls.h) and puts the module table in
+ * module out statically (see uapi/lnxrm_tls.h) and puts the module table in
  * the TCB at the thread pointer; there is no DTV because this kernel has
  * neither dlopen nor threads. */
 void *__tls_get_addr(struct lnxrm_tls_index *ti);

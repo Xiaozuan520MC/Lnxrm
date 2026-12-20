@@ -78,6 +78,17 @@ SECTIONS
         KEEP(*(.ktest))
         __ktest_end = .;
 
+        /* KASLR relocation table (scripts/gen_relocs.py, kernel/main.c).
+         * LAST in the image on purpose: the table is generated from a link
+         * that carries an empty placeholder, so its size changes between
+         * that link and the real one, and anything placed after it would
+         * move -- which would make every offset in the table stale.  Being
+         * last, only .bss moves, and no relocation site lives there. */
+        . = ALIGN(8);
+        __krelocs_start = .;
+        KEEP(*(.krelocs))
+        __krelocs_end = .;
+
         . = ALIGN(16);
     }
 

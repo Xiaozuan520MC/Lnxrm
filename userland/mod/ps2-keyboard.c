@@ -20,7 +20,7 @@
  * starts streaming, write() sends 0x60 bytes, /dev/dipc-kbd read() BLOCKS and
  * decoded keys return via write() to its sink; failure closes and exits. */
 #include "ulib.h"
-#include <abi/ps2-keyboard.h>
+#include <uapi/ps2-keyboard.h>
 
 #define O_RDWR 2
 #define ROLE_PATH "/dev/ps2-kbd"

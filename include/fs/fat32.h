@@ -26,6 +26,7 @@
 #include <mm/mm.h>
 #include <fs/disk.h>
 #include <sys/spinlock.h>
+#include <sys/wait.h>
 extern void *fat_priv;          /* the volume fat_*_impl with no mount argument
                                 * acts on: the one mounted at "/", else the
                                 * first mounted ( never overwritten) */
@@ -35,24 +36,16 @@ extern struct fs_ops fat32_ops; /* defined in fat32.c */
  * updates across CPUs -- otherwise two CPUs can allocate the same free cluster
  * (cross-linking).  Lock order: fat -> cache -> driver.
  *
- * taken with spin_lock_irqon, i.e. WITHOUT touching
- * interrupt state -- the one lock here that may be.  Safe because only the
- * mutating fs_ops wrappers in fat32.c take it (no IRQ handler, tick or
- * panic() does), nothing between FAT_ENTER and FAT_LEAVE can raise a #PF
- * while it is held, and ring-0 holders are never preempted; every taker
- * already arrives at IF=0, so this costs the lock only its cli/popfq pair.
- *
- * The pure-read wrappers (lookup/getdent/read/size/freespace/close_node) do
- * not take this lock at all -- they touch no shared RAM state it protects,
- * and the journal consult is seqlocked -- so a device transfer on a read
- * path runs with the FS lock free.  The lock spans exactly the MUTATING
- * read-modify-write sequences (create/write/unlink/...), which is what keeps
- * two of them from cross-linking clusters; a slow disk can still hold it for
- * one such sequence, never for a read. */
-extern spinlock_t fat_fs_lock;
+ * A sleepable mutex: only the mutating fs_ops wrappers in fat32.c take it
+ * (no IRQ handler, tick or panic() does), so a second CPU waits parked
+ * instead of spinning with its interrupts off.  Nothing inside the hold
+ * schedules -- the holder runs a read-modify-write sequence and releases --
+ * and the pure-read wrappers never take it, so a device transfer on a read
+ * path runs with the FS lock free. */
+extern struct mutex fat_fs_lock;
 
-#define FAT_ENTER() spin_lock_irqon(&fat_fs_lock)
-#define FAT_LEAVE() spin_unlock_irqon(&fat_fs_lock)
+#define FAT_ENTER() mutex_lock(&fat_fs_lock)
+#define FAT_LEAVE() mutex_unlock(&fat_fs_lock)
 
 static inline char ascii_toupper(char c)
 { return c >= 'a' && c <= 'z' ? c - 32 : c; }
@@ -123,6 +116,9 @@ bool fat_journal_read(const struct fat_mount *m, u64 lba, void *buf);
 
 struct fat_mount {
     struct blkdev *dev;
+    /* Mounted-by ids: FAT32 stores no owner, so every node reports these. */
+    u32 m_uid;
+    u32 m_gid;
     u32 bytes_per_sector;
     u32 sectors_per_cluster;
     u32 cluster_size;

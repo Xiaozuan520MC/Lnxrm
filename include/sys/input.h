@@ -23,7 +23,7 @@
  * path, ps2-mouse.c packet tail) and in input_event.c's header comment. */
 #pragma once
 #include <types.h>
-#include <abi/lnxrm_abi.h>
+#include <uapi/lnxrm_abi.h>
 
 struct task; /* input_event.c waitlist hooks (CONFIG_KTEST only) */
 

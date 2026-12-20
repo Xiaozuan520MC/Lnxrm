@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-/* shm_open(51) / shm_unlink(52): named shared-memory objects.  Each name
+/* shm_open(37) / shm_unlink(38): named shared-memory objects.  Each name
  * binds to ONE struct file and every open hands out a reference to it, so
  * filepage.c's shared-frame cache and fork both keep mappings on one frame.
  * The table entry holds one reference that only shm_unlink() drops, so the
@@ -27,7 +27,7 @@
 #include <mm/mm.h>   /* kmalloc / kfree */
 
 /* sys/vfs.h's O_CREAT/O_EXCL are what this file tests `flags` against;
- * abi/lnxrm_abi.h's LNXRM_O_* are what userland passes, because userland
+ * uapi/lnxrm_abi.h's LNXRM_O_* are what userland passes, because userland
  * cannot include sys/vfs.h.  The two pairs are maintained by hand in two
  * headers, so pin them here rather than trusting that. */
 LNXRM_STATIC_ASSERT(LNXRM_O_CREAT == O_CREAT && LNXRM_O_EXCL == O_EXCL,
@@ -192,6 +192,9 @@ static struct file *shm_file_new(struct shm_ent *e)
     vn->ino = 0;
     vn->dev = 0;
     vn->ro = false;
+    vn->uid = current ? current->cred.uid : 0;
+    vn->gid = current ? current->cred.gid : 0;
+    vn->mode = LNXRM_S_IFREG | 0666;
 
     memset(f, 0, sizeof(*f));
     f->ops = &shm_fops;

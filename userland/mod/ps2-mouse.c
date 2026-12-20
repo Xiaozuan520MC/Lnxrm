@@ -20,7 +20,7 @@
  * IRQ12), ioctl(PS2IO_IRQ, 1) starts streaming, /dev/dipc-mouse read() BLOCKS,
  * finished packets return via write() to its sink; failure closes and exits. */
 #include "ulib.h"
-#include <abi/ps2-mouse.h>
+#include <uapi/ps2-mouse.h>
 
 #define O_RDWR 2
 #define ROLE_PATH "/dev/ps2-mouse"

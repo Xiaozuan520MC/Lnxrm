@@ -23,6 +23,7 @@ x86-64 freestanding 单体内核：C 写主体，NASM 写启动/中断/上下文
 
 ```
 arch/          启动与体系结构相关
+  lnxrm_syscalls.def      syscall 编号/入口/门的唯一列表（X-macro，内核与用户态共用）
   x86_64/                 唯一体系结构目录
     boot/                 setup.asm、decompress_head.S、entry64.S、
                           trampoline.S、kernel.ld/inflate.ld/decompress.ld
@@ -32,7 +33,7 @@ arch/          启动与体系结构相关
     isr.c                 异常/IRQ 分发、IPI 处理
 
 include/       通用头文件
-  abi/                   用户态可见 ABI：syscall 表、错误码、PS/2 键码
+  uapi/                   用户态可见 ABI：错误码、ABI 结构、DL/TLS、PS/2 键码
   fs/                    ext2/fat32/disk 头文件
   sys/                   内核内部接口：sched/vfs/spinlock/percpu/cred...
   mm/                    物理/虚拟内存接口
@@ -86,10 +87,10 @@ setup.asm ──nasm──► setup.bin（回填 jmp 到 decompress_entry64）�
 | 内核栈、调度量子 | `include/sys/sched.h`、`kernel/sched/sched.c` |
 | PMM 窗口、buddy 阶数、堆箱 | `include/mm/mm.h`、`kernel/mm/pmm.c`、`kernel/mm/kheap.c` |
 | 用户地址空间窗口、VMA | `include/mm/vma.h`、`kernel/mm/vmm.c` |
-| syscall 编号与 ABI 结构 | `include/abi/lnxrm_syscalls.def`、`include/abi/lnxrm_abi.h` |
-| 信号、凭据、配额 | `include/abi/lnxrm_abi.h`、`include/sys/cred.h` |
-| 块缓存、挂载表 | `include/fs/disk.h`、`kernel/fs/vfs.c` |
-| PS/2 键码与鼠标协议 | `include/abi/lnxrm_keys.h`、`include/abi/ps2-*.h` |
+| syscall 编号与 ABI 结构 | `arch/lnxrm_syscalls.def`、`include/uapi/lnxrm_abi.h` |
+| 信号、凭据、配额 | `include/uapi/lnxrm_abi.h`、`include/sys/cred.h` |
+| 块缓存、挂载表 | `include/fs/disk.h`、`kernel/fs/vfs/vfs.c` |
+| PS/2 键码与鼠标协议 | `include/uapi/lnxrm_keys.h`、`include/uapi/ps2-*.h` |
 
 ## 6. 阅读顺序
 

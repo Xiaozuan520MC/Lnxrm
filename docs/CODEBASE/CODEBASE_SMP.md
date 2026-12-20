@@ -20,7 +20,7 @@
 | `arch/x86_64/isr.c` | 异常/IRQ 分发、IPI 处理 | `isr_common`、`irq_dispatch` |
 | `arch/x86_64/boot/entry64.S` | 中断桩、syscall 门、上下文切换 | `ISR_NOERR`/`ISR_ERR`、`entry_SYSCALL_64`、`swtch` |
 | `arch/x86_64/boot/trampoline.S` | AP 启动跳板 | 拷到低地址执行 |
-| `kernel/sched/sched.c` | 每 CPU 队列与 `runq_lock` | `runqueue_*`、`switch_to` |
+| `kernel/sched/sched.c` | 每 CPU 队列与各自 `rq_lock` | `runqueue_*`、`switch_to` |
 | `kernel/sched/process.c` | 进程资源对象（kernel/mm/files/fs/sig）的引用计数与内核栈 | `mm_*`、`files_*`、`fs_*`、`sig_*`、`kstack_alloc`/`kstack_free` |
 | `kernel/sched/futex.c` | futex 等待队列（WAIT/WAKE） | `sys_futex`、`futex_cleanup` |
 
@@ -34,7 +34,7 @@ RSDP → RSDT/XSDT → MADT（CPU/APIC ID、IOAPIC）
 
 - ACPI 表可能不在恒等映射窗口内，**读表必须经过 `ACPI_SCRATCH_VA` 弹跳窗**；直接把表指针当普通指针解引用会在真机上 #PF。
 - `acpi_init` 必须在 `vmm_init` 之后、`cpu_init` 之前：先有映射，才能读表；先有表，才能初始化 APIC/CPU。
-- MADT 给出 AP 的 APIC ID 列表；FADT/DSDT 给 `shutdown(57)` 的断电/重启参数。
+- MADT 给出 AP 的 APIC ID 列表；FADT/DSDT 给 `shutdown(40)` 的断电/重启参数。
 - 关机路径：先置 `SCI_EN`，再按 DSDT 的 `SLP_TYP` 写 PM1a_CNT；重启走 8042 + `0xCF9`（先软后硬）。
 
 **阅读顺序**：`acpi_init` → `acpi_collect_ap_ids` → `acpi_enable_pm`。
@@ -65,7 +65,8 @@ AP：
 - xAPIC 走 MMIO，x2APIC 走 MSR；每个 CPU 各自定型，不能混用。
 - APIC 只用于 INIT/SIPI/IPI 和 LAPIC timer；PIT 只用于标定 LAPIC。
 - BSP 的 LAPIC tick 推进全局 `jiffies`、驱动调度 tick 与帧缓冲呈现；AP 的 tick 只做本地调度记账。
-- IPI 向量必须显式覆盖 IDT 的 catch-all，否则会落到默认异常处理。
+- IPI 向量必须显式覆盖 IDT 的 catch-all，否则会落到默认异常处理。当前向量：`0xF0` 重调度、`0xF2` stop、`0xF3` TLB shootdown。
+- **TLB shootdown**（`kernel/mm/tlb.c`）：`mm->active_cpus` 在 `switch_to` 的 CR3 切换前后原子置/清；`tlb_shootdown_mm(mm, va, len)` 本地按范围 `invlpg`，远端逐 CPU 发 `0xF3` 并等 ack。发送锁只包住“发布序列号 + 发 IPI”，释放后开中断等待，ack 用 `ack >= seq` 判定；page table 释放前必须先等完 ack。
 
 ## 8.6 中断与异常分流
 
@@ -90,16 +91,18 @@ isr_common(f)
 
 | 锁 | 保护什么 | 约定 |
 |---|---|---|
-| `runq_lock` | 所有 CPU 的运行队列 | irqsave；`pick_next` 读队头也在锁内 |
+| `rq_lock`（每 CPU 一把，`cpu_info`） | 该 CPU 的运行队列与 `nr_running` | irqsave 叶子锁；`pick_next` 在锁内摘头并发布 `cpu_id`；跨队列搬任务按 CPU id 升序取两把（`rq_lock_pair`） |
 | `task_table_lock` / `pid_lock` | 任务槽与 pid | 只在创建/回收的短临界区；新增嵌套前先核对现有调用链 |
-| `pmm_lock` / `kheap_lock` | 物理页与内核堆 | 分配路径短临界区 |
+| `pmm_lock` / `kheap_lock` | 物理页与内核堆 | 分配路径短临界区；堆的每 CPU magazine 只在本地 CPU 关中断访问 |
 | `mm->lock` | 一个地址空间的 VMA 表、brk、内存账 | irqsave（#PF 也取它）；持锁时不做 I/O；缺页用 `vma_snapshot()` 取快照后出锁 |
 | `files->lock` | fd 表（`CLONE_FILES` 线程共享） | irqsave；close/dup2 的释放动作在锁外做 |
 | futex 桶锁（256 桶） | futex 等待链 | 桶内只摘/挂链；REQUEUE 要跨两桶时按桶下标升序取锁；`sched_wake_task` 一律锁外 |
-| `cache_lock` | 块缓存元数据 | **不跨 `blk_io_*`**；`busy` 槽不能被选中 |
+| `cache_shard->lock`（16 片） | 块缓存元数据（每片 4 槽、独立 LRU） | **不跨 `blk_io_*`**；一个 sector 只属一片；`busy` 槽不能被选中；跨片操作逐片取放，从不同时持两把 |
 | `blkdev->io_lock` | 每设备请求队列 | 分区嵌套"分区 → 父盘" |
-| `fat_fs_lock` / `ext2_fs_lock` | 各自文件系统的变更序列 | 只读 `fs_ops` 不取；变更序列持锁；锁内可嵌套 `cache_lock` |
+| ext2 `ino_locks[64]` / `grp_locks[groups]` / `gd_lock` / `ns_lock` | 一个 inode 的目录块与记录 / 一个块组的位图 / 空闲计数与描述符回写 / 多 inode 命名操作 | 可睡眠 mutex；锁序 **inode → group → gd**；`ns_lock` 只包 link/unlink/rmdir/rename（一次一个），create/mkdir/write 只取一把 inode 锁 |
+| `fat_fs_lock` | FAT32 变更序列 | 可睡眠 mutex；只读 `fs_ops` 不取 |
 | `print_lock` / `console_out_lock` | 控制台与帧缓冲拷贝 | 不与调度锁反序 |
+| `tlb_send_lock` | shootdown 的"发序列号 + IPI" | 只包发送；等 ack 在锁外且开中断 |
 
 详细不变量见 §10。
 
@@ -111,7 +114,7 @@ isr_common(f)
 - **swapgs 配对**：入口由帧里的 `cs & 3` 判断是否来自 ring 3，是则 `swapgs`；出口在 `iretq/sysretq` 前换回。漏掉配对，`this_cpu_data()` 会读到用户 GS。
 - TLS 走 FS：`arch_prctl` 写 `IA32_FS_BASE`；用户 GS 存在 `IA32_KERNEL_GS_BASE`（swapgs 的影子），每个任务在 `switch_to` 时保存/恢复。
 
-**阅读顺序**：`arch/x86_64/boot/entry64.S` 的 `entry_SYSCALL_64` → `isr_common` → `kernel/syscall.c:syscall_do`。
+**阅读顺序**：`arch/x86_64/boot/entry64.S` 的 `entry_SYSCALL_64` → `isr_common` → `kernel/syscall/syscall.c:syscall_do`。
 
 ## 8.9 进程资源与线程（M1–M6）
 
@@ -127,7 +130,7 @@ isr_common(f)
 1. AP 的 `ready` 必须先于任何控制台输出。
 2. EOI 在 handler 之前。
 3. IPI 向量必须显式覆盖 catch-all。
-4. 任何"能被中断路径拿到"的锁必须 irqsave；`fat_fs_lock`/`ext2_fs_lock` 是唯一例外，因为它们永不进中断路径。
+4. 任何"能被中断路径拿到"的锁必须 irqsave；`fat_fs_lock` 与 ext2 的 inode/group mutex 不进中断路径，用可睡眠 mutex（`include/sys/wait.h`）。
 5. `swapgs` 的入口/出口必须成对；新增 ISR 桩照抄 `SWAPGS_IN/OUT`。
 
 ## 8.11 维护提示
@@ -135,3 +138,37 @@ isr_common(f)
 - 锁表只在 8.7 写一次；新增锁时同时更新 §10。
 - 中断向量/超时数值不抄；写"见 `arch/x86_64/include/sys/apic.h`"。
 - 真机/固件差异（GRUB 版本、FADT 偏移）进 `GAP_ANALYSIS_DONE.md` 或 `../BUILD/ERROR.md`。
+
+## 8.12 SMP 扩展性：目标锁层级与 P0 度量（2026-12-20）
+
+P0–P5 扩展性改造期间的目标锁层级（外层 → 内层）：
+
+`rq.spin → inode.mutex → group.mutex → shard.spin → dev.io_lock`
+
+- 自旋锁不跨 I/O、不跨 `schedule()`；`spin_depth` 断言继续兜底。
+- inode/group mutex 可以睡眠；同一时刻最多持一把 group mutex，跨组回退必须"先释放再取"。
+- TLB shootdown、`irq_lock` 在所有上述锁之外。
+- `gd_lock`（空闲计数 + 描述符/超级块回写快照）只出现在 ext2 收尾路径的最内层；回写在锁外进行，用 `gd_gen` 判据决定是否清 `space_dirty`。
+
+P0 观测工具：
+
+- `/proc/lockstat`：`spin_fast` / `spin_slow` / `mutex_lock` / `mutex_slow`，按 CPU 聚合（`include/sys/percpu.h` 的每 CPU 计数，`kernel/fs/procfs.c` 汇总）。
+- `smpbench`：`-t N [-p phase]`，phase 为 `syscall|pagefault|fork|forkexec|create|read|pipe`，输出 `phase=... threads=... ops=... us=...`；用于 1/2/4 线程 × 1/2/4 vCPU 的对比。
+- smoke 增加 `smp4` 形态：只证明四核功能正确，性能数字在 KVM 上取。
+
+## 8.13 P1–P5 落地（2026-12-20）
+
+| 阶段 | 内容 | 关键文件 |
+|---|---|---|
+| P1 | 每 CPU `rq_lock` + `nr_running`；`pick_next` 锁内摘头并发布 `cpu_id`；`rq_cpu` CAS 认领；tick push 到空闲 peer、idle 从最忙 peer pull；`cpus_allowed` 位图；`switch_finish` 用一对 fence 与 `runqueue_add` 完成"唤醒 vs 切出"交接 | `kernel/sched/sched.c`、`idle.c`、`include/sys/percpu.h` |
+| P2 | PCP 扩到 order 0..2（每 CPU 每阶独立水位 `{32,16,8}`，批量补/退）；kheap 每 CPU magazine（每 bin 每 CPU LIFO，小 bin 8 槽、页级 2 槽；kfree 用 magic CAS 认领，`kheap_trim` 先倒空本地 magazine；`heap_used` 原子记账） | `kernel/mm/pmm.c`、`kernel/mm/kheap.c` |
+| P3 | blk_cache 16 分片（每片 4 槽、独立锁与 LRU，`hash(dev,lba)`）；ext2 每 inode 64 条 stripe mutex + 每组位图 mutex + `gd_lock` 计数/回写 + `ns_lock` 串行多 inode 命名操作；分配从本 CPU 号对应的组开始扫 | `kernel/fs/blk_cache.c`、`kernel/fs/ext2/*` |
+| P4 | IOAPIC 路由表 + 每 CPU IRQ 计数 `irq_counts`/`irq_cpu_counts`；`/proc/irq/<n>/smp_affinity` 可读写（写：mask→改路由→unmask，v1 取掩码中编号最小的在线 CPU，读回实际单 bit）；`/proc/interrupts` 每 CPU 一列；COW 破裂与 fork 写保护后补 TLB shootdown（释放旧帧前） | `arch/x86_64/acpi/apic.c`、`isr.c`、`kernel/mm/pagefault.c`、`vmm.c`、`kernel/fs/procfs.c` |
+| P5 | PCI 固定容量设备表（bus/dev/fn、vendor/device、class、BAR、IRQ line/pin、capability 位、command），C56 host-bridge 守卫保留；AHCI 改为查表探测；`/proc/diskstats`（每设备 reads/writes/sectors）与 `/proc/iostat`（每 CPU 块请求数） | `kernel/drivers/pci.c`、`ahci/*`、`include/sys/percpu.h`、`kernel/fs/procfs.c` |
+
+顺带修复：`copy_to_user` 的"检查后又被 fork 写保护"窗口——ring-0 写用户只读页时，若 PTE 带 `PG_COW` 就在 #PF 里就地破裂并重试（原先无 fixup 表，直接 panic）。
+
+P0 基线（TCG、4 vCPU，仅功能参考，不代表 KVM 性能）：
+
+- `syscall` 4 线程 800k ops / 240 ms；`pagefault` 40960 页 / 815 ms；`fork` 800 次 / 171 ms；`create` 2000 次 / 36 s。
+- `/proc/lockstat` 在 create 后约 `spin_fast 1.02M`、`spin_slow 83k`、`mutex_slow 4k`。

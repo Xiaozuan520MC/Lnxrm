@@ -45,6 +45,14 @@ struct vnode {
     u64 ino;
     u64 dev;
     bool ro;
+    /* Ownership and permissions of the node, in the stat(2) vocabulary:
+     * `uid`/`gid` are 0 on a filesystem that stores no owner (FAT32, the
+     * synthesised /dev nodes), and `mode` is the full LNXRM_S_IF* word so
+     * the VFS permission check can tell a directory from a regular file.
+     * ext2 passes i_uid/i_gid/i_mode straight through. */
+    u32 uid;
+    u32 gid;
+    u32 mode;
     /* Links naming this inode.  ext2 reports i_links_count; FAT32 and the
      * synthesised nodes answer 1 (0 would read as deleted). */
     u32 nlink;
@@ -65,8 +73,8 @@ struct fs_ops {
     int (*write)(void *mnt, void *node, u64 off, const void *buf, size_t n);
     u64 (*size)(void *mnt, void *node); /* size as the fs has it right now */
     void (*close_node)(void *mnt, void *node); /* release a lookup's node */
-    int (*create)(void *mnt, const char *path);
-    int (*mkdir)(void *mnt, const char *path);
+    int (*create)(void *mnt, const char *path, u32 mode);
+    int (*mkdir)(void *mnt, const char *path, u32 mode);
     int (*unlink)(void *mnt, const char *path);
     int (*rmdir)(void *mnt, const char *path);
     int (*rename)(void *mnt, const char *oldpath, const char *newpath);
@@ -81,6 +89,23 @@ struct fs_ops {
     int (*readlink)(void *mnt, void *node, char *buf, size_t bufsz);
     int (*symlink)(void *mnt, const char *target, const char *path);
     int (*link)(void *mnt, const char *oldpath, const char *newpath);
+    /* Ownership and mode of an existing node.  `chown` takes (u32)-1 for
+     * "leave this id alone", the POSIX convention.  A filesystem that
+     * cannot store the attribute (FAT32) leaves these NULL and the VFS
+     * answers ENOSYS before calling anything. */
+    int (*chmod)(void *mnt, void *node, u32 mode);
+    int (*chown)(void *mnt, void *node, u32 uid, u32 gid);
+    /* Per-open state for a synthesised filesystem (procfs/sysfs): the
+     * lookup names a node, open_node() builds what ONE descriptor reads,
+     * and read_ctx/write_ctx serve it at an offset.  close_ctx() releases.
+     * The on-disk filesystems leave all four NULL and serve bytes
+     * straight from read/write against the backing node. */
+    int (*open_node)(void *mnt, void *node, void **ctx, int flags);
+    long (*read_ctx)(void *mnt, void *node, void *ctx, u64 off, void *buf, size_t n);
+    long (*write_ctx)(void *mnt, void *node, void *ctx, u64 off, const void *buf, size_t n);
+    void (*close_ctx)(void *mnt, void *node, void *ctx);
+    /* Name /proc/mounts reports ("ext2", "fat32", "devfs", "proc", "sysfs"). */
+    const char *name;
 };
 
 struct file_ops {
@@ -97,8 +122,8 @@ struct file_ops {
 #define O_WRONLY  1
 #define O_RDWR    2
 #define O_CREAT   0100
-/* shm_open(51)'s "fail if it already exists".  The value is Linux's, and
- * LNXRM_O_CREAT / LNXRM_O_EXCL in abi/lnxrm_abi.h spell the same two
+/* shm_open(37)'s "fail if it already exists".  The value is Linux's, and
+ * LNXRM_O_CREAT / LNXRM_O_EXCL in uapi/lnxrm_abi.h spell the same two
  * numbers for userland (which cannot include this header) -- kernel/
  * kernel/fs/shm.c asserts they agree. */
 #define O_EXCL    0200
@@ -110,6 +135,23 @@ struct file_ops {
  * this covers MAX_MOUNTS, because a directory can only have that many direct
  * children mounted. */
 #define DIR_ITER_MAX_MOUNTS 8
+
+/* What stat(2) needs from a path, gathered without leaving a descriptor (or
+ * anything else) behind: one lookup, the numbers copied out, the filesystem's
+ * node handed straight back via close_node.  Answers a negative LNXRM error
+ * and writes *out only on success, so a caller never has to un-fill it.
+ * Declared before dir_iter, which embeds one as the opened node's identity. */
+struct vfs_attr {
+    enum vnode_type type;
+    bool ro;
+    u64 ino;
+    u64 dev;
+    u64 size;
+    u32 nlink;
+    u32 uid;
+    u32 gid;
+    u32 mode; /* LNXRM_S_IF* | permission bits */
+};
 
 struct dir_iter {
     void *node;
@@ -131,6 +173,10 @@ struct dir_iter {
     u8 mnt_shown; /* bit k: mnt_idx[k] already emitted */
     u8 child_off; /* child name's offset inside a prefix */
     u8 stage; /* 0 = filesystem scan, 1 = mounts */
+    /* Identity of the opened directory, captured before the first getdent:
+     * fstat(70) has no path to resolve again, and chmod/chown on a
+     * directory descriptor need the owner the open already found. */
+    struct vfs_attr attr;
 };
 
 struct file {
@@ -151,6 +197,13 @@ struct file {
     bool is_dir;
     int flags;
     int refcnt;
+    /* Normalised absolute path the descriptor was opened from (the value
+     * abs_path() produced, not the caller's spelling).  /proc/<pid>/fd
+     * reports it; a snapshot, so a later rename does not move it. */
+    char path[128];
+    /* fs_ops.open_node state for a synthesised filesystem.  NULL for the
+     * on-disk filesystems, whose read/write run off the backing vnode. */
+    void *fs_ctx;
 };
 
 /* Interrupt frame pushed by entry64.S (defined in sched.h). */
@@ -174,11 +227,21 @@ int vfs_try_mount_disk(void);
 bool vfs_data_volume_ready(void);
 /* Publish {ops, priv} under `prefix` and take it back out again.
  * These are the single implementation the boot probe, the home-volume walk
- * and mount(58)/umount(59) share.  vfs_umount() answers LNXRM_ENOENT when
+ * and mount(41)/umount(42) share.  vfs_umount() answers LNXRM_ENOENT when
  * nothing is mounted there. */
 int vfs_mount_fs(struct fs_ops *ops, void *priv, const char *prefix);
 int vfs_umount(const char *prefix);
-/* mount(58) core: find `devname` in the block registry, probe ONLY ext2/FAT32
+
+/* One row of the mount table, for /proc/mounts and /sys/devices.  `index`
+ * is a cursor: start at 0 and keep calling until the return is 0. */
+struct vfs_mount_info {
+    char prefix[32];
+    char source[32]; /* block device name, "" for a builtin mount */
+    const char *fstype; /* fs_ops->name, never NULL */
+    bool builtin;
+};
+int vfs_mount_iter(int *index, struct vfs_mount_info *out);
+/* mount(41) core: find `devname` in the block registry, probe ONLY ext2/FAT32
  * on that device, and publish it at `prefix`.  Refuses "/" and a prefix that
  * is already mounted; an unsupported volume answers LNXRM_EINVAL without
  * changing the mount table. */
@@ -196,7 +259,7 @@ bool vfs_root_is_ext2(void);  /* ...or it is the on-disk ext2 volume */
  * absolute; NULL when the normalised path would not fit `buf` (the caller
  * answers LNXRM_ENAMETOOLONG). Published for the boot self-test. */
 const char *vfs_abs_path(const char *path, char *buf, size_t bufsz);
-long vfs_open_file(const char *path, int flags, struct file **out);
+long vfs_open_file(const char *path, int flags, u32 mode, struct file **out);
 size_t vfs_file_size(struct file *f);
 /* The size the filesystem reports RIGHT NOW, not the snapshot the lookup took:
  * a write through this very descriptor has left `vn->size` behind (a file
@@ -226,18 +289,8 @@ void vfs_close_file(struct file *f);
  * which is the only thing that makes "close_node runs exactly once" true. */
 int reg_close(struct file *f);
 
-/* What stat(2) needs from a path, gathered without leaving a descriptor (or
- * anything else) behind: one lookup, the numbers copied out, the filesystem's
- * node handed straight back via close_node.  Answers a negative LNXRM error
- * and writes *out only on success, so a caller never has to un-fill it. */
-struct vfs_attr {
-    enum vnode_type type;
-    bool ro;
-    u64 ino;
-    u64 dev;
-    u64 size;
-    u32 nlink;
-};
+/* What stat(2) needs from a path -- defined above, before dir_iter, so the
+ * opened-directory record can embed one. */
 long vfs_stat_path(const char *path, struct vfs_attr *out);
 /* stat without following a symlink in the FINAL component (lstat).  A
  * filesystem without links answers through its ordinary lookup. */
@@ -245,7 +298,7 @@ long vfs_stat_path_nofollow(const char *path, struct vfs_attr *out);
 
 long sys_read(int fd, void *buf, size_t n);
 long sys_write(int fd, const void *buf, size_t n);
-/* ioctl(70): hand `req`/`arg` to the opened file's own request door.  A fd
+/* ioctl(47): hand `req`/`arg` to the opened file's own request door.  A fd
  * naming no character device, and a device with no ioctl op, both answer
  * LNXRM_ENOTTY -- the kernel reads neither scalar. */
 long sys_ioctl(int fd, u64 req, u64 arg);
@@ -262,13 +315,13 @@ long sys_dup2(int oldfd, int newfd);
 long sys_mkdir(const char *upath);
 long sys_unlink(const char *upath);
 long sys_rmdir(const char *upath);
-/* stat(45): metadata for `path` into a caller-provided lnxrm_stat.  The path
+/* stat(31): metadata for `path` into a caller-provided lnxrm_stat.  The path
  * is a KERNEL string (the dispatcher copied it out of user space), the same
  * convention sys_unlink/sys_rename follow. */
 long sys_stat(const char *path, struct lnxrm_stat *buf);
-/* lstat(69): stat with the final component not followed. */
+/* lstat(46): stat with the final component not followed. */
 long sys_lstat(const char *path, struct lnxrm_stat *buf);
-/* symlink(66)/link(67)/readlink(68).  Paths are KERNEL strings (the
+/* symlink(43)/link(44)/readlink(45).  Paths are KERNEL strings (the
  * dispatcher copied them); symlink's `target` is the link's content and is
  * never normalised.  readlink copies into a user buffer and answers the
  * number of bytes written (never a terminator). */
@@ -278,13 +331,32 @@ long sys_readlink(const char *path, char *ubuf, size_t len);
 /* make every cached dirty sector durable before returning. */
 long sys_sync(void);
 long sys_rename(const char *uold, const char *unew);
-/* chdir(49): move the caller's cwd (kernel path, like sys_mkdir).  The
+/* chdir(35): move the caller's cwd (kernel path, like sys_mkdir).  The
  * target must exist and be a directory; "." and ".." are resolved
  * lexically before the filesystem is asked anything. */
 long sys_chdir(const char *path);
-/* getcwd(50): the caller's cwd into ubuf, NUL-terminated.  0 on success,
+/* getcwd(36): the caller's cwd into ubuf, NUL-terminated.  0 on success,
  * LNXRM_ERANGE when len cannot hold the whole answer. */
 long sys_getcwd(char *ubuf, size_t len);
+
+/* openat(71): the same open path as open(2) plus an explicit creation
+ * mode (only used with O_CREAT).  Only AT_FDCWD is honoured; any other
+ * descriptor answers ENOSYS after the fd itself is validated. */
+long sys_openat(int dirfd, const char *path, int flags, u32 mode);
+/* chmod(64)/fchmod(65): rewrite the permission bits.  The owner or root
+ * only; a filesystem with no chmod hook answers ENOSYS. */
+long sys_chmod(const char *path, u32 mode);
+long sys_fchmod(int fd, u32 mode);
+/* chown(66)/fchown(67)/lchown(68): change owner/group, (u32)-1 = leave.
+ * Root may name any ids; an owner may change the group to one of its own
+ * but cannot give the file away. */
+long sys_chown(const char *path, u32 uid, u32 gid);
+long sys_fchown(int fd, u32 uid, u32 gid);
+long sys_lchown(const char *path, u32 uid, u32 gid);
+/* access(69): the open-time permission rule without opening. */
+long sys_access(const char *path, int mode);
+/* fstat(70): stat(2)'s record for an open descriptor. */
+long sys_fstat(int fd, struct lnxrm_stat *buf);
 
 /* Capacity from an ATA IDENTIFY DEVICE data block, in 512-byte sectors.
  *
@@ -333,7 +405,7 @@ struct blk_req {
 #define BLK_REQ_QUEUED 0
 #define BLK_REQ_DONE   1
 
-/* block devices (kernel/drivers/ahci.c registers; kernel/fs/fat32.c consumes) */
+/* block devices (kernel/drivers/ahci/ registers; kernel/fs/fat32.c consumes) */
 struct blkdev {
     const char *name;
     u32 sector_size; /* bytes */
@@ -350,6 +422,12 @@ struct blkdev {
     spinlock_t io_lock;
     struct blk_req *req_head;
     struct blk_req *req_tail;
+    /* Transfer counters for /proc/diskstats: requests completed and sectors
+     * moved, read and write sides apart.  Updated by blk_io_* with relaxed
+     * atomics, so a reader never needs a lock. */
+    u64 io_reads;
+    u64 io_writes;
+    u64 io_sectors;
 };
 /* Capacity of the block registry below: a fixed array rather than a growable
  * list because nothing ever grows it at runtime -- drivers register at init,
@@ -361,6 +439,10 @@ struct blkdev {
 /* Publish `b` in the block registry that diskinfo enumerates. Returns
  * 0, or LNXRM_EFAIL when a full table refuses the newcomer out loud. */
 int blk_register(struct blkdev *b);
+
+/* Registry snapshot for /proc/partitions and /sys/block: `i` runs 0..n-1. */
+int blkdev_count(void);
+struct blkdev *blkdev_at(int i);
 
 #ifdef CONFIG_KTEST
 /* test support only: move the registry out of the way of a case that

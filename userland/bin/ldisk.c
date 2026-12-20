@@ -16,13 +16,13 @@
 
 /* /bin/ldisk -- list every registered block device and its size.
  *
- * Uses diskinfo(22), which returns packed 28-byte records:
+ * Uses diskinfo(21), which returns packed 28-byte records:
  *   name[16] | sector_size (u32) | num_sectors (u64)
  * It lists every block device the kernel registered: whole disks plus every
  * non-extended MBR partition and every usable GPT partition of every probed
  * disk.  It does not report mount points -- those start as boot policy (boot
  * volume -> "/", data volumes -> /mnt, /mnt2, /mnt3) and are then whatever
- * mount(58)/umount(59) made them. */
+ * mount(41)/umount(42) made them. */
 #include "ulib.h"
 
 #pragma pack(push, 1)

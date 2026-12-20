@@ -25,14 +25,14 @@ MAKEFLAGS += --no-print-directory
 
 USERFLAGS := -ffreestanding -fno-stack-protector -fno-pic -fno-pie -O2 \
              -mcmodel=large $(WARN) \
-             -mno-mmx -mno-sse -Ilib -I../include
+             -mno-mmx -mno-sse -Ilib -I../include -I../arch
 USERLDFLAGS := -nostdlib -nostartfiles -static -fuse-ld=lld
 
 USER_LINK_BASE := 0x7f8000400000
 
 DYNFLAGS := -ffreestanding -fno-stack-protector -fPIC -O2 \
             $(WARN) \
-            -mno-mmx -mno-sse -Ilib -I../include
+            -mno-mmx -mno-sse -Ilib -I../include -I../arch
 DYNLDFLAGS := -nostdlib -nostartfiles -fuse-ld=lld -pie \
               -Wl,--dynamic-linker=/lib/ld.so \
               -Wl,--hash-style=gnu -Wl,-z,relro,-z,now
@@ -142,7 +142,6 @@ $(USER_OBJDIR)/ldso/dljmp.o: ldso/dljmp.S | $(BUILD)
 	@printf "  NASM    $(SHORT)\n"
 	@$(NASM) -f elf64 -o $@ $<
 
-# ---- static programs (kernel_spawn: init) ------------------------------
 $(STATIC_ELFS): $(BUILD)/user/%: $(USER_OBJDIR)/static/%.o $(USER_OBJDIR)/ulib.o $(USER_OBJDIR)/crt0.o | $(BUILD)
 	@mkdir -p $(dir $@)
 	@printf "  LD      $(SHORT)\n"

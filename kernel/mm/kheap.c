@@ -20,6 +20,7 @@
 #include <mm/mm.h>
 #include <console.h>
 #include <sys/spinlock.h>
+#include <sys/percpu.h>
 
 #define NBINS KHEAP_NBINS /* 16,32,...,4096 */
 
@@ -41,8 +42,54 @@ struct hdr {
     u32 magic;
 #define HEAP_MAGIC 0xECEC0001
 };
+
+/* Per-block tail canary: the last word of every chunk.  The header magic
+ * catches double frees and wild pointers; this catches the other half --
+ * a store that ran past the requested size and is about to land in the
+ * next chunk's header.  The value is pointer-dependent so a linear
+ * overflow cannot reproduce it by copying the previous chunk. */
+#define HEAP_TAIL_MAGIC 0xECEC5A5AC0DE7A11ULL
+
+static inline u64 *heap_tail_slot(const struct hdr *h, size_t chunk)
+{ return (u64 *)((u8 *)h + chunk - sizeof(u64)); }
+
+static inline void heap_tail_arm(struct hdr *h, size_t chunk)
+{ *heap_tail_slot(h, chunk) = HEAP_TAIL_MAGIC ^ (uptr)h; }
+
+static inline void heap_tail_check(const struct hdr *h, size_t chunk)
+{
+    if (*heap_tail_slot(h, chunk) != (HEAP_TAIL_MAGIC ^ (uptr)h))
+        panic("kheap: tail canary smashed (overflow past %p)", (const void *)h);
+}
 static void *freelist[NBINS];
 static spinlock_t kheap_lock = SPINLOCK_INIT;
+
+/* Per-CPU magazines: the last few frees of each bin stay on the CPU that
+ * freed them, so the common alloc/free pair never takes the global lock.
+ * Only the owning CPU touches its row, always with interrupts off; the
+ * global freelists and the buddy stay under kheap_lock.  Caps are in bytes
+ * per row (~8 KiB max) so a warm magazine cannot park a large slice of the
+ * heap: small chunks get the deep row, page-sized ones only a couple. */
+#define KMAG_SLOT 8
+struct kmag {
+    void *slot[KMAG_SLOT];
+    u8 n;
+};
+static struct kmag kmags[NBINS][MAX_CPUS];
+
+static inline int kmag_cap(int b)
+{ return (1UL << (b + 4)) <= 1024 ? KMAG_SLOT : 2; }
+
+static inline u64 heap_irq_save(void)
+{
+    u64 f;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) :: "memory");
+    return f;
+}
+static inline void heap_irq_restore(u64 f)
+{
+    __asm__ volatile("push %0; popfq" :: "r"(f) : "memory", "cc");
+}
 
 /* Scratch cap for the trim walk: one entry per distinct page of one bin.
  * Two hundred and fifty-six pages is 1 MiB of a single chunk size; past that
@@ -77,9 +124,7 @@ int kheap_bin_of(size_t n)
 }
 
 u64 kheap_used_bytes(void)
-{
-    return heap_used;
-}
+{ return __atomic_load_n(&heap_used, __ATOMIC_RELAXED); }
 
 /* Give back every page of bin `b` whose chunks are ALL on its free list.
  * Caller holds kheap_lock.  Returns the pages handed to the buddy.
@@ -151,11 +196,26 @@ static u32 bin_trim_locked(int b)
 
 /* Hand every fully-empty page of every bin back to the buddy.  This is the
  * pressure path (mm_reclaim): a long-lived system that once had a burst of
- * short-lived objects would otherwise hold those frames forever. */
+ * short-lived objects would otherwise hold those frames forever.  The local
+ * CPU's magazines are emptied into the freelists first -- otherwise their
+ * chunks would pin pages this pass is supposed to free.  Other CPUs' rows
+ * are private to them and are left alone (their own pressure path drains
+ * them). */
 u32 kheap_trim(void)
 {
+    struct cpu_info *ci = this_cpu_data();
     u64 flags;
     spin_lock_irqsave(&kheap_lock, &flags);
+    if (ci && ci->id < MAX_CPUS) {
+        for (int b = 0; b < NBINS; b++) {
+            struct kmag *m = &kmags[b][ci->id];
+            while (m->n) {
+                void *p = m->slot[--m->n];
+                *(void **)p = freelist[b];
+                freelist[b] = p;
+            }
+        }
+    }
     u32 n = 0;
     for (int b = 0; b < NBINS; b++) n += bin_trim_locked(b);
     spin_unlock_irqrestore(&kheap_lock, flags);
@@ -175,6 +235,11 @@ u64 kheap_cached_bytes(void)
     spin_lock_irqsave(&kheap_lock, &flags);
     for (int b = 0; b < NBINS; b++)
         for (void *p = freelist[b]; p; p = *(void **)p) n += 1UL << (b + 4);
+    /* Magazine chunks are cached just like freelist chunks: a caller that
+     * compares buddy totals across its own allocations must see them. */
+    for (int c = 0; c < MAX_CPUS; c++)
+        for (int b = 0; b < NBINS; b++)
+            n += (u64)kmags[b][c].n * (1UL << (b + 4));
     spin_unlock_irqrestore(&kheap_lock, flags);
     return n;
 }
@@ -190,15 +255,38 @@ void *kmalloc(size_t n)
      * buddy's biggest block (4 MiB) is satisfiable anyway, so reject it here
      * as a plain allocation failure.  (Buffers that outgrow this are paged,
      * not widened: the FAT32 driver holds its table as fat_npages frames.) */
-    if (n > (4UL << 20) - sizeof(struct hdr)) return NULL;
+    if (n > (4UL << 20) - sizeof(struct hdr) - sizeof(u64)) return NULL;
+
+    /* Per-CPU magazine fast path: a block this CPU freed recently is still
+     * ours, so handing it back needs no lock and no buddy walk.  The
+     * zeroing and canary re-arm are the same as the shared path. */
+    int bin = bin_of(n + sizeof(struct hdr) + sizeof(u64));
+    struct cpu_info *ci = this_cpu_data();
+    if (bin >= 0 && bin < NBINS && ci && ci->id < MAX_CPUS) {
+        struct kmag *m = &kmags[bin][ci->id];
+        u64 mf = heap_irq_save();
+        if (m->n) {
+            void *mp = m->slot[--m->n];
+            heap_irq_restore(mf);
+            struct hdr *mh = (struct hdr *)((u8 *)mp - sizeof(struct hdr));
+            size_t mchunk = 1UL << (bin + 4);
+            mh->magic = HEAP_MAGIC;
+            heap_tail_arm(mh, mchunk);
+            memset(mp, 0, mchunk - sizeof(*mh) - sizeof(u64));
+            __atomic_fetch_add(&heap_used, mchunk, __ATOMIC_RELAXED);
+            return mp;
+        }
+        heap_irq_restore(mf);
+    }
+
     struct hdr *h;
 
     u64 flags;
     spin_lock_irqsave(&kheap_lock, &flags);
 
-    if (n + sizeof(struct hdr) > 4096) {
+    if (n + sizeof(struct hdr) + sizeof(u64) > 4096) {
         int order = 0;
-        size_t need = ALIGN_UP(n + sizeof(struct hdr), PAGE_SIZE);
+        size_t need = ALIGN_UP(n + sizeof(struct hdr) + sizeof(u64), PAGE_SIZE);
         while ((PAGE_SIZE << order) < need) order++;
         u64 pa = pmm_alloc_order(order);
         if (!pa) {
@@ -211,13 +299,17 @@ void *kmalloc(size_t n)
         h = (struct hdr *)(PHYS_TO_VIRT(pa));
         h->bin_or_order = 0x80 | order;
         h->magic = HEAP_MAGIC;
+        heap_tail_arm(h, (size_t)PAGE_SIZE << order);
+        /* init_on_alloc at the heap level: the page may have been zeroed,
+         * but a recycled buddy block is not, and the caller asked for n. */
+        memset((u8 *)h + sizeof(*h), 0, n);
         /* account the whole buddy block, exactly what kfree() subtracts */
-        heap_used += (u64)PAGE_SIZE << order;
+        __atomic_fetch_add(&heap_used, (u64)PAGE_SIZE << order, __ATOMIC_RELAXED);
         spin_unlock_irqrestore(&kheap_lock, flags);
         return (u8 *)h + sizeof(struct hdr);
     }
 
-    int b = bin_of(n + sizeof(struct hdr));
+    int b = bin_of(n + sizeof(struct hdr) + sizeof(u64));
     if (!freelist[b]) {
         /* carve a fresh block from the buddy: one page per refill */
         u64 pa = pmm_alloc();
@@ -249,7 +341,10 @@ void *kmalloc(size_t n)
      * freelist (so a double free is caught), so a recycled block must have
      * it restored before it is handed out again. */
     h->magic = HEAP_MAGIC;
-    heap_used += 1UL << (b + 4);
+    size_t chunk = 1UL << (b + 4);
+    heap_tail_arm(h, chunk);
+    memset(p, 0, chunk - sizeof(*h) - sizeof(u64));
+    __atomic_fetch_add(&heap_used, chunk, __ATOMIC_RELAXED);
 
     spin_unlock_irqrestore(&kheap_lock, flags);
     return p;
@@ -271,51 +366,54 @@ void kfree(void *p)
     if (!p) return;
     struct hdr *h = (struct hdr *)((u8 *)p - sizeof(struct hdr));
 
-    u64 flags;
-    spin_lock_irqsave(&kheap_lock, &flags);
-
-    /* Magic is validated INSIDE the lock (TOCTOU fix, ). Checked
-     * outside, two CPUs kfree()ing the same pointer could both read the
-     * live magic before either poisoned it, and the block would be pushed
-     * onto a freelist twice -- a duplicate-listed chunk that two later
-     * allocations then alias.  Under the lock the second free sees the
-     * poison written by the first. */
-    if (h->magic != HEAP_MAGIC) {
-/* kfree poisons magic to 0 on the way onto a freelist, so a
-         * block that is freed, then freed again, reads 0 here: that is a
-         * double free.  Any other value is a wild pointer or a clobbered
-         * header.  Either way the heap cannot be trusted -- stop here, where
-         * the fault is legible, rather than corrupting a freelist and dying
-         * later in an unrelated allocation.  (Panic does not return and does
-         * not need this lock, so holding it across the panic is harmless.) */
-        if (h->magic == 0) panic("kfree: double free %p", p);
-        panic("kfree: bad magic %p (wild pointer or corrupt header)", p);
-    }
-
+    /* The buddy path (> 4096) keeps the shared-lock protocol: a page-sized
+     * block is not worth a magazine row, and pmm has its own per-order
+     * stash behind it. */
     if (h->bin_or_order & 0x80) {
+        u64 flags;
+        spin_lock_irqsave(&kheap_lock, &flags);
+        if (h->magic != HEAP_MAGIC) {
+            if (h->magic == 0) panic("kfree: double free %p", p);
+            panic("kfree: bad magic %p (wild pointer or corrupt header)", p);
+        }
         int order = h->bin_or_order & 0x7f;
-        heap_used -= PAGE_SIZE << order;
+        heap_tail_check(h, (size_t)PAGE_SIZE << order);
+        __atomic_fetch_sub(&heap_used, (u64)PAGE_SIZE << order, __ATOMIC_RELAXED);
         pmm_free_order(VIRT_TO_PHYS((uptr)h), order);
         spin_unlock_irqrestore(&kheap_lock, flags);
         return;
     }
-    /* Before linking onto a freelist, require a sane bin and correct
-     * chunk alignment.  A wild or interior pointer whose header happens to
-     * read back HEAP_MAGIC would otherwise seed a free list with a bogus
-     * address and surface much later as corruption in an unrelated alloc. */
+
+    /* Small block.  Claim it with a CAS on the magic instead of taking the
+     * global lock: exactly one of two racing kfree()s sees HEAP_MAGIC and
+     * poisons it, so the loser is caught as a double free below -- the same
+     * guarantee the old in-lock check gave. */
     int b = h->bin_or_order;
     if (b >= NBINS) panic("kfree: bad block %p (bin %d out of range)", p, b);
     size_t chunk = 1UL << (b + 4);
     if ((uptr)h & (chunk - 1)) panic("kfree: bad block %p (bin %d misaligned)", p, b);
+    if (!__sync_bool_compare_and_swap(&h->magic, HEAP_MAGIC, 0)) {
+        if (h->magic == 0) panic("kfree: double free %p", p);
+        panic("kfree: bad magic %p (wild pointer or corrupt header)", p);
+    }
+    heap_tail_check(h, chunk);
+    __atomic_fetch_sub(&heap_used, chunk, __ATOMIC_RELAXED);
 
+    struct cpu_info *ci = this_cpu_data();
+    if (ci && ci->id < MAX_CPUS) {
+        struct kmag *m = &kmags[b][ci->id];
+        u64 mf = heap_irq_save();
+        if (m->n < kmag_cap(b)) {
+            m->slot[m->n++] = p;
+            heap_irq_restore(mf);
+            return;
+        }
+        heap_irq_restore(mf);
+    }
+
+    u64 flags;
+    spin_lock_irqsave(&kheap_lock, &flags);
     *(void **)p = freelist[b];
     freelist[b] = p;
-    heap_used -= chunk;
-/* poison the magic so a second kfree of this block is caught
-     * above as a double free.  The freelist link lives at p (8 bytes past
-     * the header), so this does not disturb it; kmalloc() re-arms the magic
-     * when the block is handed out again. */
-    h->magic = 0;
-
     spin_unlock_irqrestore(&kheap_lock, flags);
 }

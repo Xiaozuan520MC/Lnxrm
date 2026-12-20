@@ -21,11 +21,15 @@
 #ifndef IPI_VECTOR_RESCHEDULE
 #define IPI_VECTOR_RESCHEDULE 0xF0
 #define IPI_VECTOR_STOP       0xF2
+#define IPI_VECTOR_TLB        0xF3
 #endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* TLB shootdown IPI handler (kernel/mm/tlb.c), installed by smp_init(). */
+void tlb_ipi_handler(void);
 
 /* How long to wait for an AP to signal ready. QEMU APs respond within
  * ~20 ms; a dead APIC ID probe burns this full budget (twice on the

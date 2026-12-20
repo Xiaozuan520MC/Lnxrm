@@ -22,7 +22,7 @@
 
 **加一个用例**：
 
-1. 在 `ktest/t_<主题>.c` 里写 `static void test_xxx(void)`。
+1. 在 `ktest/<drivers|fs|ipc|mm|sched|lib>/t_<主题>.c` 里写 `static void test_xxx(void)`。
 2. 用 `K_EXPECT*` 记录预期；只有"后面继续没有意义"时才 `K_ASSERT`。
 3. 文件末尾 `KTEST("<suite>", KTEST_<stage>, test_xxx);` 注册。源文件是自动发现的，不用改 Makefile。
 4. 需要伪造块设备时用 `ktest/kblk.c`；需要伪造 ext2/FAT 卷时看 `t_ext2.c`/`t_fs.c` 的 `env_open/env_close` 模式。
@@ -37,11 +37,14 @@
 
 ## 9.3 systest：ring 3 的全量自检
 
-- `/bin/systest` 是**唯一的测试程序**：`userland/bin/systest.c` 是分发与主套件（按 syscall 分节，覆盖 read/write/open/close、fork/clone/exec/wait、信号、权限、mmap/mprotect/munmap、futex（含 REQUEUE）、pipe/shm/dipc、stat/gettimeofday、TLS/arch_prctl 等）；`systest ptest|relro|s4test|dltest` 按 `argv[1]` 选择 `userland/lib/tlib/` 里的测试套件（`t_ptest.c`、`t_relro.c`、`t_s4.c`、`t_dl.c`），不再有独立的 `/bin/ptest`、`/bin/relro`、`/bin/s4test`、`/bin/dltest`。
+- `/bin/systest` 是**主测试程序**：`userland/bin/systest.c` 是分发与主套件（按 syscall 分节，覆盖 read/write/open/close、fork/clone/exec/wait、信号、权限、mmap/mprotect/munmap、futex（含 REQUEUE）、pipe/shm/dipc、stat/gettimeofday、TLS/arch_prctl 等）；`systest ptest|relro|s4test|dltest` 按 `argv[1]` 选择 `userland/lib/tlib/` 里的测试套件（`t_ptest.c`、`t_relro.c`、`t_s4.c`、`t_dl.c`），不再有独立的 `/bin/ptest`、`/bin/relro`、`/bin/s4test`、`/bin/dltest`。`/bin/whoami`（`userland/bin/whoami.c`）只打印 uid/euid/gid/egid，是权限模型 set-user-ID exec 的唯一观察夹具：`t_perm()` 把它的属主改成 uid 1000、mode 04755，再由 root exec，输出里的 `whoami.euid=1000` 就是 SUID 位被应用的证据。
 - 输出是 `tag=value` 的稳定格式，smoke 用 `SYSTEST_TAGS` 逐条匹配；最后一行 `systest.done=1` 表示跑完。
 - 加检查时：先在 systest 里打印新 tag，再到 `scripts/smoke_test.py` 的 `SYSTEST_TAGS` 里加一条 `(说明, br"tag=期望")`。**不要**把程序名写进判据；判据只认输出。
 - `tlib` 同时放着测试专用库：`pthread.h`（线程层）、`s4lib.c`/`libs4.map`（符号版本与 TLS 夹具）、`dl1lib.c`（dlopen 夹具）、`m2*.c`（M2 构造/依赖/RPATH 夹具）。它们只服务测试，不属于 ulib。
-- 线程压测（`t_ptest.c`）：mutex 争用、cond signal/broadcast（broadcast 走 futex REQUEUE）、多轮 create/join。它是行为测试而不是输出测试——丢一次唤醒或 REQUEUE 搬错队列，对应的 `ptest.*` 会变成 0。
+- 线程压测（`t_ptest.c`）：mutex 争用、cond signal/broadcast（broadcast 走 futex REQUEUE）、多轮 create/join，以及**两线程并发 munmap**：两个 worker 共享 mm，用双到达屏障把每轮 `mmap(2 页)→写模式→barrier→munmap` 对齐到同一瞬间，两个 CPU 同时进 `tlb_shootdown_mm`；回读模式抓陈旧 TLB，`ps` 的 mem_kib 前后对比抓 VMA 泄漏。它是行为测试而不是输出测试——丢一次唤醒、REQUEUE 搬错队列、shootdown 死锁或漏刷，对应的 `ptest.*` 会变成 0 或直接挂住。
+- 权限矩阵（`t_perm`，在 systest 主套件里）：root 建固定夹具树（0600/0644/0666、0755/0777/01777/0000 目录、umask 022），fork 出的子进程 `setgid(1000)+setuid(1000)` 后逐项验证 open 读写、chmod/chown、unlink（含 sticky）、mkdir、chdir、O_CREAT mode；最后 root exec 一个 04755/uid 1000 的 `/bin/whoami` 验证 SUID 生效。
+- `/bin/fsstress`：四个写线程 + 一个读线程并发压同一目录（create→write→回读→unlink），从用户态驱动 ext2 可睡眠 mutex 的 park/handoff 慢路径；`/bin/su` 从 root shell 进入 uid/gid 1000 会话（镜像里的 `/tmp` 是唯一的 01777 目录）。默认档 smoke 跑 root 与 user 两轮 fsstress，并验证 `/` 下创建被拒、`exit` 回 root。
+- procfs/sysfs（`ktest/fs/t_proc.c`，KTEST_LATE）：`seq_file` 的小缓冲跨批读取、前向/回退 seek 与 EOF 重复读；kobject 的 add/find/del 与属性文件（`sysfs_ops` 直接驱动）；`/proc/meminfo`、`/proc/stat` 必须含真实字段；不存在的文件/pid 必须 ENOENT；`/proc/sys/kernel/hostname` 经 `write_ctx` 写入后读回，测试结束恢复 `lnxrm`。shell 侧由 smoke 覆盖 `cat /proc/*`、`cat /sys/block/sda/size` 与 hostname 写入。
 
 ## 9.4 smoke：唯一入口
 

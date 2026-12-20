@@ -18,7 +18,8 @@
  * 63-slot stream over every producer (keyboard decode, PS/2 aux tail);
  * an overrun drops the NEW event and counts it in dropped.  Non-blocking:
  * pop answers -1 (EAGAIN), push never sleeps.  Waiters park under evq_lock
- * and are woken after it is dropped -- runq_lock is never nested in it. */
+ * and are woken after it is dropped -- a run queue lock is never nested in
+ * it. */
 #include <types.h>
 #include <sys/spinlock.h>
 #include <sys/input.h>
@@ -146,7 +147,7 @@ void input_inject(const struct lnxrm_input_event *ev, u32 n)
 }
 
 /* Wake every waiter collected on the local list (built under evq_lock,
- * drained here with evq_lock dropped so sched_wake_task's runq_lock is
+ * drained here with evq_lock dropped so sched_wake_task's run queue lock is
  * never nested inside it).  Each waiter rechecks events/signals/timeout
  * on wake and re-parks or returns -- a second consumer racing ahead that
  * drained the queue just loops back to re-park or time out. */

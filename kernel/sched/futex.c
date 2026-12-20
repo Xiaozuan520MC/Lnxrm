@@ -66,8 +66,8 @@ static struct futex_bucket *bucket_of(struct mm_struct *mm, u64 va)
 }
 
 /* Wake a chain that has already been detached from its bucket.  Always runs
- * with every bucket lock dropped: runqueue_add takes runq_lock, and taking
- * it while holding a futex bucket is the classic inversion. */
+ * with every bucket lock dropped: runqueue_add takes a run queue lock, and
+ * taking it while holding a futex bucket is the classic inversion. */
 static void wake_chain(struct task *list)
 {
     while (list) {
@@ -210,7 +210,7 @@ static long futex_wake(u64 uaddr, u32 n)
     }
     spin_unlock_irqrestore(&b->lock, flags);
 
-    /* Wake OUTSIDE the bucket: runqueue_add takes runq_lock. */
+    /* Wake OUTSIDE the bucket: runqueue_add takes a run queue lock. */
     wake_chain(list);
     return (long)woken;
 }

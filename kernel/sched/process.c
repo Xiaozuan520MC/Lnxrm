@@ -64,6 +64,7 @@ struct mm_struct *mm_dup(const struct mm_struct *src)
      * window and its own account (measured from its own tables below). */
     mm->brk_base = src->brk_base;
     mm->brk_cur = src->brk_cur;
+    mm->mmap_top = src->mmap_top;
 
     /* A task with no address space of its own (an idle parked on the kernel
      * master table) has nothing to copy: there is no user half at all. */
@@ -236,7 +237,7 @@ char *kstack_alloc(void)
     if (!g) goto fail;
     /* map then unmap: the map is what splits the 2 MiB entry into a 4 KiB
      * page table, the unmap is what leaves the hole. */
-    vmm_map_kernel_page(base, g, PG_P | PG_W);
+    vmm_map_kernel_page(base, g, PG_P | PG_W | PG_NX);
     vmm_unmap_kernel_page(base);
     pmm_free(g);
 

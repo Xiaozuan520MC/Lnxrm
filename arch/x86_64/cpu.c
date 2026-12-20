@@ -138,6 +138,7 @@ extern u64 isr_stub_table[];
 extern void isr240(void); /* 0xF0 reschedule */
 extern void isr241(void); /* 0xF1 */
 extern void isr242(void); /* 0xF2 stop */
+extern void isr243(void); /* 0xF3 TLB shootdown */
 
 static void set_gate_ist(int v, u64 handler, u8 dpl, u8 ist)
 {
@@ -165,6 +166,7 @@ void idt_init(void)
     set_gate(0xF0, (u64)isr240, 0);
     set_gate(0xF1, (u64)isr241, 0);
     set_gate(0xF2, (u64)isr242, 0);
+    set_gate(0xF3, (u64)isr243, 0);
     idtr.limit = sizeof(idt) - 1;
     idtr.base = (uptr)idt;
     __asm__ volatile("lidt %0" ::"m"(idtr));
@@ -172,6 +174,7 @@ void idt_init(void)
 
 /* ---- IRQ handler table (dispatched by arch/x86_64/isr.c) ---- */
 static irq_handler_t handlers[16];
+static const char *irq_names[16];
 
 void irq_install(int irq, irq_handler_t h)
 { handlers[irq] = h; }
@@ -182,17 +185,27 @@ irq_handler_t irq_get_handler(int irq)
     return NULL;
 }
 
+void irq_set_name(int irq, const char *name)
+{
+    if (irq >= 0 && irq < 16) irq_names[irq] = name;
+}
+
+const char *irq_get_name(int irq)
+{
+    return (irq >= 0 && irq < 16) ? irq_names[irq] : NULL;
+}
+
 /* ---- IPI handlers (vectors 0xF0..0xF2) ---- */
-static ipi_handler_t ipi_handlers[3];
+static ipi_handler_t ipi_handlers[4];
 
 void ipi_handler_install(u32 vector, ipi_handler_t h)
 {
-    if (vector >= 0xF0 && vector <= 0xF2) ipi_handlers[vector - 0xF0] = h;
+    if (vector >= 0xF0 && vector <= 0xF3) ipi_handlers[vector - 0xF0] = h;
 }
 
 void ipi_dispatch(u32 vector)
 {
-    if (vector >= 0xF0 && vector <= 0xF2 && ipi_handlers[vector - 0xF0])
+    if (vector >= 0xF0 && vector <= 0xF3 && ipi_handlers[vector - 0xF0])
         ipi_handlers[vector - 0xF0]();
 }
 
@@ -212,7 +225,22 @@ volatile u64 jiffies;
  * idempotent (runqueue_add rejects an already-queued task). */
 static void pit_handler(struct intr_frame *f)
 {
-    if (this_cpu_data()->bsp) {
+    struct cpu_info *ci = this_cpu_data();
+    /* One tick, charged to what the interrupt interrupted.  The task's own
+     * utime/stime counters are the same fact per process (/proc/<pid>/stat);
+     * idle (pid 0) owns no accounting. */
+    int kind = (f->cs & 3) == 3 ? CPU_TICK_USER
+               : (current && current->pid == 0) ? CPU_TICK_IDLE
+                                               : CPU_TICK_SYS;
+    __atomic_fetch_add(&ci->ticks[kind], 1, __ATOMIC_RELAXED);
+    if (current && current->pid != 0) {
+        if (kind == CPU_TICK_USER)
+            __atomic_fetch_add(&current->utime_ticks, 1, __ATOMIC_RELAXED);
+        else
+            __atomic_fetch_add(&current->stime_ticks, 1, __ATOMIC_RELAXED);
+    }
+
+    if (ci->bsp) {
         jiffies++;
         /* Double buffering: present whatever was drawn since the last
          * tick.  BSP-only because it coalesces on jiffies, which only the
@@ -252,6 +280,7 @@ void pit_init(u32 hz)
      * PIT->IOAPIC IRQ0 never sets LAPIC IRR on this platform, so the
      * periodic tick is driven by the BSP LAPIC timer instead. */
     irq_install(0, pit_handler);
+    irq_set_name(0, "timer");
 }
 
 /* ---- shared LAPIC timer calibration + TSC rate ----
@@ -346,7 +375,20 @@ u64 rdtsc(void)
     return ((u64)d << 32) | a;
 }
 
-/* ---- CR0.WP / CR4.SMEP / CR4.SMAP ---- */
+bool cpu_has_umip(void)
+{
+    u32 r[4];
+    __asm__ volatile("cpuid"
+                     : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3])
+                     : "a"(0), "c"(0));
+    if (r[0] < 7) return false;
+    __asm__ volatile("cpuid"
+                     : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3])
+                     : "a"(7), "c"(0));
+    return (r[2] >> 2) & 1; /* CPUID.(EAX=7,ECX=0):ECX[2] */
+}
+
+/* ---- CR0.WP / CR4.SMEP / CR4.SMAP / CR4.UMIP ---- */
 bool cpu_has_smep(void)
 {
     u32 r[4];
@@ -408,6 +450,7 @@ void cpu_protect_init(void)
 
     __asm__ volatile("mov %%cr4,%0" : "=r"(cr4));
     if (cpu_has_smep()) cr4 |= CR4_SMEP; /* else CR4 keeps a reserved bit = #GP */
+    if (cpu_has_umip()) cr4 |= CR4_UMIP;
     if (cpu_has_smap()) {
         cr4 |= CR4_SMAP;
         g_smap = true;

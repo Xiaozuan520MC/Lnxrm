@@ -20,6 +20,7 @@
  * no write-back cache is involved, so nothing is staged past the call.
  * Bitmap bit, descriptor and superblock free counters step together. */
 #include <fs/ext2.h>
+#include <sys/percpu.h> /* this_cpu_data(): the per-CPU group hint */
 
 /* Bounds of group `g`: the first block it owns and one past the last one it
  * may hand out.  The last group is short when the volume is not a whole
@@ -95,18 +96,35 @@ int ext2_write_data_block(struct ext2_mount *fs, u32 blk, const void *buf)
 
 /* Find one free bit in group `g`'s bitmap and claim it.  The new block is
  * zeroed before it is handed out: it may still hold the tail of the file that
- * owned it, and a reader of the new file would see those bytes as its own. */
+ * owned it, and a reader of the new file would see those bytes as its own.
+ *
+ * Concurrency: the scan starts at this CPU's group, so creators on
+ * different CPUs usually work on different bitmaps; the group mutex is what
+ * makes the read-modify-write of one bitmap atomic.  The descriptor's
+ * count is only an advisory "is this group full" test outside the lock --
+ * the authoritative test is the one taken under it. */
 int ext2_block_alloc(struct ext2_mount *fs, u32 *out)
 {
     if (!fs->groups) return LNXRM_ENOSPC;
     u8 *bm = (u8 *)kmalloc(fs->block_size);
     if (!bm) return LNXRM_ENOMEM;
 
-    for (u32 g = 0; g < fs->groups; g++) {
+    u32 start = 0;
+    struct cpu_info *ci = this_cpu_data();
+    if (ci) start = ci->id % fs->groups;
+
+    for (u32 k = 0; k < fs->groups; k++) {
+        u32 g = (start + k) % fs->groups;
         /* The descriptor's own count is the cheap test; a group that says it
          * is full is never scanned. */
         if (!fs->gd[g].bg_free_blocks_count) continue;
+
+        struct mutex *gm = ext2_group_mutex(fs, g);
+        mutex_lock(gm);
+        if (!fs->gd[g].bg_free_blocks_count) { mutex_unlock(gm); continue; }
+
         if (ext2_read_data_block(fs, fs->gd[g].bg_block_bitmap, bm)) {
+            mutex_unlock(gm);
             kfree(bm);
             return LNXRM_EIO;
         }
@@ -118,22 +136,23 @@ int ext2_block_alloc(struct ext2_mount *fs, u32 *out)
 
             bm[bit >> 3] |= (u8)(1u << (bit & 7));
             if (ext2_write_data_block(fs, fs->gd[g].bg_block_bitmap, bm)) {
+                mutex_unlock(gm);
                 kfree(bm);
                 return LNXRM_EIO;
             }
-            fs->gd[g].bg_free_blocks_count--;
-            fs->free_blocks--;
-            fs->space_dirty = true;
+            ext2_gd_account(fs, g, -1, 0, 0);
 
             /* Reuse the buffer as the wipe: it has served its purpose as a
              * bitmap and the block it describes is now the answer. */
             memset(bm, 0, fs->block_size);
             int rc = ext2_write_data_block(fs, blk, bm);
+            mutex_unlock(gm);
             kfree(bm);
             if (rc) return LNXRM_EIO;
             *out = blk;
             return 0;
         }
+        mutex_unlock(gm);
     }
     kfree(bm);
     return LNXRM_ENOSPC;
@@ -155,25 +174,29 @@ void ext2_block_free(struct ext2_mount *fs, u32 blk)
         kprintf("[ext2] block %u free skipped: out of memory\n", blk);
         return;
     }
+    struct mutex *gm = ext2_group_mutex(fs, g);
+    mutex_lock(gm);
     if (ext2_read_data_block(fs, fs->gd[g].bg_block_bitmap, bm)) {
         kprintf("[ext2] block %u free skipped: bitmap unreadable\n", blk);
+        mutex_unlock(gm);
         kfree(bm);
         return;
     }
     u32 bit = blk - group_start(fs, g);
     if (!(bm[bit >> 3] & (u8)(1u << (bit & 7)))) {
+        mutex_unlock(gm);
         kfree(bm); /* already free: nothing to move */
         return;
     }
     bm[bit >> 3] &= (u8)~(1u << (bit & 7));
     if (ext2_write_data_block(fs, fs->gd[g].bg_block_bitmap, bm)) {
         kprintf("[ext2] block %u free skipped: bitmap unwritable\n", blk);
+        mutex_unlock(gm);
         kfree(bm);
         return;
     }
-    fs->gd[g].bg_free_blocks_count++;
-    fs->free_blocks++;
-    fs->space_dirty = true;
+    ext2_gd_account(fs, g, +1, 0, 0);
+    mutex_unlock(gm);
     kfree(bm);
 }
 

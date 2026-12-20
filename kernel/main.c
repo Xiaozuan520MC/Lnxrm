@@ -21,6 +21,7 @@
 #include <cpu.h>
 #include <sys/sched.h>
 #include <sys/vfs.h>
+#include <fs/sysfs.h>
 #include <pci.h>
 #include <io.h>
 #include <apic.h>
@@ -28,6 +29,7 @@
 #include <sys/percpu.h>
 #include <sys/smp.h>
 #include <sys/klog.h>
+#include <sys/random.h>
 #ifdef CONFIG_KTEST
 #include <sys/ktest.h>
 #endif
@@ -72,21 +74,43 @@ bool kern_text_ptr(u64 p)
 
 #define EFI_LOADER_SIG_EL64 0x34364C45UL /* "EL64" in boot_params.efi_info */
 
+/* The boot identity map covers [0, PMM_WINDOW_TOP).  Every physical pointer
+ * a loader hands us is only dereferenceable inside that window, so it is
+ * checked before the first load -- a wild boot_params is a triple fault long
+ * before anything can print a diagnosis. */
+static bool boot_pa_ok(u64 pa, u64 n)
+{
+    return pa >= 0x1000 && pa < PMM_WINDOW_TOP && n <= PMM_WINDOW_TOP - pa;
+}
+
 /* Physical address of boot_params: the EFI handoff block first, then the
  * 32-bit sentinel the BIOS paths use (setup.asm writes 0 there, entry64.S
  * and decompress_head.S's 32-bit entry store ESI). */
 static u64 boot_params_pa(void)
 {
+    u64 pa;
     if (*(volatile u32 *)(EFI_HANDOFF_ADDR + 0x10) == EFI_HANDOFF_MAGIC)
-        return *(volatile u64 *)EFI_HANDOFF_ADDR;
-    return *(volatile u32 *)0x6F00;
+        pa = *(volatile u64 *)EFI_HANDOFF_ADDR;
+    else
+        pa = *(volatile u32 *)0x6F00;
+    if (!pa) return 0;
+    if (!boot_pa_ok(pa, sizeof(struct boot_params))) {
+        kprintf("[boot] ignoring boot_params at %#lx: outside identity map\n", pa);
+        return 0;
+    }
+    return pa;
 }
 
 static u64 boot_efi_systab(void)
 {
     if (*(volatile u32 *)(EFI_HANDOFF_ADDR + 0x10) != EFI_HANDOFF_MAGIC)
         return 0;
-    return *(volatile u64 *)(EFI_HANDOFF_ADDR + 0x08);
+    u64 st = *(volatile u64 *)(EFI_HANDOFF_ADDR + 0x08);
+    if (st && !boot_pa_ok(st, 0x1000)) {
+        kprintf("[boot] ignoring EFI system table at %#lx: outside identity map\n", st);
+        return 0;
+    }
+    return st;
 }
 
 /* Record the loader's boot_params and EFI system table.  The EFI handover
@@ -275,6 +299,7 @@ static void ps2_kbd_init(void)
     ioapic_set_irq(1, 33, 0);
     ioapic_unmask_irq(1);
     irq_install(1, kbd_irq_handler);
+    irq_set_name(1, "i8042");
     kprintf("[kbd] PS/2 ready, IRQ1 -> vector 33\n");
 }
 
@@ -290,6 +315,7 @@ static void serial_irq_init(void)
     ioapic_set_irq(4, 36, 0);
     ioapic_unmask_irq(4);
     irq_install(4, serial_rx_handler);
+    irq_set_name(4, "serial");
     extern int lnxrm_uart_irq_enable(void);
     lnxrm_uart_irq_enable();
     kprintf("[serial] COM1 ready, IRQ4 -> vector 36\n");
@@ -308,13 +334,43 @@ static void boot_read_cmdline(void)
     bootinfo.cmdline[0] = 0;
     u64 params = boot_params_pa(); /* see boot_collect_e820() */
     u32 ptr = params ? *(volatile u32 *)(params + 0x228) : 0;
-    if (!ptr)
-        ptr = CMDLINE_QEMU_PA;
+    /* The fixed 0x20000 string is the QEMU/linuxboot convention: only the
+     * path with no boot_params went through setup.asm and left it there.  A
+     * GRUB boot whose cmd_line_ptr is zero has no cmdline at all, and reading
+     * 0x20000 would sample RAM the loader never wrote. */
+    if (!ptr && !params) ptr = CMDLINE_QEMU_PA;
+    if (!ptr || !boot_pa_ok(ptr, sizeof(bootinfo.cmdline))) return;
     const volatile char *s = (const volatile char *)(u64)ptr;
     u32 i;
     for (i = 0; i < sizeof(bootinfo.cmdline) - 1 && s[i]; i++)
         bootinfo.cmdline[i] = s[i];
     bootinfo.cmdline[i] = 0;
+}
+
+/* entry64.S builds the permanent page tables at these fixed physical pages
+ * before any C code runs.  Taking them on faith means a loader or firmware
+ * that maps its own data there corrupts them silently; validate the exact
+ * range against the E820 map and refuse the boot if it is not ours. */
+#define EARLY_PT_LO 0x50000UL
+#define EARLY_PT_HI 0x59000UL
+
+static void boot_validate_page_tables(void)
+{
+    extern char __kernel_start[], __bss_end[];
+    u64 klo = VIRT_TO_PHYS((uptr)__kernel_start);
+    u64 khi = ALIGN_UP(VIRT_TO_PHYS((uptr)__bss_end), PAGE_SIZE);
+
+    if (EARLY_PT_LO < khi && EARLY_PT_HI > klo)
+        panic("boot: early page tables %#lx..%#lx overlap the kernel image %#lx..%#lx",
+              EARLY_PT_LO, EARLY_PT_HI, klo, khi);
+
+    for (int i = 0; i < bootinfo.map_len; i++) {
+        struct e820_entry *e = &bootinfo.map[i];
+        if (e->type != E820_RAM) continue;
+        if (EARLY_PT_LO >= e->addr && EARLY_PT_HI <= e->addr + e->size) return;
+    }
+    panic("boot: early page tables %#lx..%#lx are not usable RAM", EARLY_PT_LO,
+          EARLY_PT_HI);
 }
 
 /* Firmware hands the loader memory that GRUB's E820 conversion reports as
@@ -357,9 +413,162 @@ static void boot_reserve_firmware(void)
     }
 }
 
+/* ---- KASLR: random physical + virtual load base -------------------------
+ *
+ * The kernel is linked at V0 = 0xffffffff80100000 (physical 0x100000) and
+ * booted from there, but the boot page tables already map physical
+ * [0, 64 MiB) flat into the high half (PD_HI: pa | P|W|PS), so
+ * VA 0xffffffff80000000 + pa is valid for every byte of those frames.
+ *
+ * A random 2 MiB-aligned physical base P inside that window therefore needs
+ * no page-table or VMM change: the slid virtual base
+ *
+ *     V0 + (P - 0x100000) = 0xffffffff80000000 + P
+ *
+ * is exactly the flat alias of the new frames, so PHYS_TO_VIRT() and
+ * VIRT_TO_PHYS() (include/types.h) keep describing the image correctly.
+ * Physical and virtual entropy are coupled by construction: one random
+ * draw moves both.  The only other part that had to learn about it is
+ * pmm_init(), which reserves the image as a range instead of treating its
+ * end as the window floor -- otherwise every frame below the new base would
+ * be lost.
+ *
+ * What cannot be left alone is every absolute address the linker baked in
+ * (data pointers, movabs immediates, sign-extended 32-bit stores).  The
+ * build lists those sites (scripts/gen_relocs.py) in .krelocs, the last
+ * section of .image, so the table is copied with the image and each site
+ * gets the slide added in the copy.
+ *
+ * The copy is then jumped to, never returned to: its .bss is fresh zeroed
+ * memory, so start_kernel() runs again from the top there and kaslr_done
+ * keeps the second run from repeating this step.
+ */
+
+#define KASLR_LINK_PA     0x100000UL   /* LMA the payload was inflated to */
+#define KASLR_ALIGN       0x200000UL   /* PD_HI maps 2 MiB pages */
+#define KASLR_WINDOW_END  0x4000000UL  /* PD_HI covers physical [0, 64 MiB) */
+#define KASLR_HEADROOM    (18UL << 20) /* pmm_init: span_hi >= kern_end + 18 MiB */
+#define KASLR_RELOC_MAGIC 0x4C53414BUL /* "KASL" */
+
+/* One patch site: byte offset from __kernel_start, plus the width of the
+ * absolute field there (8 for a pointer or movabs, 4 for a sign-extended
+ * 32-bit immediate). */
+struct kaslr_reloc {
+    u32 off;
+    u32 width;
+};
+
+struct kaslr_reloc_table {
+    u32 magic;
+    u32 count;
+    u32 reserved[2];
+    struct kaslr_reloc site[];
+};
+
+/* Published for the boot log and the self-test. */
+u64 kaslr_phys_base;
+u64 kaslr_slide;
+static bool kaslr_done;
+
+/* Continue in the relocated image: `slide` is still in its argument
+ * register, so the new stack and the new entry point are one lea away.  The
+ * old stack and every frame on it are abandoned -- start_kernel() never
+ * returns, and its .bss was zeroed by kaslr_early(). */
+__attribute__((noreturn)) static void kaslr_jump(u64 slide)
+{
+    __asm__ __volatile__("lea __boot_stack_top-8(%0), %%rsp\n\t"
+                         "lea start_kernel(%0), %%rax\n\t"
+                         "jmp *%%rax" ::"r"(slide)
+                         : "rax", "memory");
+    __builtin_unreachable();
+}
+
+/* Runs before the console exists, so it cannot log anything itself; the
+ * relocated kernel reports the result with the [kaslr] banner line. */
+static void kaslr_early(void)
+{
+    extern char __kernel_start[], __bss_start[], __bss_end[];
+    extern char __krelocs_start[], __krelocs_end[];
+    uptr v0 = (uptr)__kernel_start;
+    u64 image = (uptr)__bss_start - v0; /* bytes the inflater produced */
+    u64 extent = (uptr)__bss_end - v0;  /* ... plus the .bss above them */
+
+    const struct kaslr_reloc_table *tab =
+        (const struct kaslr_reloc_table *)__krelocs_start;
+    u64 tab_bytes = (uptr)__krelocs_end - (uptr)__krelocs_start;
+    bool usable = tab->magic == KASLR_RELOC_MAGIC && tab->count &&
+                  tab->count <=
+                      (tab_bytes - sizeof(*tab)) / sizeof(tab->site[0]);
+
+    /* Validate before touching anything: a table that does not belong to
+     * this image would patch arbitrary memory. */
+    for (u32 i = 0; usable && i < tab->count; i++) {
+        u32 off = tab->site[i].off, width = tab->site[i].width;
+        usable = (width == 8 || width == 4) && off <= image - width;
+    }
+
+    if (usable) {
+        boot_collect_e820();
+
+        /* Top of the RAM region holding the image: the copy must fit below
+         * it, and pmm_init() must still find 18 MiB of heap above the copy. */
+        u64 ram_top = 0;
+        for (int i = 0; i < bootinfo.map_len; i++) {
+            struct e820_entry *e = &bootinfo.map[i];
+            if (e->type != E820_RAM || e->addr > KASLR_LINK_PA) continue;
+            u64 end = e->addr + e->size;
+            if (end > KASLR_LINK_PA && end > ram_top) ram_top = end;
+        }
+
+        if (ram_top >= extent + KASLR_HEADROOM) {
+            u64 top = MIN(KASLR_WINDOW_END, ram_top - KASLR_HEADROOM);
+            /* Never overlap the image that is still executing. */
+            u64 lo = ALIGN_UP(KASLR_LINK_PA + extent, KASLR_ALIGN);
+            if (top >= lo + extent) {
+                u64 last = ALIGN_DOWN(top - extent, KASLR_ALIGN);
+                u64 slots = (last - lo) / KASLR_ALIGN + 1;
+                u64 pa = lo + (get_random_u64() % slots) * KASLR_ALIGN;
+                u64 slide = pa - KASLR_LINK_PA;
+                u8 *dst = (u8 *)PHYS_TO_VIRT(pa);
+
+                memcpy(dst, (const void *)KASLR_LINK_PA, image);
+                memset(dst + image, 0, extent - image);
+                for (u32 i = 0; i < tab->count; i++) {
+                    u32 off = tab->site[i].off;
+                    if (tab->site[i].width == 8)
+                        *(u64 *)(dst + off) += slide;
+                    else
+                        *(u32 *)(dst + off) += (u32)slide;
+                }
+                /* Publish at the new base, which is where the next run of
+                 * start_kernel() reads them. */
+                *(u64 *)((uptr)&kaslr_phys_base + slide) = pa;
+                *(u64 *)((uptr)&kaslr_slide + slide) = slide;
+                *(bool *)((uptr)&kaslr_done + slide) = true;
+                kaslr_jump(slide);
+            }
+        }
+    }
+
+    /* No table, no room, or no RAM the flat window can reach: boot at the
+     * link-time base exactly as before. */
+    kaslr_phys_base = KASLR_LINK_PA;
+    kaslr_done = true;
+}
+
+/* start_kernel is the frame that stays live across random_init(), which
+ * re-seeds the global stack canary; a canary saved before that point would
+ * mismatch on return.  It never returns, but the attribute keeps the
+ * invariant local instead of relying on that. */
+__attribute__((no_stack_protector))
 void start_kernel(void)
 {
     u64 tsc_boot = rdtsc();
+
+    /* Entropy before anything that derives an address from it: the stack
+     * canary, /dev/urandom's state and the KASLR load base. */
+    random_init();
+    if (!kaslr_done) kaslr_early();
 
     /* Console + GDT + IDT before anything that can fault.  Until idt_init()
      * runs, any exception escalates to a triple fault and the machine resets
@@ -375,8 +584,12 @@ void start_kernel(void)
 
     boot_read_efi_info();
     boot_collect_e820();
+    boot_validate_page_tables();
 
     kprintf("\nlnxrm v0.09 --x86-64\n");
+    kprintf("[kaslr] phys=0x%lx virt=0x%lx slide=0x%lx%s\n", kaslr_phys_base,
+            kaslr_phys_base + 0xffffffff80000000UL, kaslr_slide,
+            kaslr_slide ? "" : " (disabled)");
     kprintf("[boot] %d usable e820 entries\n", bootinfo.map_len);
 
     /* Physical memory map straight from e820: one line per region, then a
@@ -485,6 +698,8 @@ void start_kernel(void)
     serial_irq_init();
 
     vfs_init();
+    /* After devfs exists, before sysfs enumerates the device list. */
+    random_register_devs();
 
     ahci_init();
     /* three outcomes, and they are not two -- a disk that mounted but
@@ -539,10 +754,20 @@ void start_kernel(void)
      * race this CPU for the PIT latch port). */
     lapic_timer_calibrate();
     smp_init();
+#ifdef CONFIG_KTEST
+    /* Boot-time ktest stages all precede AP bring-up; prove the remote TLB
+     * handshake here, against a live AP, before user space runs munmap. */
+    extern void tlb_selftest_after_smp(void);
+    tlb_selftest_after_smp();
+#endif
 
     /* Periodic tick: BSP LAPIC timer -> vector 32 -> pit_handler.
      * (PIT/IOAPIC IRQ0 does not set LAPIC IRR on this platform.) */
     lapic_timer_start(32, HZ);
+
+    /* /sys publishes the block/char registries and every CPU, so it runs
+     * once the disk probe and AP bring-up have filled them. */
+    sysfs_init();
 
     /* Boot summary: what is still free after every init allocation ran,
      * and how long the C entry -> SMP bring-up path took. */

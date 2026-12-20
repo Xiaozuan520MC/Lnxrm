@@ -28,6 +28,7 @@
 #include <mm/mm.h>   /* kmalloc/kfree: bitmap and indirect-block buffers */
 #include <fs/disk.h>
 #include <sys/spinlock.h>
+#include <sys/wait.h>
 
 #define EXT2_SUPER_MAGIC   0xEF53
 #define EXT2_SUPER_OFFSET  1024 /* byte offset of the primary superblock */
@@ -182,6 +183,21 @@ struct ext2_dirent {
 
 /* ---- mount state ------------------------------------------------------ */
 
+/* Inode-lock stripes: a mutex per stripe, keyed by inode number.  Two
+ * operations on different inodes run concurrently unless their stripes
+ * collide; one operation on a directory and one on its child never
+ * serialise by accident. */
+#define EXT2_INO_STRIPES 64
+
+/* Inode-table stripes: a mutex per stripe, keyed by *inode-table block*.
+ * An inode record is updated by reading, patching and writing the whole
+ * block, and one block holds several inodes (block_size / inode_size, e.g.
+ * 8 on a 1 KiB volume).  The inode stripe cannot cover that: two writers in
+ * different stripes but the same block would each write back their own
+ * snapshot of the neighbour, silently reverting its i_size or block
+ * pointers.  This serialises just the read-modify-write, not the operation. */
+#define EXT2_ITABLE_STRIPES 64
+
 struct ext2_mount {
     struct blkdev *dev;
     /* geometry, copied out of the superblock at mount */
@@ -195,30 +211,65 @@ struct ext2_mount {
     u32 inode_size;      /* bytes: 128 on rev 0 */
     u32 first_ino;       /* first allocatable inode */
     u32 groups;          /* ceil((blocks_count - first_data_block) / bpg) */
-    /* live free-space counters: the superblock's mirror, updated under the
-     * fs lock on every alloc/free and written back with it (e2fsck compares
-     * them against the bitmaps, so they must never drift). */
+    /* live free-space counters: the superblock's mirror.  Mutated under
+     * gd_lock and written back by ext2_sync_space(); e2fsck compares them
+     * against the bitmaps, so they must never drift. */
     u32 free_blocks;
     u32 free_inodes;
     struct ext2_group_desc *gd; /* `groups` descriptors, loaded at mount */
-    /* Set by every allocator and released by ext2_sync_space(): a cheap
+    /* Set by every allocator and cleared by ext2_sync_space(): a cheap
      * "the counters on disk are stale" flag, so an operation that allocated
      * nothing does not pay for a superblock and descriptor rewrite. */
     bool space_dirty;
+
+    /* Concurrency: an inode stripe guards one file's inode record and the
+     * directory blocks it owns; a group mutex guards that group's bitmaps;
+     * gd_lock guards the counters above and the descriptor/superblock
+     * writeback.  Order: inode stripes -> group mutex -> gd_lock ->
+     * inode-table stripe (innermost: only the block's read-modify-write).
+     * All are sleepable mutexes (a hold may span device I/O). */
+    struct mutex *ino_locks; /* EXT2_INO_STRIPES */
+    struct mutex *itable_locks; /* EXT2_ITABLE_STRIPES */
+    struct mutex *grp_locks; /* one per block group */
+    /* Free counters + descriptor/superblock writeback snapshot.  A SPIN
+     * lock, not a mutex: every alloc/free touches it, its critical section
+     * is a few adds and a copy, and parking a contended CPU here costs more
+     * than the wait (measured on the create path). */
+    spinlock_t gd_lock;
+    /* Multi-inode namespace surgery (link/unlink/rmdir/rename) runs one at
+     * a time: an operation that has to hold two directory stripes at once
+     * cannot order them against another such operation, so the rare ops
+     * queue here instead.  Hot paths (create, mkdir, write) never take it
+     * and scale on their inode stripes. */
+    struct mutex ns_lock;
+    u32 gd_gen;              /* bumped on every counter change, under gd_lock */
 };
 
-/* The single filesystem lock, in fat32.h's shape: serialises allocation,
- * directory editing and the inode table against each other.  Never taken
- * from IRQ context and never held across a schedule.
- *
- * only the mutating fs_ops callbacks take it. The
- * pure-read ones (lookup/getdent/read/size/freespace/close_node) run without
- * it -- they touch no shared RAM state it protects -- so their device I/O
- * happens with the lock free.  Also used by ktest helpers around the raw
- * block/inode entry points, which have no locking of their own. */
-extern spinlock_t ext2_fs_lock;
-#define EXT2_ENTER() spin_lock_irqon(&ext2_fs_lock)
-#define EXT2_LEAVE() spin_unlock_irqon(&ext2_fs_lock)
+/* The set of inode stripes one operation holds (deduplicated, locked in
+ * stripe order so two operations can never deadlock). */
+#define EXT2_LOCK_MAX 4
+struct ext2_lock_set {
+    struct mutex *m[EXT2_LOCK_MAX];
+    int n;
+};
+
+void ext2_lock_inodes(struct ext2_mount *fs, const u32 *inos, int n,
+                      struct ext2_lock_set *set);
+/* Add one stripe to the set as an inode number becomes known (no-op when
+ * already held). */
+void ext2_lock_inode_add(struct ext2_mount *fs, u32 ino, struct ext2_lock_set *set);
+void ext2_unlock_inodes(struct ext2_lock_set *set);
+
+/* Step one group's free counters and the volume mirror, and mark the space
+ * dirty.  Callers hold that group's bitmap mutex; gd_lock is taken here. */
+void ext2_gd_account(struct ext2_mount *fs, u32 g, int dblk, int dino, int ddir);
+
+static inline struct mutex *ext2_group_mutex(struct ext2_mount *fs, u32 g)
+{ return &fs->grp_locks[g]; }
+
+/* Serialise the read-modify-write of one inode-table block. */
+static inline struct mutex *ext2_itable_mutex(struct ext2_mount *fs, u32 blk)
+{ return &fs->itable_locks[blk % EXT2_ITABLE_STRIPES]; }
 
 /* The fs_ops table (defined in ext2.c) and the mount entry vfs's
  * find_volume() probes.  ext2_mount() returns NULL (with a printed reason)

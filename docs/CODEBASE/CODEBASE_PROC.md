@@ -9,15 +9,23 @@
 - `fork` / `clone` / `execve` / `exit` / `wait4`。
 - 每 CPU 运行队列与上下文切换。
 - 信号投递与用户态栈帧构造。
-- 凭据与权限门（`CRED_USER/ROOT/KXLD` + 能力位）。
+- 凭据与权限门（`CRED_USER/ROOT/KXLD` + 能力位 + uid/gid 三元组 + 文件 mode 的单一 DAC 检查）。
 
 ## 4.2 代码地图
 
 | 文件 | 职责 | 关键入口 |
 |---|---|---|
-| `kernel/sched/task.c` | 任务生命周期、用户内存拷贝门 | `task_alloc_slot`、`sys_fork`、`sys_clone`、`sys_execve`、`sys_exit`、`sys_waitpid`、`kernel_spawn`、`user_ptr_ok`、`user_ptr_writable` |
+| `kernel/sched/task.c` | `/bin/init` 的地址空间与入口帧 | `kernel_spawn` |
+| `kernel/sched/fork.c` | fork/clone 的子任务构建与入口帧 | `sys_fork`、`sys_clone`、`user_stack_map` |
+| `kernel/sched/exec.c` | execve 的参数、镜像装载、提交与初始栈 | `sys_execve`、`exec_load_images`、`exec_build_stack`、`exec_commit` |
+| `kernel/sched/exit.c` | 退出、僵尸回收、wait 状态 | `sys_exit`、`sys_waitpid` |
+| `kernel/sched/pid.c` | pid 计数与分配 | `next_pid` |
+| `kernel/sched/task_table.c` | 任务表槽位分配/回收、pid/generation 查找 | `task_alloc_slot`、`task_free_slot`、`find_task(_gen)`、`task_iter` |
+| `kernel/mm/uaccess.c` | 用户指针门、逐页物化、copy_*_user | `user_ptr_ok`、`user_ptr_writable`、`copy_from_user`、`copy_to_user`、`copy_user_str` |
 | `kernel/sched/process.c` | kernel/mm/files/fs/sighand 的分配、复制与 put；内核栈 | `mm_alloc`/`mm_dup`/`mm_put`、`files_*`、`fs_*`、`sig_*`、`kstack_alloc`/`kstack_free` |
 | `kernel/sched/sched.c` | 每 CPU 队列、调度、切换、tick | `runqueue_add`、`runqueue_add_local`、`pick_next`、`schedule`、`switch_to`、`sched_tick`、`sched_maybe_preempt` |
+| `kernel/sched/idle.c` | 调度器初始化、idle 任务、idle 循环 | `sched_init`、`sched_create_idle`、`idle_loop` |
+| `kernel/sched/sleep.c` | 睡眠系统调用 | `sys_nanosleep` |
 | `kernel/sched/elf.c` | ELF 校验、放置、装载 | `elf_place`、`elf_interp_path`、`elf_load`、`elf_load_dyn`、`elf_get_phdrs` |
 | `kernel/sched/signal.c` | 信号队列、处理器、restorer、sigreturn | `send_signal`、`send_signal_group`、`do_signal_check`、`sys_sigaction`、`sys_sigprocmask`、`sys_sigreturn` |
 | `kernel/sched/futex.c` | futex 等待队列（WAIT/WAKE） | `sys_futex`、`futex_cleanup` |
@@ -30,7 +38,8 @@
 - 状态机：`UNUSED → EMBRYO → RUNNABLE/RUNNING → SLEEPING/STOPPED → ZOMBIE`，回收回 `UNUSED`。
 - 每个任务有独立内核栈；栈顶是中断帧，栈底保存切换上下文 `cpu_ctx`。内核栈大小见 `include/sys/sched.h`；栈底一页不映射（guard），溢出走 `#DF` 的 IST1，报 double fault 而不是 triple fault。
 - `struct task` 只持有四个**引用计数对象**：`mm`（PML4/VMA/brk/内存账）、`files`（fd 表）、`fs`（cwd）、`sig`（进程级信号处置与 pending）。线程组共享它们，**最后一个 `*_put` 才销毁**（`kernel/sched/process.c`）；idle/内核上下文共用静态 `kernel_mm/kernel_files/kernel_fs/kernel_sig`，永不释放。
-- 僵尸的回收是惰性的：`task_alloc_slot` 撞到空槽不足时才顺带收僵尸。
+- `/proc` 记账字段：`cmdline[128]`（exec/spawn 写入的 NUL 分隔 argv 块）、`exe[128]`、`cmdline_len`、`start_jiffies`（槽位认领时刻）、`utime_ticks/stime_ticks`（pit 按中断帧 `cs` 归账）、`nvcsw`（每次被切出 +1）、`last_cpu`（`switch_to` 在 `cpu_id` 清 -1 前记下）。`mm->min_flt/maj_flt` 由缺页路径按匿名/文件页分别累加。
+- 僵尸的回收是惰性的：`task_alloc_slot` 只在找不到空闲槽时才做**第二遍扫描**，认领一个 `(0,0)` 且 `cpu_id == -1` 的无主僵尸。两遍不能合并：先认领的僵尸槽会在后面找到空闲槽时被永久留在 `T_EMBRYO`（实测连续 `systest ptest` 会把 64 个槽耗尽）。
 
 ## 4.4 fork：复制一个可运行的孩子
 
@@ -95,11 +104,12 @@ sys_execve
 ## 4.7 调度：每 CPU 一条 FIFO
 
 - 每个 CPU 一条队列，`runqueue_add` 尾插，`pick_next` 取头，持续争用下就是 FIFO/RR。
-- 全局 `runq_lock`（irqsave）保护所有队列；`pick_next` 读队头也在锁内。
+- 每 CPU 一把 `rq_lock`（irqsave）保护自己的队列与 `nr_running`；`pick_next` 在自己的锁内摘头并发布 `cpu_id`/`rq_cpu=-1`。tick 在本地积压时向空闲 peer push，idle 从最忙 peer pull；跨队列搬任务按 CPU id 升序取两把锁，且只搬 `cpu_id == -1`（已停稳）的任务。
 - **重新排队 current 必须走 `runqueue_add_local`**：current 的上下文只有在 `switch_to` 之后才对别的 CPU 有效。
 - `switch_to` 只在目标任务的 `mm->pml4` 与当前 CR3 不同时切 CR3；idle 显式用 `master_pml4_phys()`。
 - `swtch` 只保存调用约定要求的少量寄存器；其余状态都在中断帧/任务结构里。
 - **`cpu_id` 的清除在切入侧完成**：`switch_to` 在 `swtch` 前只把 outgoing 任务发布到 `this_cpu_data()->switch_prev`，真正把 `prev->cpu_id` 置 `-1` 的是切入方调用的 `switch_finish()`（被唤醒的任务从 `swtch` 返回后，或新任务在 `glue_first` 的 `swapgs` 之前）。所以"变成僵尸"不等于"已离开 CPU"。
+- **唤醒与切出的交接**：`runqueue_add` 只接收 `cpu_id == -1` 的任务。任务从 `state = T_SLEEPING/T_STOPPED` 到 `swtch()` 之间状态已变但栈还活着，此时的唤醒（tick、信号、pipe/futex/input）只把状态改成 `T_RUNNABLE`；`switch_finish()` 发布 `cpu_id = -1` 并把该任务补入本地队列。两边靠一对全屏障互相可见（不是同一把锁），所以唤醒不会丢，也不会出现两张 CPU 同跑一张栈。
 - **回收内核栈一律 `kstack_free_off_cpu()`**：等 `cpu_id == -1` 再释放（有限自旋；超时宁可泄漏也不释放活栈）。无主 corpse 回收在选择 corpse 时同样要求 `cpu_id == -1`。
 - tick 唤醒睡眠者、扣量子；用户态返回前才真正抢占；idle 可在内核态被抢占。
 
@@ -116,11 +126,17 @@ sys_execve
 
 **阅读顺序**：`send_signal`/`send_signal_group` → `do_signal_check` → `deliver_handler` → `sys_sigreturn`。
 
-## 4.9 凭据
+## 4.9 凭据与权限
 
-- 三级：`CRED_USER`（普通用户）、`CRED_ROOT`（root）、`CRED_KXLD`（内核保护层，idle/内核线程）。
+- 三级：`CRED_USER`（普通用户）、`CRED_ROOT`（root）、`CRED_KXLD`（内核保护层，idle/内核线程）。`kind` 由有效 uid 派生：euid==0 → ROOT，否则 USER；每次成功的 set-id 都重新派生，`caps` 随 `kind` 清零——两处状态不会各自为政。
+- `struct cred` 是完整 POSIX 三元组：`uid/ruid/suid`、`gid/rgid/sgid`、补充组 `groups[CRED_NGROUPS]`、`umask`。`uid` 是**有效** uid：ps、kill 门、VFS 检查都读它；`ruid` 是 getuid() 的答案。
 - 能力位：`CAP_KILL`、`CAP_SYS_ADMIN`、`CAP_FB`；门是纯函数，拒绝时打印一行回执。
-- `setuid` 只能单向降权；`kill` 的规则是"同 uid 或 `CAP_KILL`"，pid 1 与 KXLD 另有一层 `kxld_protect_kill`。
+- set-id 语义按 POSIX：root 可以改整个三元组（`setresuid` 的完整形式）；非 root 只能在 ruid/euid/suid 已有的值之间移动，因此"降权后拿回 root"会被拒绝（`ksetuid(0)` → `EACCES`）。`setgid` 一族同构，但不改 `kind`。
+- **单一 DAC 门**：`cred_perm()` 按 owner → group（含补充组）→ other 顺序判定；root 绕过读/写，执行仍要求普通文件至少有一个 x 位（目录对 root 直接可搜索）。`vfs_open_file` 查最终节点的 R/W，create/unlink/mkdir/rename/symlink/link 查父目录的 W|X，unlink/rmdir 另查 sticky（01777 里只有条目主、目录主或 root 能删），`chdir` 查目标目录 X。
+- 属主来源：ext2 的 `i_uid/i_gid/i_mode` 原样进 vnode；FAT32 不存属主，挂载时记下 `current->cred` 作为整卷属主；`/dev` 合成 `0666`。
+- exec：`exec_read_image` 先查 X；`exec_commit` 之后 `cred_exec()` 应用 set-user/group-ID 位（euid/egid 与 saved id 一起移动，SUID 到 0 即回到 ROOT tier）。
+- `kill` 的规则是"同 [有效] uid 或 `CAP_KILL`"，pid 1 与 KXLD 另有一层 `kxld_protect_kill`。
+- **进程级凭据**：每线程仍内嵌一份 `struct cred`，但 set-id 调用在 `cred_lock` 内改完自己后由 `cred_commit()` 复制给同 `tgid` 的所有线程；`cred_perm`/`cred_capable`/`cred_root`/`cred_mem_quota` 等判定读也取同一把锁，读者不会看到半份 cred。exec 仍要求单线程（`mm->refcnt == 1`），所以 SUID 只影响本线程。
 
 ## 4.10 改代码前必须记住
 

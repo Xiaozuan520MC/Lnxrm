@@ -29,6 +29,9 @@ int fat_lookup_impl(void *mnt, const char *path, struct vnode *out)
         out->size = 0;
         out->ino = 0; /* no directory record backs a mount root */
         out->ro = false;
+        out->uid = m->m_uid;
+        out->gid = m->m_gid;
+        out->mode = LNXRM_S_IFDIR | 0777;
         out->ops = &fat32_ops;
         out->mnt_data = mnt; /* the mount, not a placeholder */
         out->fs_data = kmalloc(sizeof(struct resolve));
@@ -55,12 +58,16 @@ int fat_lookup_impl(void *mnt, const char *path, struct vnode *out)
      * stores, and what st_mode's owner/group/other bits derive from. */
     out->ino = fat_ino(r.ent_clus, r.ent_off);
     out->ro = (r.de.attr & ATTR_READONLY) != 0;
+    out->uid = m->m_uid;
+    out->gid = m->m_gid;
     if (r.de.attr & ATTR_DIR) {
         out->type = V_DIR;
         out->size = 0;
+        out->mode = LNXRM_S_IFDIR | (out->ro ? 0555 : 0777);
     } else {
         out->type = V_REG;
         out->size = r.de.filesize;
+        out->mode = LNXRM_S_IFREG | (out->ro ? 0444 : 0666);
     }
     return 0;
 }

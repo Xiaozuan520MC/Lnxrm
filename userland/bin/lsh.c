@@ -21,7 +21,8 @@
  * so they win over the pipeline for that segment (POSIX: redirections
  * belong to the command, not to the pipeline).
  * Two commands are builtins instead: cd and pwd act on THIS shell's
- * working directory, which only the shell process itself can move. */
+ * working directory, which only the shell process itself can move; exit
+ * ends the shell (the su session relies on it). */
 #include "ulib.h"
 
 #define MAX_LINE 256
@@ -274,7 +275,7 @@ int main(int argc, char **argv)
     char *toks[MAX_TOKS];
 
     for (;;) {
-        xputs("root@lnxrm$ ");
+        xputs(kgeteuid() == 0 ? "root@lnxrm$ " : "user@lnxrm$ ");
         int pos = 0;
         for (;;) {
             char c;
@@ -327,6 +328,7 @@ int main(int argc, char **argv)
                 builtin_pwd(argvs[0]);
                 continue;
             }
+            if (streq(argvs[0][0], "exit")) return 0;
         }
 
         run_pipeline(argvs, in, out, ncmds);

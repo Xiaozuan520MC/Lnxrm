@@ -14,19 +14,25 @@
  * limitations under the License.
  */
 
-/* Block cache: LRU sector cache for disk I/O.
+/* Block cache: LRU sector cache for disk I/O, split into CACHE_SHARDS
+ * independently locked pieces.
  *
- * All device traffic goes through blk_io_read()/blk_io_write() in <disk.h>
- * -- the single choke point where a transfer can be validated or made to
- * fail, and where it is QUEUED on the owning device's FIFO under
- * dev->io_lock.
+ * A sector belongs to exactly one shard -- hash(dev, lba) -- so a hit, a
+ * fill or a victim choice on one shard never waits for the others.  Each
+ * shard has its own lock, its own LRU stamp and its own slice of the entry
+ * array; there is no global cache lock any more.
  *
- * cache_lock is a METADATA lock: it covers the array (valid/dirty/busy/
- * dev/lba/stamp) but never a transfer.  A slot about to move is reserved --
- * fill clears valid and sets busy; write clears dirty, sets busy and copies
- * the bytes to a bounce buffer -- so no reader, victim selection or purge
- * can touch it while the device runs.  The lock is dropped for the I/O and
- * re-taken to publish the result; only dev->io_lock spans the transfer. */
+ * The shard lock is a METADATA lock: it covers the entries (valid/dirty/
+ * busy/dev/lba/stamp) but never a transfer.  A slot about to move is
+ * reserved -- fill clears valid and sets busy; write clears dirty, sets busy
+ * and copies the bytes to a bounce buffer -- so no reader, victim selection
+ * or purge can touch it while the device runs.  The lock is dropped for the
+ * I/O and re-taken to publish the result; only dev->io_lock spans the
+ * transfer.
+ *
+ * Cross-shard operations (flush/purge/sync of a device, and the koops flag
+ * blk_cache_lock_is_free) walk the shards one at a time, so they never hold
+ * two shard locks at once. */
 #include <fs/disk.h>
 #include <console.h>
 #include <mm/mm.h>
@@ -34,20 +40,38 @@
 #include <cpu.h>   /* jiffies, HZ (tick door) */
 #include <sys/sched.h> /* current                 */
 
-static struct cache_entry cache[CACHE_ENTRIES];
-static spinlock_t cache_lock = SPINLOCK_INIT;
+#define CACHE_SHARDS 16
+#define CACHE_PER_SHARD (CACHE_ENTRIES / CACHE_SHARDS)
+LNXRM_STATIC_ASSERT(CACHE_ENTRIES % CACHE_SHARDS == 0,
+                    "cache entries must divide evenly into shards");
 
-/* ---- recency bookkeeping and counters --------------------------
- * `lru_seq` is bumped under cache_lock on every hit, fill and stage; the
- * entry with the smallest stamp is the least recently used one. */
-static u64 lru_seq;
+struct cache_shard {
+    spinlock_t lock;
+    u64 lru_seq; /* bumped on every hit, fill and stage in this shard */
+};
+
+static struct cache_entry cache[CACHE_ENTRIES];
+static struct cache_shard shards[CACHE_SHARDS];
+
+/* Which shard owns (dev, lba).  The low bits of the sector number decide,
+ * so consecutive sectors -- a sequential file read -- spread over shards;
+ * the device pointer keeps two disks at the same LBA apart. */
+static inline u32 shard_of(struct blkdev *dev, u64 lba)
+{
+    u64 d = (u64)(uptr)dev >> 4;
+    return (u32)((lba ^ (lba >> 16) ^ d) & (CACHE_SHARDS - 1));
+}
+
+static inline int shard_base(u32 s)
+{ return (int)s * CACHE_PER_SHARD; }
+
 static struct blk_cache_stats stats;
 
-/* Atomics, not the lock: every counter moves from both sides of cache_lock
+/* Atomics, not a lock: every counter moves from both sides of a shard lock
  * hits/misses under it, writebacks with it deliberately released
  * and blk_io_* has callers outside the cache entirely (mount, FAT writes).
- * Taking the lock here would self-deadlock on the first kind, so the
- * counter never asks. */
+ * Taking a lock here would self-deadlock on the first kind, so the counter
+ * never asks. */
 static void bump(u64 *counter)
 { __sync_fetch_and_add(counter, 1); }
 
@@ -113,9 +137,9 @@ static int io_fault_hit(struct blkdev *dev, u64 lba, u32 count, int op)
  *
  * io_lock is the ONLY lock around a transfer.  Requests are never merged or
  * cancelled: a merged request would wait on somebody else's completion.  No
- * path here can sleep -- FS callers hold fat_fs_lock the whole way down, and
- * everything runs at IF=0 for the whole syscall -- so cache_lock stays out of
- * the transfer and covers only the cache itself. */
+ * path here can sleep -- FS callers hold their own mutexes the whole way
+ * down, and everything runs at IF=0 for the whole syscall -- so a shard
+ * lock stays out of the transfer and covers only the cache itself. */
 static void blk_enqueue_locked(struct blkdev *dev, struct blk_req *r)
 {
     r->next = NULL;
@@ -149,6 +173,10 @@ int blk_io_read(struct blkdev *dev, u64 lba, u32 count, void *buf)
     if (!dev || !dev->read || !buf) return LNXRM_EFAIL;
     if (io_fault_hit(dev, lba, count, BLK_IO_READ)) return LNXRM_EIO;
     bump(&stats.dev_reads); /* only transfers that really reach a driver */
+    __atomic_fetch_add(&dev->io_reads, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&dev->io_sectors, count, __ATOMIC_RELAXED);
+    struct cpu_info *ci = this_cpu_data();
+    if (ci) __atomic_fetch_add(&ci->blk_reads, 1, __ATOMIC_RELAXED);
 
     struct blk_req r = {.lba = lba,
                         .count = count,
@@ -173,6 +201,10 @@ int blk_io_write(struct blkdev *dev, u64 lba, u32 count, const void *buf)
     if (!dev || !dev->write || !buf) return LNXRM_EFAIL;
     if (io_fault_hit(dev, lba, count, BLK_IO_WRITE)) return LNXRM_EIO;
     bump(&stats.dev_writes);
+    __atomic_fetch_add(&dev->io_writes, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&dev->io_sectors, count, __ATOMIC_RELAXED);
+    struct cpu_info *ci = this_cpu_data();
+    if (ci) __atomic_fetch_add(&ci->blk_writes, 1, __ATOMIC_RELAXED);
 
     struct blk_req r = {.lba = lba,
                         .count = count,
@@ -235,40 +267,46 @@ void blk_cache_init(void)
         cache[i].lba = 0;
         cache[i].stamp = 0;
     }
-    lru_seq = 0;
-    kprintf("[blk_cache] initialized %d entries\n", CACHE_ENTRIES);
+    for (int s = 0; s < CACHE_SHARDS; s++) {
+        shards[s].lock.locked = 0;
+        shards[s].lock.pad = 0;
+        shards[s].lru_seq = 0;
+    }
+    kprintf("[blk_cache] initialized %d entries in %d shards\n",
+            CACHE_ENTRIES, CACHE_SHARDS);
 }
 
-/* Find a cache entry for a given device and LBA.
- * Returns the index if found, -1 otherwise.  A hit makes the entry the most
- * recently used one -- recency is what the victim choice below is based on. */
-static int cache_find(struct blkdev *dev, u64 lba)
+/* Find a cache entry for a given device and LBA inside one shard.
+ * Returns the global slot index if found, -1 otherwise.  A hit makes the
+ * entry the most recently used one of its shard -- recency is what the
+ * victim choice below is based on. */
+static int cache_find_locked(struct cache_shard *sh, struct blkdev *dev, u64 lba)
 {
-    for (int i = 0; i < CACHE_ENTRIES; i++) {
+    int base = shard_base((u32)(sh - shards));
+    for (int i = base; i < base + CACHE_PER_SHARD; i++) {
         if (cache[i].valid && cache[i].dev == dev && cache[i].lba == lba) {
-            cache[i].stamp = ++lru_seq;
+            cache[i].stamp = ++sh->lru_seq;
             return i;
         }
     }
     return LNXRM_EFAIL;
 }
 
-/* Pick the slot a new sector may occupy.
+/* Pick the slot a new sector may occupy in this shard.
  * An empty slot is always the right answer -- nothing is lost by taking it.
  * Otherwise the victim is the *least recently used* resident sector: the one
  * with the smallest stamp.  A busy slot is never a candidate: it is the one
- * an in-flight
- * transfer owns (see struct cache_entry), and handing it out would put a
- * second LBA's bytes under a driver still writing the first one's.  -1 only
- * if every slot is spoken for at once, which one transfer per CPU cannot
- * reach, but the callers check it rather than assume it. */
-static int cache_find_victim(void)
+ * an in-flight transfer owns (see struct cache_entry), and handing it out
+ * would put a second LBA's bytes under a driver still writing the first
+ * one's. */
+static int cache_find_victim_locked(struct cache_shard *sh)
 {
-    for (int i = 0; i < CACHE_ENTRIES; i++)
+    int base = shard_base((u32)(sh - shards));
+    for (int i = base; i < base + CACHE_PER_SHARD; i++)
         if (!cache[i].valid && !cache[i].busy) return i;
 
     int victim = -1;
-    for (int i = 0; i < CACHE_ENTRIES; i++) {
+    for (int i = base; i < base + CACHE_PER_SHARD; i++) {
         if (cache[i].busy) continue;
         if (victim < 0 || cache[i].stamp < cache[victim].stamp) victim = i;
     }
@@ -284,27 +322,32 @@ static void cache_note_eviction(int idx)
 }
 
 #ifdef CONFIG_KTEST
-/* observability: fired at every "the device runs now and cache_lock is
- * NOT held" point below, so a case can assert blk_cache_lock_is_free()
- * there instead of merely believing the comment.  Installed by one test,
- * NULL everywhere else -- and NULL in any non-ktest build. */
+/* observability: fired at every "the device runs now and no shard lock is
+ * held" point, so a case can assert blk_cache_lock_is_free() there instead
+ * of merely believing the comment.  Installed by one test, NULL everywhere
+ * else -- and NULL in any non-ktest build. */
 static void (*io_probe)(void);
 void blk_cache_set_io_probe(void (*fn)(void)) { io_probe = fn; }
-bool blk_cache_lock_is_free(void) { return cache_lock.locked == 0; }
+bool blk_cache_lock_is_free(void)
+{
+    for (int s = 0; s < CACHE_SHARDS; s++)
+        if (shards[s].lock.locked) return false;
+    return true;
+}
 static inline void ktest_io_probe(void) { if (io_probe) io_probe(); }
 #else
 static inline void ktest_io_probe(void) {}
 #endif
 
 /* ---- the writeback job: one dirty sector moved with the lock released ----
- * wb_take_* runs under cache_lock and closes the slot's participation: the
- * bytes are copied to the job's own bounce buffer, dirty is cleared and the
- * slot is marked busy.  The caller then drops the lock, runs the transfer
- * and calls wb_finish with the lock back, at which point the slot is free
- * to move again.  Nothing can be lost in between: a writer staging over
- * the slot while we are in flight only sets dirty again, and the finish
- * step leaves it that way -- our bounce carries the OLD bytes, so the new
- * ones still owe a writeback of their own. */
+ * wb_take_* runs under the shard lock and closes the slot's participation:
+ * the bytes are copied to the job's own bounce buffer, dirty is cleared and
+ * the slot is marked busy.  The caller then drops the lock, runs the
+ * transfer and calls wb_finish with the lock back, at which point the slot
+ * is free to move again.  Nothing can be lost in between: a writer staging
+ * over the slot while we are in flight only sets dirty again, and the
+ * finish step leaves it that way -- our bounce carries the OLD bytes, so
+ * the new ones still owe a writeback of their own. */
 struct wb_job {
     int idx;
     struct blkdev *dev;
@@ -312,8 +355,8 @@ struct wb_job {
     u8 bounce[CACHE_SECTOR_SIZE];
 };
 
-/* Caller holds cache_lock.  Takes exactly this slot, which must be dirty
- * and not already spoken for. */
+/* Caller holds the shard lock.  Takes exactly this slot, which must be
+ * dirty and not already spoken for. */
 static void wb_take_idx_locked(struct wb_job *j, int idx)
 {
     j->idx = idx;
@@ -324,13 +367,15 @@ static void wb_take_idx_locked(struct wb_job *j, int idx)
     cache[idx].busy = true;   /* and the slot stays put until they land */
 }
 
-/* Same, but by search: the first dirty resident of `dev` (NULL = any
- * device) that this pass has not already attempted.  `tried` is the pass's
- * bitmask of failures -- a refused writeback goes back on the dirty list,
- * and without the mask the search would pick it again forever. */
-static bool wb_take_locked(struct wb_job *j, struct blkdev *dev, u64 tried)
+/* Same, but by search: a dirty resident of `dev` (NULL = any device) in
+ * this shard that the pass has not already attempted.  `tried` is the
+ * pass's bitmask of failures -- a refused writeback goes back on the dirty
+ * list, and without the mask the search would pick it again forever. */
+static bool wb_take_locked(struct cache_shard *sh, struct wb_job *j,
+                           struct blkdev *dev, u64 tried)
 {
-    for (int i = 0; i < CACHE_ENTRIES; i++) {
+    int base = shard_base((u32)(sh - shards));
+    for (int i = base; i < base + CACHE_PER_SHARD; i++) {
         if (!cache[i].valid || !cache[i].dirty || cache[i].busy) continue;
         if (dev && cache[i].dev != dev) continue;
         if (tried & (1ULL << i)) continue;
@@ -340,7 +385,7 @@ static bool wb_take_locked(struct wb_job *j, struct blkdev *dev, u64 tried)
     return false;
 }
 
-/* Re-open the slot after the transfer.  Caller re-holds cache_lock. */
+/* Re-open the slot after the transfer.  Caller re-holds the shard lock. */
 static void wb_finish_locked(struct wb_job *j, int rc)
 {
     cache[j->idx].busy = false;
@@ -350,42 +395,42 @@ static void wb_finish_locked(struct wb_job *j, int rc)
     if (rc != 0) cache[j->idx].dirty = true;
 }
 
-/* all helpers below assume cache_lock is held */
+/* all helpers below assume one shard's lock is held */
 
 /* Reserve the slot a miss will fill, doing its writeback first if the
- * chosen victim happens to be dirty.  Caller enters holding cache_lock with
- * `flags` valid.  On success: 0, lock still HELD, *idx_out a slot that is
- * neither dirty nor busy and has been accounted as an eviction.  On
+ * chosen victim happens to be dirty.  Caller enters holding the shard lock
+ * with `flags` valid.  On success: 0, lock still HELD, *idx_out a slot that
+ * is neither dirty nor busy and has been accounted as an eviction.  On
  * failure the lock has ALREADY been dropped (the writeback needed it
  * released), so the caller has nothing left to undo. */
-static int cache_slot_take(u64 flags, int *idx_out)
+static int cache_slot_take(struct cache_shard *sh, u64 flags, int *idx_out)
 {
-    int idx = cache_find_victim();
+    int idx = cache_find_victim_locked(sh);
     if (idx < 0) {
-        spin_unlock_irqrestore(&cache_lock, flags);
+        spin_unlock_irqrestore(&sh->lock, flags);
         return LNXRM_EFAIL;
     }
 
     if (cache[idx].valid && cache[idx].dirty) {
         struct wb_job j;
         wb_take_idx_locked(&j, idx); /* dirty was checked above: it hits */
-        spin_unlock_irqrestore(&cache_lock, flags);
+        spin_unlock_irqrestore(&sh->lock, flags);
         ktest_io_probe(); /* this transfer runs lock-free too */
         bump(&stats.writebacks);
         int rc = blk_io_write(j.dev, j.lba, 1, j.bounce);
-        spin_lock_irqsave(&cache_lock, &flags);
+        spin_lock_irqsave(&sh->lock, &flags);
         wb_finish_locked(&j, rc);
         if (rc != 0) {
             /* Answer the miss with the writeback's own error: a victim we
              * could not flush is not one we may overwrite. */
-            spin_unlock_irqrestore(&cache_lock, flags);
+            spin_unlock_irqrestore(&sh->lock, flags);
             return rc;
         }
         /* The lock was released for that transfer, so ask again rather
          * than assume the same slot is still the right answer. */
-        idx = cache_find_victim();
+        idx = cache_find_victim_locked(sh);
         if (idx < 0) {
-            spin_unlock_irqrestore(&cache_lock, flags);
+            spin_unlock_irqrestore(&sh->lock, flags);
             return LNXRM_EFAIL;
         }
     }
@@ -395,31 +440,31 @@ static int cache_slot_take(u64 flags, int *idx_out)
     return 0;
 }
 
-/* Flush every dirty sector of `dev` (NULL = every device), one sector at a
- * time with the lock dropped around each transfer.  Caller enters holding
- * cache_lock with `flags` valid; returns with it RELEASED.  That shape is
- * the point: a slow disk is held off this lock for a memcpy, not for the
- * length of the queue. */
-static int cache_flush_dev(u64 flags, struct blkdev *dev)
+/* Flush every dirty sector of `dev` (NULL = every device) in one shard, one
+ * sector at a time with the lock dropped around each transfer.  Caller
+ * enters holding the shard lock with `flags` valid; returns with it
+ * RELEASED.  That shape is the point: a slow disk is held off this lock for
+ * a memcpy, not for the length of the queue. */
+static int cache_flush_locked(struct cache_shard *sh, u64 flags, struct blkdev *dev)
 {
     int ret = 0;
     u64 tried = 0;
     for (;;) {
         struct wb_job j;
-        if (!wb_take_locked(&j, dev, tried)) break;
+        if (!wb_take_locked(sh, &j, dev, tried)) break;
         int idx = j.idx;
-        spin_unlock_irqrestore(&cache_lock, flags);
+        spin_unlock_irqrestore(&sh->lock, flags);
         ktest_io_probe(); /* prove the lock is really gone here */
         bump(&stats.writebacks);
         int rc = blk_io_write(j.dev, j.lba, 1, j.bounce);
-        spin_lock_irqsave(&cache_lock, &flags);
+        spin_lock_irqsave(&sh->lock, &flags);
         wb_finish_locked(&j, rc);
         if (rc != 0) {
             ret = rc;
             tried |= 1ULL << idx; /* dirty again: not ours to retry this pass */
         }
     }
-    spin_unlock_irqrestore(&cache_lock, flags);
+    spin_unlock_irqrestore(&sh->lock, flags);
     return ret;
 }
 
@@ -432,23 +477,24 @@ int blk_cache_read(struct blkdev *dev, u64 lba, void *buf)
      * filesystem must see the same error either way. */
     if (io_fault_hit(dev, lba, 1, BLK_IO_READ)) return LNXRM_EIO;
 
+    struct cache_shard *sh = &shards[shard_of(dev, lba)];
     u64 flags;
-    spin_lock_irqsave(&cache_lock, &flags);
+    spin_lock_irqsave(&sh->lock, &flags);
 
-    int idx = cache_find(dev, lba);
+    int idx = cache_find_locked(sh, dev, lba);
 
     if (idx >= 0) {
-        /* Cache hit: cache_find() has already stamped it as MRU */
+        /* Cache hit: cache_find_locked() has already stamped it as MRU */
         bump(&stats.hits);
         memcpy(buf, cache[idx].data, CACHE_SECTOR_SIZE);
-        spin_unlock_irqrestore(&cache_lock, flags);
+        spin_unlock_irqrestore(&sh->lock, flags);
         return 0;
     }
 
     /* Cache miss: need to read from disk */
     bump(&stats.misses);
     int slot;
-    int rc = cache_slot_take(flags, &slot);
+    int rc = cache_slot_take(sh, flags, &slot);
     if (rc < 0) return rc; /* failure already dropped the lock */
 
     /* Take the slot out of circulation before the device touches it: valid
@@ -459,13 +505,13 @@ int blk_cache_read(struct blkdev *dev, u64 lba, void *buf)
     cache[slot].valid = false;
     cache[slot].dirty = false;
     cache[slot].busy = true;
-    spin_unlock_irqrestore(&cache_lock, flags);
+    spin_unlock_irqrestore(&sh->lock, flags);
 
-    /* the device runs with cache_lock NOT held */
+    /* the device runs with the shard lock NOT held */
     ktest_io_probe();
     int ret = blk_io_read(dev, lba, 1, cache[slot].data);
 
-    spin_lock_irqsave(&cache_lock, &flags);
+    spin_lock_irqsave(&sh->lock, &flags);
     if (ret != 0) {
         /* The driver may have filled part of the buffer before refusing, and
          * this slot still claims to hold its *previous* LBA (valid is set
@@ -478,7 +524,7 @@ int blk_cache_read(struct blkdev *dev, u64 lba, void *buf)
         cache[slot].lba = 0;
         cache[slot].stamp = 0;
         cache[slot].busy = false;
-        spin_unlock_irqrestore(&cache_lock, flags);
+        spin_unlock_irqrestore(&sh->lock, flags);
         return ret;
     }
 
@@ -488,12 +534,12 @@ int blk_cache_read(struct blkdev *dev, u64 lba, void *buf)
     cache[slot].dev = dev;
     cache[slot].valid = true;
     cache[slot].dirty = false;
-    cache[slot].stamp = ++lru_seq; /* freshly filled == most recently used */
+    cache[slot].stamp = ++sh->lru_seq; /* freshly filled == most recently used */
     cache[slot].busy = false;
 
     /* Copy to user buffer */
     memcpy(buf, cache[slot].data, CACHE_SECTOR_SIZE);
-    spin_unlock_irqrestore(&cache_lock, flags);
+    spin_unlock_irqrestore(&sh->lock, flags);
     return 0;
 }
 
@@ -506,10 +552,11 @@ int blk_cache_write(struct blkdev *dev, u64 lba, const void *buf)
      * would look exactly like an accepted one until the next flush. */
     if (io_fault_hit(dev, lba, 1, BLK_IO_WRITE)) return LNXRM_EIO;
 
+    struct cache_shard *sh = &shards[shard_of(dev, lba)];
     u64 flags;
-    spin_lock_irqsave(&cache_lock, &flags);
+    spin_lock_irqsave(&sh->lock, &flags);
 
-    int idx = cache_find(dev, lba);
+    int idx = cache_find_locked(sh, dev, lba);
 
     if (idx < 0) {
         /* Cache miss: need to allocate new entry.  Taking the slot may
@@ -518,14 +565,14 @@ int blk_cache_write(struct blkdev *dev, u64 lba, const void *buf)
          * everything from here to the unlock really is under the lock. */
         bump(&stats.misses);
         int slot;
-        int rc = cache_slot_take(flags, &slot);
+        int rc = cache_slot_take(sh, flags, &slot);
         if (rc < 0) return rc;
 
         idx = slot;
         cache[idx].lba = lba;
         cache[idx].dev = dev;
         cache[idx].valid = true;
-        cache[idx].stamp = ++lru_seq;
+        cache[idx].stamp = ++sh->lru_seq;
     } else {
         bump(&stats.hits); /* staging over a resident sector: no device I/O */
     }
@@ -533,21 +580,26 @@ int blk_cache_write(struct blkdev *dev, u64 lba, const void *buf)
     /* Update cache with new data */
     memcpy(cache[idx].data, buf, CACHE_SECTOR_SIZE);
     cache[idx].dirty = true;
-    spin_unlock_irqrestore(&cache_lock, flags);
+    spin_unlock_irqrestore(&sh->lock, flags);
     return 0;
 }
 
 int blk_cache_flush(struct blkdev *dev)
 {
-    u64 flags;
-    spin_lock_irqsave(&cache_lock, &flags);
-    return cache_flush_dev(flags, dev); /* releases the lock on the way out */
+    int ret = 0;
+    for (int s = 0; s < CACHE_SHARDS; s++) {
+        u64 flags;
+        spin_lock_irqsave(&shards[s].lock, &flags);
+        int rc = cache_flush_locked(&shards[s], flags, dev);
+        if (rc != 0) ret = rc;
+    }
+    return ret;
 }
 
 /* a staged dirty sector reached the device only at eviction or
  * explicit flush, so a crash could lose up to 32 KiB of file bytes the
  * caller may believe are theirs; the journal protects its own metadata
- * only.  Three doors now close that window -- the BSP tick asks about
+ * only.  Three doors now close that window -- the tick asks about
  * once a second (blk_cache_tick), SYS_sync asks synchronously, and the
  * close of a regular file asks once -- all funnel here.  A dirty copy
  * whose writeback fails stays dirty (it is the only copy; clearing it
@@ -555,19 +607,33 @@ int blk_cache_flush(struct blkdev *dev)
  * wins. */
 int blk_cache_sync_all(void)
 {
-    u64 flags;
-    spin_lock_irqsave(&cache_lock, &flags);
-    return cache_flush_dev(flags, NULL);
+    int ret = 0;
+    for (int s = 0; s < CACHE_SHARDS; s++) {
+        u64 flags;
+        spin_lock_irqsave(&shards[s].lock, &flags);
+        int rc = cache_flush_locked(&shards[s], flags, NULL);
+        if (rc != 0) ret = rc;
+    }
+    return ret;
 }
 
 /* The panic-side variant refuses to wait: if the panic itself came from
- * inside this cache's lock region, the machine must still reach `hlt` --
- * losing those bytes beats hanging forever without a halt reached. */
+ * inside a shard's lock region, the machine must still reach `hlt` --
+ * losing those bytes beats hanging forever without a halt reached.  A shard
+ * whose trylock loses is simply skipped; the report says so. */
 int blk_cache_sync_all_try(void)
 {
-    u64 flags;
-    if (!spin_trylock_irqsave(&cache_lock, &flags)) return LNXRM_EFAIL;
-    return cache_flush_dev(flags, NULL);
+    int ret = 0;
+    for (int s = 0; s < CACHE_SHARDS; s++) {
+        u64 flags;
+        if (!spin_trylock_irqsave(&shards[s].lock, &flags)) {
+            ret = LNXRM_EFAIL;
+            continue;
+        }
+        int rc = cache_flush_locked(&shards[s], flags, NULL);
+        if (rc != 0) ret = rc;
+    }
+    return ret;
 }
 
 /* BSP tick hook -- the periodic door.  Deliberately silent while no task
@@ -584,7 +650,7 @@ int blk_cache_sync_all_try(void)
  * amplification to avoid.  A trylock that loses costs one delayed
  * second (the sectors stay dirty for SYS_sync, the file close, or the next
  * tick); a trylock that wins still spends only a memcpy under the lock,
- * because cache_flush_dev() drops it around every transfer.
+ * because a flush drops it around every transfer.
  *
  * "knocks" means it only ARMS the work. The
  * transfer itself runs from blk_cache_kick() in the idle loop -- a task
@@ -608,7 +674,7 @@ void blk_cache_tick(void)
 
 /* run the writeback the tick armed, from a context that is allowed to
  * touch the device (idle task, IF=1).  The flag is claimed before the flush,
- * so two CPUs cannot run the same pass and a pass that loses the cache
+ * so two CPUs cannot run the same pass and a pass that loses a shard
  * trylock simply waits for the next tick to re-arm it. */
 void blk_cache_kick(void)
 {
@@ -621,61 +687,66 @@ int blk_cache_lookup(struct blkdev *dev, u64 lba)
 {
     /* Deliberately does *not* touch the stamp: asking whether a sector is
      * resident must not change which sector gets evicted next. */
+    struct cache_shard *sh = &shards[shard_of(dev, lba)];
+    int base = shard_base((u32)(sh - shards));
     u64 flags;
     int idx = -1;
-    spin_lock_irqsave(&cache_lock, &flags);
-    for (int i = 0; i < CACHE_ENTRIES; i++) {
+    spin_lock_irqsave(&sh->lock, &flags);
+    for (int i = base; i < base + CACHE_PER_SHARD; i++) {
         if (cache[i].valid && cache[i].dev == dev && cache[i].lba == lba) {
             idx = i;
             break;
         }
     }
-    spin_unlock_irqrestore(&cache_lock, flags);
+    spin_unlock_irqrestore(&sh->lock, flags);
     return idx;
 }
 
 int blk_cache_purge(struct blkdev *dev)
 {
-    u64 flags;
     int ret = 0;
-    u64 tried = 0; /* writebacks refused by this pass: same rule as flush */
-    spin_lock_irqsave(&cache_lock, &flags);
-    for (;;) {
-        int idx = -1;
-        for (int i = 0; i < CACHE_ENTRIES; i++) {
-            if (!cache[i].valid || (dev && cache[i].dev != dev)) continue;
-            if (cache[i].busy) continue; /* an in-flight transfer owns it */
-            if (tried & (1ULL << i)) continue;
-            idx = i;
-            break;
-        }
-        if (idx < 0) break;
-
-        if (cache[idx].dirty) {
-            struct wb_job j;
-            wb_take_idx_locked(&j, idx);
-            spin_unlock_irqrestore(&cache_lock, flags);
-            ktest_io_probe(); /* the lock is gone for the transfer */
-            bump(&stats.writebacks);
-            int rc = blk_io_write(j.dev, j.lba, 1, j.bounce);
-            spin_lock_irqsave(&cache_lock, &flags);
-            wb_finish_locked(&j, rc);
-            if (rc != 0) {
-                /* The sector never reached the device: keep it (still dirty)
-                 * rather than drop the only copy of what was written. */
-                ret = rc;
-                tried |= 1ULL << idx;
-                continue;
+    for (int s = 0; s < CACHE_SHARDS; s++) {
+        struct cache_shard *sh = &shards[s];
+        u64 flags;
+        u64 tried = 0; /* writebacks refused by this pass: same rule as flush */
+        spin_lock_irqsave(&sh->lock, &flags);
+        for (;;) {
+            int idx = -1;
+            for (int i = shard_base((u32)s); i < shard_base((u32)s) + CACHE_PER_SHARD; i++) {
+                if (!cache[i].valid || (dev && cache[i].dev != dev)) continue;
+                if (cache[i].busy) continue; /* an in-flight transfer owns it */
+                if (tried & (1ULL << i)) continue;
+                idx = i;
+                break;
             }
+            if (idx < 0) break;
+
+            if (cache[idx].dirty) {
+                struct wb_job j;
+                wb_take_idx_locked(&j, idx);
+                spin_unlock_irqrestore(&sh->lock, flags);
+                ktest_io_probe(); /* the lock is gone for the transfer */
+                bump(&stats.writebacks);
+                int rc = blk_io_write(j.dev, j.lba, 1, j.bounce);
+                spin_lock_irqsave(&sh->lock, &flags);
+                wb_finish_locked(&j, rc);
+                if (rc != 0) {
+                    /* The sector never reached the device: keep it (still dirty)
+                     * rather than drop the only copy of what was written. */
+                    ret = rc;
+                    tried |= 1ULL << idx;
+                    continue;
+                }
+            }
+            /* Drop it.  It cannot have moved while busy was set, so this is
+             * still the slot the loop found -- and the search above is what
+             * keeps a busy slot from being dropped under its transfer. */
+            cache[idx].valid = false;
+            cache[idx].dirty = false;
+            cache[idx].dev = NULL;
+            cache[idx].stamp = 0;
         }
-        /* Drop it.  It cannot have moved while busy was set, so this is
-         * still the slot the loop found -- and the search above is what
-         * keeps a busy slot from being dropped under its transfer. */
-        cache[idx].valid = false;
-        cache[idx].dirty = false;
-        cache[idx].dev = NULL;
-        cache[idx].stamp = 0;
+        spin_unlock_irqrestore(&sh->lock, flags);
     }
-    spin_unlock_irqrestore(&cache_lock, flags);
     return ret;
 }

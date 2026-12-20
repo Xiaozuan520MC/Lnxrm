@@ -1,6 +1,6 @@
 # §5 系统调用与 ABI
 
-> 本文回答：用户态怎么进内核、参数怎么传、权限门在哪、加一个 syscall 要改哪些文件。**编号与结构体的唯一事实来源是 `include/abi/lnxrm_syscalls.def` 与 `include/abi/lnxrm_abi.h`**，本文不抄全表。
+> 本文回答：用户态怎么进内核、参数怎么传、权限门在哪、加一个 syscall 要改哪些文件。**编号与结构体的唯一事实来源是 `arch/lnxrm_syscalls.def` 与 `include/uapi/lnxrm_abi.h`**，本文不抄全表。
 
 ## 5.1 两道门，一份帧
 
@@ -18,10 +18,10 @@
 
 ## 5.2 分发与 ABI 源
 
-- `include/abi/lnxrm_syscalls.def` 是 X-macro 的唯一列表：编号、名字、入口、门、门名。
-- `include/abi/lnxrm_abi.h` 用编译期断言校验编号与结构体布局；用户态与内核共用这份定义。
-- `kernel/syscall.c` 的 `sysents[]` 由 `.def` 展开；新增编号只需改 `.def` + 实现函数 + `lnxrm_syscalls.def` 的末尾计数。
-- **只追加不重排**：编号是 ABI，已发布的编号不能改。`/dev` 抽象（2026-12-06）一次性退役了 23 个私有编号（fb/kbd/mouse/input/dipc/ps2），把剩余项压紧重排——这是唯一一次重排，用户态与内核同批重建。此后恢复"只追加、删除留洞"的规则：`clone` 与 `futex` 就是这样追加的（编号见 `include/abi/lnxrm_syscalls.def`）。
+- `arch/lnxrm_syscalls.def` 是 X-macro 的唯一列表：编号、名字、入口、门、门名。
+- `include/uapi/lnxrm_abi.h` 用编译期断言校验编号与结构体布局；用户态与内核共用这份定义。
+- `kernel/syscall/syscall.c` 的 `sysents[]` 由 `.def` 展开；新增编号只需改 `.def` + 实现函数 + `lnxrm_syscalls.def` 的末尾计数。
+- **只追加不重排**：编号是 ABI，已发布的编号不能改。`/dev` 抽象（2026-12-06）一次性退役了 23 个私有编号（fb/kbd/mouse/input/dipc/ps2），把剩余项压紧重排——这是唯一一次重排，用户态与内核同批重建。此后恢复"只追加、删除留洞"的规则：`clone` 与 `futex` 就是这样追加的（编号见 `arch/lnxrm_syscalls.def`）。
 - ABI 结构体（`lnxrm_stat`、`timespec`、`utsname`、`ps_entry`、`dirent`、`fb_info`、`sigaction` 等）都有 `_Static_assert` 锁布局；改字段必须全量重编用户态。
 
 ## 5.3 参数与指针
@@ -38,32 +38,38 @@
 |---|---|---|
 | `GATE_ADMIN` | 需要 `CAP_SYS_ADMIN` | `-EACCES` + 一行回执 |
 | 设备 open 门 | `/dev/fb0` 需 `CAP_FB`；`/dev/kbd0`、`/dev/mouse0`、`/dev/input0`、`/dev/ps2-*`、`/dev/dipc-*` 需 `CAP_SYS_ADMIN` | `-EACCES` + 一行回执 |
-| `fb_owner_gate` | 同一时刻只允许一个画屏归属者（设备层，`kernel/fs/vfs.c`） | `-EACCES` + 回执 |
+| `fb_owner_gate` | 同一时刻只允许一个画屏归属者（设备层，`kernel/fs/vfs/vfs.c`） | `-EACCES` + 回执 |
+| DAC 门 | 文件属主/组/other 的 R/W/X（`cred_perm()`，`kernel/cred.c`；在 `kernel/fs/vfs/vfs.c` 的 open/父目录/sticky 与 `vfs_syscall.c` 的 chdir 处调用） | `-EACCES` |
 | 无门 | 普通用户可用 | — |
 
-顺序是硬的：**先能力门，后归属门**。`/dev/fb0` 的 `FBIO_INFO` 只读几何信息，不过归属门；画屏请求先过 open 时的 `CAP_FB`，再过 `fb_owner_gate`。
+顺序是硬的：**先能力门，后归属门，最后 DAC 门**。`/dev/fb0` 的 `FBIO_INFO` 只读几何信息，不过归属门；画屏请求先过 open 时的 `CAP_FB`，再过 `fb_owner_gate`，而 open 本身还要过 `/dev/fb0` 的 0666 DAC 检查。set-id 调用（50..72）不在分发器设门：每条自己按 `cred_*()` 的规则判定，chmod/chown 的属主规则在 VFS 里。
 
 ## 5.5 syscall 分类（找实现用）
 
 | 类别 | 代表 | 主要实现 |
 |---|---|---|
-| fd 读写 | `read/write/open/close/lseek/getdent/dup2` | `kernel/fs/vfs.c` |
-| 进程 | `fork/clone/execve/exit/wait4/getpid/getppid/ps` | `kernel/sched/task.c`、`kernel/syscall.c` |
+| fd 读写 | `read/write/open/close/lseek/getdent/dup2` | `kernel/fs/vfs/vfs_syscall.c` |
+| 进程 | `fork/clone/execve/exit/wait4/getpid/getppid/ps` | `kernel/sched/{fork,exec,exit,task}.c`、`kernel/syscall/sys.c`、`kernel/syscall/sys_proc.c` |
 | 同步 | `futex`（仅 WAIT/WAKE） | `kernel/sched/futex.c` |
 | 信号 | `kill/sigaction/sigprocmask/sigreturn` | `kernel/sched/signal.c` |
-| 内存 | `brk/mmap/munmap/mprotect` | `kernel/syscall.c`、`kernel/mm/vma.c` |
-| 文件系统 | `mkdir/unlink/rmdir/rename/stat/lstat/symlink/link/readlink/sync/mount/umount/chdir/getcwd` | `kernel/fs/vfs.c` + 根 fs 的 `fs_ops` |
-| 时间 | `nanosleep/gettimeofday` | `kernel/sched/sched.c`、`kernel/rtc.c` |
+| 内存 | `brk/mmap/munmap/mprotect` | `kernel/mm/mmap_syscall.c`、`kernel/mm/vma.c` |
+| 文件系统 | `mkdir/unlink/rmdir/rename/stat/lstat/symlink/link/readlink/sync/mount/umount/chdir/getcwd` | `kernel/syscall/sys_file.c`（壳）、`kernel/syscall/sys_misc.c`（mount/umount）、`kernel/fs/vfs/vfs_syscall.c` + 根 fs 的 `fs_ops` |
+| 时间 | `nanosleep/gettimeofday` | `kernel/sched/sleep.c`、`kernel/syscall/sys.c`、`kernel/rtc.c` |
 | IPC | `pipe/shm_open/shm_unlink`（驱动通道走 `/dev/dipc-*`） | `kernel/fs/pipe.c`、`shm.c`、`kernel/ipc/dipc.c` |
-| 图形 | `ioctl(/dev/fb0)`：`FBIO_INFO/CLEAR/FILL/CHAR/PUTS/FLIP` | `kernel/fs/vfs.c`、`kernel/drivers/framebuffer.c` |
-| 输入 | `open/read/write/ioctl(/dev/kbd0,mouse0,input0,ps2-*)` | `kernel/fs/vfs.c`、`kernel/drivers/` |
-| 系统 | `uname/setuid/reboot/shutdown/arch_prctl` | `kernel/`、`arch/x86_64/acpi/acpi.c` |
+| 图形 | `ioctl(/dev/fb0)`：`FBIO_INFO/CLEAR/FILL/CHAR/PUTS/FLIP` | `kernel/fs/vfs/vfs_syscall.c`、`kernel/drivers/framebuffer/framebuffer.c` |
+| 输入 | `open/read/write/ioctl(/dev/kbd0,mouse0,input0,ps2-*)` | `kernel/fs/vfs/vfs_syscall.c`、`kernel/drivers/` |
+| 系统 | `uname/reboot/shutdown/arch_prctl` | `kernel/syscall/sys.c`、`kernel/syscall/sys_misc.c`、`arch/x86_64/acpi/acpi.c` |
+| 凭据 / 权限 | `getuid..setresgid/getgroups/setgroups/umask`(50..63)、`chmod/fchmod/chown/fchown/lchown/access/fstat/openat/faccessat`(64..72) | `kernel/syscall/sys_cred.c`、`kernel/syscall/sys_file.c`（文件权限壳）、`kernel/cred.c`（三元组与 `cred_perm`）、`kernel/fs/vfs/vfs_syscall.c`（包装）、`kernel/fs/vfs/vfs.c`（属主/sticky/创建 mode） |
+
+`kernel/syscall/` 内部的分工：`syscall.c` 只留表与分发（外加 ktest 探针），`sys_file.c`/`sys_proc.c`/`sys_cred.c`/`sys_misc.c` 按家族放 `h_*` 壳，`sys.c` 放 `uname/gettimeofday/ps` 与 reboot/shutdown 一族；跨文件共用的小工具（`cap_gate`、`path_syscall`、`path2_syscall`）声明在 `include/internal/syscall_internal.h`。
+
+**`h_*` 壳归谁**：没有独立子系统归属的调用（文件/进程/凭据/杂项）把壳放 `kernel/syscall/`；有明确子系统的（`h_brk/h_mmap/h_munmap/h_mprotect` 在 `kernel/mm/mmap_syscall.c`，`h_kill` 在 `kernel/sched/signal.c`）壳跟着实现走。`sys_*` 实现一律留在子系统里，`syscall/` 不 include 任何 `*_internal.h`。
 
 ## 5.6 加一个 syscall 的步骤
 
-1. 在 `include/abi/lnxrm_syscalls.def` 末尾追加一行（编号、名字、入口、门）。
+1. 在 `arch/lnxrm_syscalls.def` 末尾追加一行（编号、名字、入口、门）。
 2. 在对应子系统实现 `long sys_xxx(...)`；参数已由分发层从 trap frame 取出。
-3. 在 `kernel/syscall.c` 的表里确认新入口被 `.def` 展开（通常不用手写）。
+3. 在 `kernel/syscall/syscall.c` 的表里确认新入口被 `.def` 展开（通常不用手写）。
 4. 用户态在 `userland/lib/ulib.c`/`ulib.h` 加包装（如果需要）。
 5. 在 `userland/bin/systest.c` 加 `tag=value` 检查，并在 `scripts/smoke_test.py` 的 `SYSTEST_TAGS` 里加一条判据。
 6. 跑 `make smoke`：boot 阶段会验证编号连续/门行为，shell 阶段验证实调用。
@@ -79,7 +85,7 @@
 
 ## 5.8 阅读顺序
 
-`arch/x86_64/boot/entry64.S:entry_SYSCALL_64` → `kernel/syscall.c:syscall_do` → `sysents[]` 的一行 → 对应 `sys_xxx` 实现 → `include/abi/lnxrm_syscalls.def`。
+`arch/x86_64/boot/entry64.S:entry_SYSCALL_64` → `kernel/syscall/syscall.c:syscall_do` → `sysents[]` 的一行 → 对应 `sys_xxx` 实现 → `arch/lnxrm_syscalls.def`。
 
 ## 5.9 维护提示
 

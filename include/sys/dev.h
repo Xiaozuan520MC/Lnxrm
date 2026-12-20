@@ -81,6 +81,10 @@ struct dev *dev_register(const char *name, const struct dev_ops *ops, void *priv
 /* The fs_ops behind the builtin /dev mount (kernel/fs/devfs.c). */
 extern struct fs_ops devfs_ops;
 
+/* Walk the device table: *idx = 0 to start, answers 1 while a name was
+ * produced and 0 at the end.  Used by /proc/devices. */
+int devfs_iter(int *idx, const char **name, u64 *ino);
+
 #ifdef __cplusplus
 }
 #endif

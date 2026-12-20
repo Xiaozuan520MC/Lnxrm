@@ -256,6 +256,10 @@ static bool demand_page(struct intr_frame *f, u64 cr2)
     }
     t->mm->mem_pages++;
     if (t->mm->mem_pages > t->mm->mem_peak) t->mm->mem_peak = t->mm->mem_pages;
+    if (v->file)
+        t->mm->maj_flt++;
+    else
+        t->mm->min_flt++;
     ok = true;
 out:
     /* Hand back the reference vma_snapshot() took.  The LAST one closes the
@@ -287,9 +291,22 @@ out:
 bool page_cow_break(struct task *t, u64 page)
 {
     if (!t) return false;
+    /* Serialise with fork's write-protect walk and with another CPU
+     * breaking the same page: without this, one side can read the old
+     * frame's PTE, the other can drop the last reference and free it, and
+     * the first then pmm_ref()s a frame that already belongs to someone
+     * else (refcount resurrection -> aliased page tables). */
+    u64 lockf;
+    spin_lock_irqsave(&t->mm->pt_lock, &lockf);
     u64 pte = vmm_user_pte(t->mm->pml4, page);
-    if (!(pte & PG_P)) return false;
-    if (!(pte & PG_COW)) return true; /* not COW: nothing to resolve here */
+    if (!(pte & PG_P)) {
+        spin_unlock_irqrestore(&t->mm->pt_lock, lockf);
+        return false;
+    }
+    if (!(pte & PG_COW)) { /* not COW: nothing to resolve here */
+        spin_unlock_irqrestore(&t->mm->pt_lock, lockf);
+        return true;
+    }
 
     u64 npa = pmm_alloc();
     if (!npa && mm_reclaim()) npa = pmm_alloc();
@@ -297,6 +314,7 @@ bool page_cow_break(struct task *t, u64 page)
         /* Same shortage, same answer as the other fixers: the hog pays, this
          * fault still fails and stays copy-on-write (kernel/mm/oom.c). */
         oom_kill_largest();
+        spin_unlock_irqrestore(&t->mm->pt_lock, lockf);
         return false;
     }
     /* Read through the high-half alias, never through `page`: that resolves
@@ -307,8 +325,14 @@ bool page_cow_break(struct task *t, u64 page)
     fresh = (fresh | PG_W) & ~PG_COW;                       /* ours to write now */
     if (vmm_user_pte_write(t->mm->pml4, page, fresh) < 0) {
         pmm_free(npa); /* PTE vanished under us: keep the old mapping as-is */
+        spin_unlock_irqrestore(&t->mm->pt_lock, lockf);
         return false;
     }
+    spin_unlock_irqrestore(&t->mm->pt_lock, lockf);
+    /* Siblings of this thread group (or the parent of a forked child) may
+     * still hold the OLD read-only translation; the frame it names is about
+     * to be freed, so the flush must land before the free, not after. */
+    tlb_shootdown_mm(t->mm, page, PAGE_SIZE);
     pmm_free(pte & PTE_PA_MASK); /* our reference to the shared frame */
     return true;
 }

@@ -30,7 +30,7 @@ extern "C" {
 
 /* ---- signals (kernel/sched/signal.c) ----
  * Signal numbers and the user-facing `struct lnxrm_sigaction` live in
- * <abi/lnxrm_abi.h> so that kernel and user space cannot drift apart.
+ * <uapi/lnxrm_abi.h> so that kernel and user space cannot drift apart.
  * types.h (included below) pulls that header in. */
 #define _NSIG LNXRM_NR_SIGNALS
 
@@ -94,7 +94,18 @@ struct mm_struct {
      * list for both; irqsave because the #PF demand pager walks the same
      * list from interrupt context. */
     spinlock_t lock;
+    /* Guards this mm's USER page tables against concurrent COW surgery:
+     * fork's write-protect walk and every page_cow_break() take it, so a
+     * page cannot be converted to COW while another CPU is breaking it
+     * (which would resurrect a frame that was already freed).  irqsave
+     * because the #PF fixer takes it.  Nesting: pt_lock -> pmm/kheap. */
+    spinlock_t pt_lock;
     u64 pml4;    /* CR3 physical root; 0 = parks on the kernel master table */
+    /* CPUs currently running this address space (bit = cpu_info.id).
+     * switch_to() clears/sets this CPU's bit around every CR3 change, so a
+     * TLB shootdown only IPIs the CPUs that can hold stale entries: a CPU
+     * that switched away wrote CR3, and that write already flushed them. */
+    volatile u64 active_cpus;
     /* The ranges this address space claimed with mmap(), sorted by
      * start (kernel/mm/vma.c).  NULL = none.  mmap only records here -- the pages
      * arrive on first touch through the #PF demand pager -- so the list is
@@ -110,6 +121,15 @@ struct mm_struct {
      * cred_mem_quota() derives it from the tier. */
     u64 mem_pages;
     u64 mem_peak;
+    /* Demand faults resolved for this address space, split the Linux way:
+     * a fault that needed the file's bytes is major, one served by a fresh
+     * anonymous frame (or the shared page cache) is minor.  /proc/<pid>/stat
+     * reports these; COW breakage is not counted here. */
+    u64 min_flt;
+    u64 maj_flt;
+    /* ASLR: the top of this process's anonymous-mmap window.  0 means the
+     * compile-time MMAP_TOP (a task that never went through exec). */
+    u64 mmap_top;
 };
 
 struct files_struct {
@@ -191,6 +211,7 @@ struct task {
      * generation makes such a lookup miss instead of impersonating. */
     u32 generation;
     u32 cpu_id; /* CPU running this task (-1 if none) */
+    u32 last_cpu; /* CPU it last ran on (0 for a fresh slot) */
     enum task_state state;
     char name[TASK_NAME_LEN];
     struct cred cred; /* privilege tier + uid (fork copies it) */
@@ -242,6 +263,21 @@ struct task {
     u64 sleep_until;
     int quantum;
 
+    /* /proc accounting.  `cmdline` is the argv block execve installed, NUL
+     * separated and ending in a second NUL (Linux's /proc/<pid>/cmdline
+     * shape); `cmdline_len` counts the bytes (0 = no image yet).  `exe` is
+     * the path the image was loaded from.  The tick counters are charged by
+     * the timer interrupt, `nvcsw` by switch_to(), and start_jiffies is the
+     * slot-claim time. */
+    char cmdline[128];
+    char exe[128];
+    u32 cmdline_len;
+    u32 pad0;
+    u64 start_jiffies;
+    u64 utime_ticks;
+    u64 stime_ticks;
+    u64 nvcsw;
+
     /* the parent link is (pid, generation), never a raw pointer.
      * A pointer into task_table dangles the instant the slot is recycled, and
      * a free-time sweep cannot repair a reference it was never told about --
@@ -251,11 +287,16 @@ struct task {
     u32 parent_gen;
     struct task *rq_next; /* runqueue link */
     int rq_cpu;           /* CPU whose runqueue holds this task; -1 = not queued */
+    /* Placement mask; 0 means "any online CPU".  No syscall sets it yet, but
+     * every placement path honours it so sched_setaffinity is a one-liner
+     * later. */
+    u64 cpus_allowed;
     struct task *con_next; /* console-waiter list link (isr.c) */
     /* input_wait parking link (input_event.c): the queue's wait list is a
      * push-front singly linked list threaded through this field.  Owned by
-     * evq_lock, not runq_lock: a waiter links/unlinks itself inside that
-     * lock, the producer evicts it there and wakes AFTER dropping it. */
+     * evq_lock, not the run queue locks: a waiter links/unlinks itself
+     * inside that lock, the producer evicts it there and wakes AFTER
+     * dropping it. */
     struct task *wait_next;
 
     /* signal support -- the per-thread half.  Dispositions live in the shared
@@ -264,6 +305,11 @@ struct task {
     u64 sig_blocked;    /* bitmask of blocked signals */
     u64 sig_saved_blocked; /* sig_blocked to restore on sigreturn */
     bool sig_in_handler;       /* a user handler frame is currently live */
+    /* Set while parked in an uninterruptible kernel wait (mutex).  Signal
+     * delivery still records the pending bit, but must not wake this task:
+     * a handoff may already name it the next lock owner, and resuming early
+     * would run it with the lock still held by nobody. */
+    bool no_signal_wake;
     struct intr_frame saved_tf; /* interrupted frame to restore via sigreturn */
     u64 sig_fault_rip;         /* RIP already given a fault handler once */
 };
@@ -285,7 +331,7 @@ struct task *task_find_by_pml4(u64 pml4);
 
 int sys_fork(void);
 /* clone(48): flags decide what the child shares with the caller (see
- * abi/lnxrm_abi.h's LNXRM_CLONE_*).  Returns the child's pid in the parent
+ * uapi/lnxrm_abi.h's LNXRM_CLONE_*).  Returns the child's pid in the parent
  * and 0 in the child; a CLONE_THREAD child is not waitable. */
 int sys_clone(u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tls);
 /* futex(49): futex(uaddr, op, val, timeout, uaddr2, val3).  WAIT, WAKE,
@@ -312,7 +358,7 @@ long sys_execve(const char *path, char *const argv[], char *const envp[]);
 void sys_exit(int code) __attribute__((noreturn));
 int sys_waitpid(int pid, int *status, int opts);
 long sys_nanosleep(u64 ns, struct lnxrm_timespec *urem);
-/* gettimeofday(46): wall clock into *tv (NULL allowed) and/or a
+/* gettimeofday(32): wall clock into *tv (NULL allowed) and/or a
  * timezone struct that always comes back zeroed (NULL allowed; both NULL
  * is EINVAL).  The clock itself lives in kernel/rtc.c. */
 long sys_gettimeofday(struct lnxrm_timeval *tv, struct lnxrm_timezone *tz);
@@ -350,6 +396,29 @@ int copy_user_str(char *kdst, u64 usrc, size_t max);
 void sched_init(void);
 void schedule(void);
 void sched_tick(void); /* PIT hook: quantum expiry */
+/* Per-CPU-queue balancing: sched_balance() pushes one task to an idle peer
+ * (tick), sched_pull_one() steals one from the busiest peer (idle loops). */
+void sched_balance(void);
+void sched_pull_one(void);
+
+/* Kernel statistics /proc publishes (kernel/sched/sched.c,
+ * arch/x86_64/isr.c).  All monotonic since boot. */
+extern u64 sched_ctxt;      /* context switches */
+extern u64 sched_forks;     /* tasks created */
+extern u64 irq_counts[256]; /* interrupts, indexed by IDT vector */
+/* Same events, split by the CPU that took them.  The global counter above
+ * stays as the cheap aggregate /proc/stat and /proc/interrupts print. */
+extern u64 irq_cpu_counts[MAX_CPUS][256];
+u64 irq_cpu_total(u32 vector);
+
+/* IOAPIC line routing/affinity (arch/x86_64/acpi/apic.c).  A mask is a
+ * bitmap of logical CPU ids; v1 routes each line to the LOWEST online CPU
+ * in it (the IOAPIC has one destination per line), and reports back that
+ * single bit.  mask 0 means "any online CPU". */
+#define NR_IRQ_LINES 24
+int irq_set_affinity(u32 irq, u64 mask); /* 0, or LNXRM_EINVAL */
+u64 irq_get_affinity(u32 irq);           /* effective single-bit mask, 0 = unrouted */
+bool irq_line_routed(u32 irq);
 void sched_maybe_preempt(struct intr_frame *f);
 struct task *task_iter(int *i);
 
@@ -375,7 +444,7 @@ void runqueue_add_local(struct task *t);
  * a NULL or not-parked task answers false and touches nothing, so best-
  * effort wakeups (producer code, test fakes) can call it without a dance
  * of their own.  Callers must not hold the producer queue's lock: this
- * takes runq_lock. */
+ * takes the target CPU's run queue lock. */
 bool sched_wake_task(struct task *t);
 void idle_loop(void) __attribute__((noreturn));
 struct task *task_alloc_slot(void);

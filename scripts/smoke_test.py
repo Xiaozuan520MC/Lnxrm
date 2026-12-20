@@ -245,7 +245,12 @@ BOOT_MARKERS = [
     ("CR0.WP + SMEP + SMAP on APs", br"\[cpu\] AP\d+ CR0\.WP=1 CR4\.SMEP=1 CR4\.SMAP=1"),
     ("2 cpus online", br"\[smp\] 2 CPUs online"),
     ("boot ready", br"\[boot\] ready in \d+ ms"),
-    ("shell prompt", SHELL_PROMPT),
+    # The shell prompt is deliberately NOT a boot marker.  init is spawned
+    # before SMP bring-up (so its /mod scan finds the dipc channels), which
+    # means it runs on another CPU while the BSP is still printing the last
+    # few lines: on a slow host the prompt legitimately lands *before*
+    # "boot ready" and an ordered marker would then never match.  Phase 5
+    # waits for it against the live stream instead.
 ]
 
 # The block cache reports what it measured. These are checked
@@ -309,7 +314,7 @@ def abi_define(name):
     after any header change (a renumbered signal, a larger SIGNO max, a new
     syscall number).  Reading the header keeps the next change from doing
     the same."""
-    path = os.path.join(ROOT, "include", "abi", "lnxrm_abi.h")
+    path = os.path.join(ROOT, "include", "uapi", "lnxrm_abi.h")
     with open(path, encoding="utf-8") as fh:
         m = re.search(r"^#define\s+LNXRM_%s\s+(\d+)\s*$" % name, fh.read(), re.M)
     if not m:
@@ -627,6 +632,35 @@ SYSTEST_TAGS = [
     ("clone join sleeps on CLEARTID", br"clone\.join\.futex=1\b"),
     ("futex.requeue moved a sleeper", br"futex\.requeue=1\b"),
     ("futex wake happened on the requeued word", br"futex\.requeue\.wake=1\b"),
+    # 50..72: the permission model.  Root builds a fixture tree, a child
+    # drops to uid/gid 1000, and each denied/allowed pair pins one rule.
+    # The whoami euid proves the set-user-ID bit was applied by exec.
+    ("perm umask turns a 0666 create into 0644", br"perm\.umask\.mode=420\b"),
+    ("perm chmod + stat round-trip", br"perm\.stat\.mode=384\b"),
+    ("perm fchmod is visible through stat", br"perm\.fchmod\.visible=1\b"),
+    ("perm child dropped to uid 1000", br"perm\.child\.euid=1000\b"),
+    ("perm child refused a 0600 file", br"perm\.child\.read600=-13\b"),
+    ("perm child reads a 0644 file", br"perm\.child\.read644=1\b"),
+    ("perm child refused write on 0644", br"perm\.child\.write644=-13\b"),
+    ("perm child refused chmod as non-owner", br"perm\.child\.chmod=-13\b"),
+    ("perm child refused unlink in 0755 dir", br"perm\.child\.unlink\.ro=-13\b"),
+    ("perm child unlinks in a 0777 dir", br"perm\.child\.unlink\.rw=0\b"),
+    ("perm sticky bit blocks a foreign entry", br"perm\.child\.sticky\.no=-13\b"),
+    ("perm sticky bit lets the owner through", br"perm\.child\.sticky\.own=0\b"),
+    ("perm child refused chdir into 0000", br"perm\.child\.chdir=-13\b"),
+    ("perm child create honors umask", br"perm\.child\.create\.mode=420\b"),
+    ("perm set-user-ID exec changes euid", br"whoami\.euid=1000\b"),
+    ("perm set-user-ID exec ran", br"perm\.suid\.exit=0\b"),
+    ("perm set-id reaches the thread group", br"perm\.thread\.euid=1000\b"),
+    ("perm set-id moves the group gid", br"perm\.thread\.egid=1000\b"),
+    ("perm thread test thread ran", br"perm\.thread\.set=1\b"),
+    ("perm thread test process reaped", br"perm\.thread\.exit=0\b"),
+    # ASLR black box: two execs of the same PIE must not land on the same
+    # (image bias, initial RSP, first mmap) triple.
+    ("aslr exec: two runs captured", br"aslr\.capture=1\b"),
+    ("aslr exec: addresses differ", br"aslr\.diff=[1-3]\b"),
+    ("sysfs ino: two stats succeed", br"sysfs\.ino\.ret=1\b"),
+    ("sysfs ino: stable across lookups", br"sysfs\.ino\.same=1\b"),
     ("systest.done = 1", br"systest\.done=1"),
 ]
 
@@ -967,6 +1001,14 @@ class Guest:
         time.sleep(0.1)
         return True
 
+    def seen(self, pattern):
+        """Has pattern appeared anywhere in the transcript?  Milestones that
+        user space prints (the shell prompt) can land either side of the last
+        boot marker, so the cursor says nothing about whether they happened --
+        only that they were not waited for."""
+        rx = re.compile(pattern.encode() if isinstance(pattern, str) else pattern)
+        return rx.search(bytes(self.buf)) is not None
+
     def wait(self, pattern, timeout=None):
         """Find pattern in output newer than self.cursor; advance past it."""
         rx = re.compile(pattern.encode() if isinstance(pattern, str) else pattern)
@@ -1083,6 +1125,18 @@ def phase_boot_and_shell(report, args, flavour=None):
               flush=True)
 
 def run_shell_steps(report, guest, args):
+    # The prompt can be printed before the boot markers above were matched
+    # (init runs on another CPU while the BSP finishes start_kernel()), so it
+    # may already sit behind the cursor -- and the shell prints it once, so
+    # waiting for a second one would hang.  Either way the shell must be in
+    # its read loop before the first command: bytes sent earlier are dropped
+    # by the 16550 path.
+    if not guest.seen(SHELL_PROMPT) and guest.wait(SHELL_PROMPT, args.timeout) is None:
+        report.add("shell: prompt appears", False,
+                   "no shell prompt within %ss" % args.timeout)
+        return
+    report.add("shell: prompt appears", True)
+
     def step(cmd, expect, label, timeout=None):
         start = guest.cursor
         if not guest.send(cmd):
@@ -1183,6 +1237,25 @@ def run_shell_steps(report, guest, args):
                    region.find(b"m2.alt.d1") > region.find(b"m2.alt.d2"),
                    "interposition or INIT/FINI_ARRAY order wrong")
     step("cat /README.md", re.escape(README_LINE), "cat /README.md")
+    # Builtin procfs/sysfs: the kernel's own view must be readable from ring
+    # 3, report live numbers, and accept the one writable sysctl.
+    step("ls /proc", br"meminfo", "ls /proc shows the builtin files")
+    step("cat /proc/meminfo", br"MemTotal:[ ]+[0-9]+ kB", "cat /proc/meminfo")
+    step("cat /proc/stat", br"ctxt [0-9]+", "cat /proc/stat")
+    step("cat /proc/uptime", br"[0-9]+\.[0-9][0-9] [0-9]+\.[0-9][0-9]",
+         "cat /proc/uptime")
+    step("cat /proc/1/status", br"Name:\tinit", "cat /proc/1/status")
+    step("cat /proc/1/stat", br"1 \(init\) S ", "cat /proc/1/stat")
+    step("cat /proc/1/cmdline", br"/bin/init", "cat /proc/1/cmdline")
+    step("cat /sys/block/sda/size", br"131072", "cat /sys/block/sda/size")
+    step("cat /sys/kernel/osrelease", br"0\.1\.0-lnxrm",
+         "cat /sys/kernel/osrelease")
+    step("cat /proc/sys/kernel/hostname", br"lnxrm",
+         "cat /proc/sys/kernel/hostname")
+    quiet("echo smokehost > /proc/sys/kernel/hostname")
+    step("cat /proc/sys/kernel/hostname", br"smokehost",
+         "hostname sysctl accepts a write")
+    quiet("echo lnxrm > /proc/sys/kernel/hostname")
     # /bin/ln from the shell.  The cleanup runs first because every
     # matrix flavour boots the same disk image -- the second flavour would
     # otherwise find the names the first one left and ln would answer EEXIST.
@@ -1235,6 +1308,53 @@ def run_shell_steps(report, guest, args):
                    b"ptest.cond.broadcast=1" in region, "broadcast left sleepers")
         report.add("ptest create/join churn", b"ptest.churn=6" in region,
                    "a create/join wave failed or a worker did not finish")
+        # Two threads munmap the same address space in lockstep: every round
+        # forces a cross-CPU shootdown, and the pattern read-back plus the
+        # ps size check catch both a stale translation and a leaked mapping.
+        report.add("ptest concurrent munmap (shared mm, TLB shootdown)",
+                   b"ptest.munmap=1" in region,
+                   "concurrent munmap failed, corrupted a page or leaked")
+
+    # Sleepable FS mutex slow path: four writers churn one directory while a
+    # reader scans it, so ext2's metadata mutex parks and hands off.
+    region = step("fsstress", br"fsstress\.done=1",
+                  "fsstress (sleepable FS mutex)")
+    if region is not None:
+        report.add("fsstress completed every round",
+                   b"fsstress.rounds=120" in region, "a writer stopped early")
+        report.add("fsstress data verified", b"fsstress.err=0" in region,
+                   "a write/read/unlink round failed")
+
+    # user drop: su starts a uid 1000 shell.  / stays root-owned, /tmp is the
+    # world-writable place.
+    if guest.send("su"):
+        m = guest.wait(br"user@lnxrm\$ ")
+        report.add("su starts an unprivileged shell", m is not None,
+                   "no user@ prompt")
+        if m is not None:
+            guest.send("whoami")
+            report.add("su shell runs as uid 1000",
+                       guest.wait(br"whoami\.euid=1000") is not None,
+                       "euid is not 1000")
+            guest.wait(br"user@lnxrm\$ ")
+            guest.send("touch /nope")
+            report.add("user cannot create in /",
+                       guest.wait(br"touch: cannot create '/nope'") is not None,
+                       "create in / was allowed")
+            guest.wait(br"user@lnxrm\$ ")
+            guest.send("cd /tmp")
+            guest.wait(br"user@lnxrm\$ ")
+            guest.send("fsstress")
+            report.add("fsstress works as an unprivileged user",
+                       guest.wait(br"fsstress\.done=1") is not None,
+                       "the user run did not finish")
+            guest.wait(br"user@lnxrm\$ ")
+            guest.send("exit")
+            report.add("su shell exits back to root",
+                       guest.wait(br"root@lnxrm\$ ") is not None,
+                       "no root prompt after exit")
+    else:
+        report.add("shell: send 'su'", False, "stdin closed")
 
     tail_bytes = bytes(guest.buf)[-4096:]
     report.add("console still alive at shutdown", b"[PANIC]" not in tail_bytes)
@@ -1570,6 +1690,11 @@ def matrix_flavours(report, args, iso_ok):
         # (PMM_WINDOW_TOP, 2 GiB), which is where the E820/window arithmetic
         # has to clamp instead of walking off the map.
         out.append(Flavour("mem%d" % mib, mib, args.smp, args.qemu_args))
+
+    # P0 scalability gate: the same functional suite on four CPUs.  TCG only
+    # proves correctness here; throughput numbers come from a KVM run.
+    if args.smp != 4:
+        out.append(Flavour("smp4", args.mem, 4, args.qemu_args))
 
     disk2 = os.path.join(SMOKE_DIR, "disk2.img")
     try:

@@ -42,9 +42,11 @@ OBJDIR    := $(BUILD)/obj$(KTEST)
 MODE_MARK := $(BUILD)/.mode-$(KTEST)
 
 WARN      := -Wall -Wextra -Wno-unused-parameter
-BASEFLAGS := -ffreestanding -fno-stack-protector -fno-omit-frame-pointer -fno-pic -fno-pie \
+BASEFLAGS := -ffreestanding -fno-omit-frame-pointer -fno-pic -fno-pie \
+             -fstack-protector-strong -mstack-protector-guard=global \
+             -fstack-clash-protection -ftrivial-auto-var-init=zero \
              -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mcmodel=kernel \
-             -Os -g $(WARN) -Iinclude -I. -Iarch/x86_64/include -Iktest/include -MMD -MP \
+             -Os -g $(WARN) -Iinclude -I. -Iarch -Iarch/x86_64/include -Iktest/include -MMD -MP \
              -ffunction-sections -fdata-sections $(KTEST_DEFS)
 KERNFLAGS := $(BASEFLAGS) -std=gnu11
 
@@ -136,10 +138,35 @@ $(MODE_MARK): | $(BUILD)
 	@rm -f $(BUILD)/.mode-*
 	@touch $@
 
-$(BUILD)/vmlinux.elf: $(KOBJ) $(ARCHDIR)/kernel.ld $(MODE_MARK)
+# KASLR relocation table (scripts/gen_relocs.py, .krelocs last in the image).
+# It is generated from a first link that carries an empty placeholder, then
+# linked in for real: the table goes after every relocation site, so growing
+# it cannot move one and the two links agree (scripts/gen_relocs.py check).
+$(BUILD)/krelocs_stub.S: | $(BUILD)
+	@printf 'section .krelocs\n\talign 8\n\ttimes 16 db 0\n' > $@
+
+$(BUILD)/krelocs_stub.o: $(BUILD)/krelocs_stub.S | $(OBJDIR)
+	@$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/krelocs.S: $(BUILD)/krelocs.bin | $(BUILD)
+	@printf 'section .krelocs\n\talign 8\n\tincbin "%s"\n' $< > $@
+
+$(BUILD)/krelocs.o: $(BUILD)/krelocs.S | $(OBJDIR)
+	@$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/vmlinux.stage1.elf: $(KOBJ) $(ARCHDIR)/kernel.ld $(BUILD)/krelocs_stub.o $(MODE_MARK)
 	@printf "  LD      $(SHORT)\n"
-	@$(LD) -T $(ARCHDIR)/kernel.ld --gc-sections -o $@ $(KOBJ) \
-	      -Map $(BUILD)/vmlinux.map
+	@$(LD) -T $(ARCHDIR)/kernel.ld --gc-sections --emit-relocs -o $@ $(KOBJ) \
+	      $(BUILD)/krelocs_stub.o
+
+$(BUILD)/krelocs.bin: $(BUILD)/vmlinux.stage1.elf scripts/gen_relocs.py
+	@$(PYTHON3) scripts/gen_relocs.py $< $@
+
+$(BUILD)/vmlinux.elf: $(KOBJ) $(ARCHDIR)/kernel.ld $(BUILD)/krelocs.o $(MODE_MARK)
+	@printf "  LD      $(SHORT)\n"
+	@$(LD) -T $(ARCHDIR)/kernel.ld --gc-sections --emit-relocs -o $@ $(KOBJ) \
+	      $(BUILD)/krelocs.o -Map $(BUILD)/vmlinux.map
+	@$(PYTHON3) scripts/gen_relocs.py check $@ $(BUILD)/krelocs.bin
 
 $(BUILD)/vmlinux.bin: $(BUILD)/vmlinux.elf
 	@$(OBJCOPY) -O binary $< $@
@@ -147,7 +174,8 @@ $(BUILD)/vmlinux.bin: $(BUILD)/vmlinux.elf
 $(BUILD)/inflate.o: kernel/lib/inflate.c | $(OBJDIR)
 	@mkdir -p $(dir $@)
 	@printf "  CC      $(SHORT)\n"
-	@$(CC) $(KERNFLAGS) -D__LNXRM_KERNEL__ -MMD -MP -c -o $@ $<
+	@$(CC) $(KERNFLAGS) -fno-stack-protector -fno-stack-clash-protection \
+	      -ftrivial-auto-var-init=uninitialized -D__LNXRM_KERNEL__ -MMD -MP -c -o $@ $<
 
 $(BUILD)/inflate.elf: $(BUILD)/inflate.o $(ARCHDIR)/inflate.ld | $(OBJDIR)
 	@printf "  LD      $(SHORT)\n"

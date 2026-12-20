@@ -20,7 +20,7 @@
  * IRQ1 hands each raw byte to exactly one decoder: the ring3 module while
  * an owner exists (ps2_irq_pump -> dipc_push), the kernel otherwise
  * (kbd_process_sc).  The module runs the SAME lnxrm_kbd_decode_ex() from
- * include/abi/ps2-keyboard.h and sends one 4-byte lnxrm_kbd_report per
+ * include/uapi/ps2-keyboard.h and sends one 4-byte lnxrm_kbd_report per
  * produced key back through kbd_sink, which lands it where kbd_process_sc
  * would: console inbuf, KEY event, KEYCODE event.  A boot with the module,
  * a boot without it and sys_kbd_inject 35 therefore look identical.
@@ -34,7 +34,7 @@
 #include <sys/dipc.h>
 #include <sys/ps2.h>
 #include <console.h> /* kprintf */
-#include <abi/ps2-keyboard.h>
+#include <uapi/ps2-keyboard.h>
 
 static struct lnxrm_kbd_state kbd_state;
 

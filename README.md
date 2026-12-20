@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/image/bitcat.svg" width="160" alt="bitcat 吉祥物" style="border-radius: 50%; background-color: white; padding: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.3);" />
+  <img src="docs/IMAGE/BITCAT.SVG" width="160" alt="bitcat 吉祥物" style="border-radius: 50%; background-color: white; padding: 15px; box-shadow: 0 4px 15px rgba(0,0,0,0.3);" />
 </p>
 
 [![Build](https://img.shields.io/badge/build-passing-brightgreen.svg)](#) [![Language](https://img.shields.io/badge/language-C%20%7C%20Assembly-blue.svg)](#) [![Arch](https://img.shields.io/badge/arch-x86__64-orange.svg)](#) [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
@@ -13,13 +13,13 @@
 |------|------|
 | `工具链` | clang、nasm、lld、llvm、python3、qemu-system-x86_64 |
 | `镜像` | grub-mkrescue + grub-pc-bin |
-| `磁盘` | e2fsprogs（mke2fs / debugfs） |
+| `磁盘` | e2fsprogs |
 
 ## 产物
 
 | 文件 | 说明 |
 |------|------|
-| `build/bzImage` | 内核镜像（setup + 解压 stub + gzip 内核） |
+| `build/bzImage` | 内核镜像 |
 | `build/disk.img` | ext2 系统盘 |
 | `build/lnxrm.iso` | GRUB ISO |
 

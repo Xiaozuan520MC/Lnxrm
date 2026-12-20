@@ -289,6 +289,9 @@ static struct file *dipc_file_new(struct dipc *d)
     vn->ino = 0;
     vn->dev = 0;
     vn->ro = false;
+    vn->uid = 0;
+    vn->gid = 0;
+    vn->mode = LNXRM_S_IFREG | 0666;
 
     memset(f, 0, sizeof(*f));
     f->ops = &dipc_fops;

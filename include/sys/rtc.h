@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-/* The wall clock behind gettimeofday(46): CMOS RTC reading first, TSC
+/* The wall clock behind gettimeofday(32): CMOS RTC reading first, TSC
  * advancement after that.  Everything here reports UTC -- this kernel has
  * no time zone database and no DST rule, and the CMOS on QEMU and on real
  * PC hardware is set to UTC by default. */

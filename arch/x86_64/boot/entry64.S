@@ -631,7 +631,7 @@ sysret_ok:
                                  ; and a bare `sysret` would be 0f 07 = return
                                  ; to *compatibility* mode -- i.e. wrong CS.L.
 
-; IPI vectors 0xF0..0xF2 — must push the real vector number, not 19.
+; IPI vectors 0xF0..0xF3 — must push the real vector number, not 19.
 ; (if the IDT aliased 49..255 onto isr19, a reschedule IPI would be
 ; delivered as #XM and panic the idle CPU.)
 global isr240
@@ -664,6 +664,19 @@ global isr242
 isr242:                                 ; 0xF2 stop
     push QWORD 0
     push QWORD 242
+    PUSHALL
+    SWAPGS_IN
+    mov rdi, rsp
+    cld
+    call isr_common
+    SWAPGS_OUT
+    POPALL
+    add rsp, 16
+    iretq
+global isr243
+isr243:                                 ; 0xF3 TLB shootdown
+    push QWORD 0
+    push QWORD 243
     PUSHALL
     SWAPGS_IN
     mov rdi, rsp

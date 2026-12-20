@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-/* pipe(47): a unidirectional byte stream between two descriptors.
+/* pipe(33): a unidirectional byte stream between two descriptors.
  *
  * One struct pipe owns the bytes; both ends reach it through file->drv and
  * are separate struct files, so dup2/fork share a FILE (refcnt) and the
@@ -26,9 +26,9 @@
  * the condition false, or the wake is lost.  A task parks in exactly one
  * place, so the two lists never share a node.
  *
- * Wake rules: detach under the pipe lock and wake OUTSIDE it (runq_lock is
- * never nested inside a queue lock), and wake EVERY waiter of the affected
- * direction -- waking one can leave data sitting with sleepers.
+ * Wake rules: detach under the pipe lock and wake OUTSIDE it (a run queue
+ * lock is never nested inside a queue lock), and wake EVERY waiter of the
+ * affected direction -- waking one can leave data sitting with sleepers.
  *
  * ktest paths never park: the LAPIC timer starts only after the late stage,
  * so a blocking case would hang the boot. */

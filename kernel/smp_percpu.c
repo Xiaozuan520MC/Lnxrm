@@ -111,6 +111,12 @@ static spinlock_t smp_lock = SPINLOCK_INIT;
 static u32 s_online_count = 1; /* BSP is always online */
 static u32 s_next_cpu_id = 1;
 
+u32 smp_online_count(void)
+{ return s_online_count; }
+
+struct cpu_info *cpu_info_at(u32 id)
+{ return id < MAX_CPUS ? &cpu_table[id] : NULL; }
+
 /* ---- Trampoline shared data ----
  * The block arch/x86_64/boot/trampoline.S reads at physical 0x9000 -- layout
  * documented with struct trampoline_data in sys/smp.h, must match the
@@ -280,6 +286,7 @@ void smp_init(void)
     /* Register IPI handlers */
     ipi_handler_install(IPI_VECTOR_RESCHEDULE, reschedule_ipi_handler);
     ipi_handler_install(IPI_VECTOR_STOP, stop_ipi_handler);
+    ipi_handler_install(IPI_VECTOR_TLB, tlb_ipi_handler);
 
     klogf(LOG_DEBUG, "[smp] BSP online, APIC ID=%u\n", apic_get_id());
 
@@ -416,9 +423,11 @@ void ap_main(u32 ap_id)
 
     klogf(LOG_DEBUG, "[smp] AP%u online (APIC ID=%u)\n", ap_id, c->apic_id);
 
-    /* Same idle protocol as the BSP: schedule first (picks up any task
-     * already queued for us), then sti;hlt until the next IPI/tick. */
+    /* Same idle protocol as the BSP: pull work from a busy peer, then
+     * schedule (picks up anything already queued for us), then sti;hlt
+     * until the next IPI/tick. */
     for (;;) {
+        sched_pull_one();
         schedule();
         __asm__ volatile("sti; hlt");
     }

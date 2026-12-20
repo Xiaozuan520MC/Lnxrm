@@ -46,6 +46,18 @@ struct dev *dev_register(const char *name, const struct dev_ops *ops, void *priv
     return d;
 }
 
+/* Cursor over the registered devices (/proc/devices).  Start at 0; answers
+ * 1 while a name was produced and 0 at the end.  An empty slot was never
+ * possible -- dev_register appends contiguously. */
+int devfs_iter(int *idx, const char **name, u64 *ino)
+{
+    if (!idx || *idx < 0 || *idx >= dev_count) return 0;
+    if (name) *name = devs[*idx].name;
+    if (ino) *ino = devs[*idx].ino;
+    (*idx)++;
+    return 1;
+}
+
 /* `path` is relative to the mount root, so /dev is "" and
  * /dev/console is "console". */
 static int devfs_lookup(void *mnt, const char *path, struct vnode *vn)
@@ -63,6 +75,9 @@ static int devfs_lookup(void *mnt, const char *path, struct vnode *vn)
         vn->ops = &devfs_ops;
         vn->ino = 0;
         vn->ro = false;
+        vn->uid = 0;
+        vn->gid = 0;
+        vn->mode = LNXRM_S_IFDIR | 0755;
         vn->nlink = 1;
         return 0;
     }
@@ -73,6 +88,11 @@ static int devfs_lookup(void *mnt, const char *path, struct vnode *vn)
         vn->ops = &devfs_ops;
         vn->ino = devs[i].ino;
         vn->ro = false;
+        /* Synthesised nodes carry no owner and are open to everyone;
+         * the capability their open hook checks is a separate gate. */
+        vn->uid = 0;
+        vn->gid = 0;
+        vn->mode = LNXRM_S_IFCHR | 0666;
         vn->nlink = 1;
         return 0;
     }
@@ -102,4 +122,5 @@ static int devfs_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_ou
 struct fs_ops devfs_ops = {
     .lookup = devfs_lookup,
     .getdent = devfs_getdent,
+    .name = "devfs",
 };

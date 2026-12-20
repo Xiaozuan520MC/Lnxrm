@@ -195,6 +195,21 @@ u32 kbd_pending(void)
 }
 
 /* ---- central dispatch ---- */
+/* Per-vector interrupt counts (/proc/interrupts, /proc/stat intr line).
+ * Bumped with one locked add per entry, which is also what makes the count
+ * correct when two CPUs take the same vector concurrently. */
+u64 irq_counts[256];
+u64 irq_cpu_counts[MAX_CPUS][256];
+
+u64 irq_cpu_total(u32 vector)
+{
+    u64 n = 0;
+    if (vector >= 256) return 0;
+    for (u32 c = 0; c < MAX_CPUS; c++)
+        n += __atomic_load_n(&irq_cpu_counts[c][vector], __ATOMIC_RELAXED);
+    return n;
+}
+
 static const char *exc_names[32] = {
     "#DE", "#DB", "NMI", "#BP", "#OF", "#BR", "#UD", "#NM", "#DF", "?9",  "#TS",
     "#NP", "#SS", "#GP", "#PF", "?15", "#MF", "#AC", "#MC", "#XM", "#VE", "?21",
@@ -203,10 +218,10 @@ static const char *exc_names[32] = {
 
 extern void ipi_dispatch(u32 vector);
 
-/* ---- IPI vectors (0xF0..0xF2) ---- */
+/* ---- IPI vectors (0xF0..0xF3) ---- */
 static bool handle_ipi(struct intr_frame *f)
 {
-    if (f->intno < 0xF0 || f->intno > 0xF2) return false;
+    if (f->intno < 0xF0 || f->intno > 0xF3) return false;
     ipi_dispatch((u32)f->intno);
     apic_eoi();
     /* Reschedule IPI (runqueue_add on this CPU) must preempt a
@@ -520,6 +535,14 @@ static void irq_path(struct intr_frame *f)
 
 void isr_common(struct intr_frame *f)
 {
+    if (f->intno < 256) {
+        __atomic_fetch_add(&irq_counts[f->intno], 1, __ATOMIC_RELAXED);
+        struct cpu_info *ci = this_cpu_data();
+        if (ci && ci->id < MAX_CPUS)
+            __atomic_fetch_add(&irq_cpu_counts[ci->id][f->intno], 1,
+                               __ATOMIC_RELAXED);
+    }
+
     /* Ring-0 entry: drop EFLAGS.AC unconditionally (when SMAP exists).
      * Userspace owns AC and may have set it with POPF; entering the kernel
      * with AC=1 would let the very next user-page access bypass SMAP.
@@ -541,6 +564,20 @@ void isr_common(struct intr_frame *f)
              * silent -- iretq simply retries the instruction, now that
              * the page exists. */
             if ((f->cs & 3) == 3 && page_fault_try_fix(f, cr2)) return;
+            /* A ring-0 store through copy_to_user() can meet a page that a
+             * sibling thread re-COW'd (fork write-protects every writable
+             * page) AFTER user_ptr_writable() cleared it.  That store is a
+             * legitimate write to this task's own memory, so break the COW
+             * and retry instead of dying -- the same fix the ring-3 path
+             * makes.  Only a present, read-only, supervisor WRITE inside
+             * user space qualifies; anything else is still a kernel bug. */
+            if ((f->cs & 3) != 3 && (f->err & 3) == 3 && current &&
+                vmm_is_user_range(cr2, cr2 + 1)) {
+                u64 pg = cr2 & ~4095ULL;
+                if (page_cow_break(current, pg) &&
+                    vmm_writable_in(current->mm->pml4, pg))
+                    return;
+            }
         }
         exception_report(f, cr2);
         if (fault_to_signal(f)) return; /* -> POPALL; iretq into handler */

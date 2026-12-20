@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-/* pipe(47): data structure + wait queue.  See include/sys/pipe.h for
+/* pipe(33): data structure + wait queue.  See include/sys/pipe.h for
  * the shape, the wake discipline and why task->wait_next is safe to share
  * with input_event's list.  Everything here is one lock wide: `p->lock`
  * covers the ring, the two end counters and both queues, so "the condition
@@ -59,8 +59,8 @@ struct task *pipe_wq_detach(struct pipe_wq *q)
 }
 
 /* Wake a detached chain.  The pipe lock must be OFF: sched_wake_task()
- * takes runq_lock, and nesting it under a queue lock is the ordering this
- * kernel refuses everywhere else (input_event's evq_wake, isr.c's
+ * takes a run queue lock, and nesting it under a queue lock is the ordering
+ * this kernel refuses everywhere else (input_event's evq_wake, isr.c's
  * input_push).  A node that a signal already woke answers false from
  * sched_wake_task() and is simply skipped -- the chain is still unlinked
  * correctly either way. */

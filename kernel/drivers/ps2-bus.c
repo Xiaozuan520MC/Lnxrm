@@ -27,9 +27,9 @@
 #include <cpu.h>
 #include <sys/dipc.h>
 #include <sys/klog.h>
-#include <abi/lnxrm_abi.h>
-#include <abi/ps2-keyboard.h>
-#include <abi/ps2-mouse.h>
+#include <uapi/lnxrm_abi.h>
+#include <uapi/ps2-keyboard.h>
+#include <uapi/ps2-mouse.h>
 #include <io.h>
 
 #define PS2_DATA    0x60

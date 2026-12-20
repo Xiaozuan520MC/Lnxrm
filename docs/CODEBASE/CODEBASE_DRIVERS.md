@@ -1,6 +1,6 @@
 # §7 驱动：控制台、PS/2、AHCI 与帧缓冲
 
-> 本文回答：字符输出怎么走、键鼠为什么一半在 ring0 一半在 `.km`、磁盘请求怎么发、帧缓冲怎么呈现。端口号/超时/环大小见 `kernel/drivers/` 与 `include/abi/`，这里不抄。
+> 本文回答：字符输出怎么走、键鼠为什么一半在 ring0 一半在 `.km`、磁盘请求怎么发、帧缓冲怎么呈现。端口号/超时/环大小见 `kernel/drivers/` 与 `include/uapi/`，这里不抄。
 
 ## 7.1 代码地图
 
@@ -13,8 +13,12 @@
 | `kernel/drivers/ps2-bus.c` | i8042 总线代理、claim/释放、IRQ 路由 | `ps2_irq_pump`、`ps2_take_byte_locked`、`ps2_init_role` |
 | `kernel/drivers/ps2-keyboard.c` | 键盘解码与内核 fallback | `kbd_process_sc`、`kbd_decode_init`、`kbd_sink` |
 | `kernel/drivers/ps2-mouse.c` | 鼠标重组与 fallback | `ms_feed_byte`、`mouse_decode_init`、`mouse_sink` |
-| `kernel/drivers/ahci.c` | AHCI 控制器、端口、块设备 | `ahci_init`、`ahciBlkRead/Write`、`ahciIsr` |
-| `kernel/drivers/framebuffer.c` | 帧缓冲、双缓冲、归属 | `fb_init`、`fb_flip`、`fb_store_px`、`fb_disown` |
+| `kernel/drivers/ahci/ahci.c` | AHCI 控制器、端口分配/探测/发布 | `ahci_init`、`ahciPortBringup`、`ahciPortPublish` |
+| `kernel/drivers/ahci/ahci_cmd.c` | FIS/命令提交、DMA、端口探测步骤、blkdev 读写 | `issueCmd`、`ahciProbePort`、`ahciBlkRead/Write` |
+| `kernel/drivers/ahci/ahci_irq.c` | 完成中断与 IOAPIC 路由 | `ahciIsr`、`ahciRouteIrq` |
+| `kernel/drivers/framebuffer/framebuffer.c` | 帧缓冲、双缓冲、呈现时钟、归属 | `fb_init`、`fb_flip`、`fb_store_px`、`fb_disown` |
+| `kernel/drivers/framebuffer/fb_console.c` | 文本控制台：ANSI、滚动、光标 | `fb_console_init/putc`、`fb_console_get` |
+| `kernel/drivers/framebuffer/fb_ioctl.c` | `/dev/fb0` 的绘制门与 `FBIO_*` 请求 | `fb_dev_ioctl`、`fb_dev_mmap` |
 | `kernel/drivers/input_event.c` | 统一输入队列 | `input_push*`、`input_pop`、`input_event_wait` |
 | `kernel/drivers/pci.c` | PCI 配置空间扫描 | `pci_scan` |
 
@@ -39,7 +43,7 @@
 
 ## 7.4 键盘与鼠标
 
-- 解码器是**单源**：状态机与表在 `include/abi/ps2-keyboard.h`/`ps2-mouse.h`，内核与 `.km` 各持自己的状态结构（模块的 shift/caps 不能反手清内核的位）。
+- 解码器是**单源**：状态机与表在 `include/uapi/ps2-keyboard.h`/`ps2-mouse.h`，内核与 `.km` 各持自己的状态结构（模块的 shift/caps 不能反手清内核的位）。
 - 键盘：扫描码 → ASCII + `KEYCODE` 事件（Linux 键号、0/1/2 释放/按下/连发、完整修饰位）；E1 Pause 前缀吞掉后两字节。
 - 鼠标：3/4 字节包由 `lnxrm_mouse_decode` 重组；`dy = -dy` 是坐标系转换；`ms_feed_byte` 与模块解码逐字节等价。
 - 统一队列：`KEY/REL/BTN/WHEEL/KEYCODE` 合成一条流，`input_info` 的计数按类型分列；`input_wait` 支持超时/EINTR。

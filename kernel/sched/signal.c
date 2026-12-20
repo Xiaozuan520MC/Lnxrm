@@ -23,6 +23,8 @@
  *   anything else              -> user handler address
  */
 #include <sys/sched.h>
+#include <sys/cred.h>
+#include <sys/protect.h>
 #include <cpu.h>
 #include <console.h>
 #include <mm/mm.h>
@@ -66,7 +68,8 @@ void send_signal(struct task *t, int sig){
          * on its own, so the SIGKILL just set would never be delivered: an
          * OOM victim that cannot die is no victim at all (kernel/mm/oom.c), and its
          * frames would stay held by a task nobody will ever run again. */
-        if (t->state == T_SLEEPING || t->state == T_STOPPED) {
+        if ((t->state == T_SLEEPING || t->state == T_STOPPED) &&
+            !t->no_signal_wake) {
             t->state = T_RUNNABLE;
             runqueue_add(t);
         }
@@ -75,7 +78,7 @@ void send_signal(struct task *t, int sig){
 
     if (sig == SIGSTOP) {
         t->signal_pending |= (1ULL << SIGSTOP);
-        if (t->state == T_SLEEPING) {
+        if (t->state == T_SLEEPING && !t->no_signal_wake) {
             t->state = T_RUNNABLE;
             runqueue_add(t);
         }
@@ -87,7 +90,8 @@ void send_signal(struct task *t, int sig){
      * below would not catch it). */
     if (sig == SIGCONT) {
         t->signal_pending |= (1ULL << SIGCONT);
-        if (t->state == T_STOPPED || t->state == T_SLEEPING) {
+        if ((t->state == T_STOPPED || t->state == T_SLEEPING) &&
+            !t->no_signal_wake) {
             t->state = T_RUNNABLE;
             runqueue_add(t);
         }
@@ -98,7 +102,7 @@ void send_signal(struct task *t, int sig){
     t->signal_pending |= (1ULL << sig);
 
     /* if task is sleeping, wake it up to deliver the signal */
-    if (t->state == T_SLEEPING) {
+    if (t->state == T_SLEEPING && !t->no_signal_wake) {
         t->state = T_RUNNABLE;
         runqueue_add(t);
     }
@@ -378,3 +382,86 @@ long sys_sigreturn(void)
     t->sig_blocked = t->sig_saved_blocked;
     return rax;
 }
+
+/* ---- kill(pid, sig) ---- */
+/* may `current` signal `t`? Two gates, in order:
+ *  1. kxld protection: pid 1 and kxld tasks are untouchable -- EACCES
+ *     for everyone, root included;
+ *  2. the regular gate: same uid, or CAP_KILL.
+ * A broadcast (pid == -1) never reaches this function: sys_kill refuses
+ * it up front unless the caller holds CAP_KILL. */
+static long kill_allowed(const struct task *t)
+{
+    if (kxld_protect_kill(t)) {
+        /* a denial receipt, like the CR0.WP / SMEP / SMAP ones: without
+         * it "kill 1 did nothing" is indistinguishable from "kill is
+         * broken". */
+        kprintf("[kxld] denied kill: pid %u -> pid %u\n",
+                (unsigned)current->pid, (unsigned)t->pid);
+        return LNXRM_EACCES;
+    }
+    if (cred_same_uid(&t->cred, &current->cred)) return 0;
+    if (cred_capable(&current->cred, CAP_KILL)) return 0;
+    kprintf("[kill] denied: pid %u (uid %u) -> pid %u (uid %u)\n",
+            (unsigned)current->pid, (unsigned)current->cred.uid,
+            (unsigned)t->pid, (unsigned)t->cred.uid);
+    return LNXRM_EACCES;
+}
+
+static long sys_kill(int pid, int sig)
+{
+    if (sig < 0 || sig >= _NSIG) return LNXRM_EINVAL;
+
+    /* `kill(-1,...)` is a broadcast, so it is a CAP_KILL
+     * operation in its own right.  Without this a plain user's broadcast
+     * is either a silent no-op (every target refused) or a way to
+     * enumerate who else it may signal; the sig==0 probe asks the same
+     * permission question and gets the same answer. */
+    long broadcast = 0;
+    if (pid == -1 && !cred_capable(&current->cred, CAP_KILL)) {
+        kprintf("[cap] denied kill(-1): pid %u (uid %u) lacks CAP_KILL\n",
+                (unsigned)current->pid, (unsigned)current->cred.uid);
+        broadcast = LNXRM_EACCES;
+    }
+
+    /* kill(pid, 0) is the POSIX existence/permission probe: it never
+     * delivers anything, so it must not fall through to send_signal()
+     * (which silently drops sig == 0 and would report a fake success). */
+    if (sig == 0) {
+        if (pid > 0) {
+            struct task *t = find_task(pid);
+            if (!t) return LNXRM_ESRCH;
+            return kill_allowed(t); /* probe checks permission too */
+        }
+        if (pid == -1) return broadcast; /* broadcast probe gated too */
+        return LNXRM_EINVAL;
+    }
+
+    if (pid > 0) {
+        /* send to specific process */
+        struct task *t = find_task(pid);
+        if (!t) return LNXRM_ESRCH; /* ESRCH */
+        long err = kill_allowed(t);
+        if (err) return err;
+        /* A pid names a THREAD GROUP: the signal goes to whichever
+         * thread of it can take it, not necessarily the leader -- and
+         * SIGKILL takes the whole group. */
+        send_signal_group(t, sig);
+        return 0;
+    } else if (pid == -1) {
+        if (broadcast) return broadcast; /* no CAP_KILL, no broadcast */
+        /* send to all processes we may signal: idles and half-built
+         * forks drop out on pid==0, kxld/init targets on kill_allowed */
+        int i = 0;
+        for (struct task *t = task_iter(&i); t; t = task_iter(&i)) {
+            if (t->pid == 0) continue;
+            if (kill_allowed(t)) continue;
+            send_signal(t, sig);
+        }
+        return 0;
+    }
+    return LNXRM_EINVAL;
+}
+
+long h_kill(struct intr_frame *f, u64 a3)
+{ return sys_kill((int)f->rdi, (int)f->rsi); }

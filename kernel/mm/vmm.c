@@ -30,6 +30,7 @@
 #include <console.h>
 #include <framebuffer.h>
 #include <cpu.h>
+#include <sys/sched.h> /* current: dup_user_aspace's live-parent check */
 
 #define PD_M   0x52000UL /* identity 0..1 GiB, 2 MiB pages (entry64.S PDPT_M[0]) */
 #define PD_HI  0x54000UL /* keep in sync with entry64.S */
@@ -61,6 +62,18 @@ void kheap_place(u64 *region_top, u64 size)
 
 static inline u64 *ptable_ptr(u64 pa)
 { return (u64 *)PHYS_TO_VIRT(pa); }
+
+/* A single-entry invalidate is only meaningful for the address space this
+ * CPU is actually running: the CPU cannot cache a translation of another
+ * root.  Callers that modify an address space which may be live on another
+ * CPU must follow with tlb_shootdown_mm(). */
+static void flush_current_as(u64 root, u64 va)
+{
+    u64 cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    if (cr3 != root) return;
+    __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+}
 
 static u64 ensure_table(u64 *parent, u64 idx, u64 extra_flags)
 {
@@ -109,15 +122,16 @@ int vmm_map_user(u64 root, u64 va, u64 pa, bool writable, bool user, bool exec)
      * eagerly maps every page in the growth range, so the brk-OOM self-test
      * draining the whole ~238 MiB buddy prints ~60 000 of these lines, and at
      * serial-console speed that alone blows the smoke timeout (and floods any
-     * real serial line).  invlpg below stays unconditional -- a freshly
-     * written PTE may otherwise still be served as the stale not-present
-     * entry the CPU cached before the mapping existed. */
+     * real serial line).  The flush below is unconditional for the CURRENT
+     * address space -- a freshly written PTE may otherwise still be served as
+     * the stale not-present entry the CPU cached before the mapping existed;
+     * a foreign root is left to tlb_shootdown_mm() at the mm layer. */
 #ifdef VMM_TRACE_PTE
     kprintf("[pte] map root=%#lx va=%#lx -> %#lx\n",
             (unsigned long)root, (unsigned long)va,
             (unsigned long)pt[i1]);
 #endif
-    __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+    flush_current_as(root, va);
     return 0;
 }
 
@@ -183,11 +197,11 @@ int vmm_user_pte_write(u64 root, u64 va, u64 pte)
     int r = walk(root, va, &slot, &big_buf);
     if (r < 0 || r == 1 || !(*slot & PG_P)) return LNXRM_EFAIL;
     *slot = pte;
-    /* Same unconditional flush vmm_map_user does: the CPU may be holding
-     * the old permission (PG_W) or the old frame in its TLB, and this is
-     * precisely the update -- fork's COW conversion, the COW fault fixer --
-     * whose whole point is that the NEXT access sees the new one. */
-    __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+    /* Same flush rule as vmm_map_user: the CPU may be holding the old
+     * permission (PG_W) or frame, and this is precisely the update -- fork's
+     * COW conversion, the COW fault fixer -- whose whole point is that the
+     * NEXT access sees the new one.  Only the live root can cache it. */
+    flush_current_as(root, va);
     return 0;
 }
 
@@ -215,7 +229,7 @@ u64 vmm_unmap_user(u64 root, u64 va)
     kprintf("[pte] unmap root=%#lx va=%#lx old=%#lx\n",
             (unsigned long)root, (unsigned long)va, (unsigned long)old);
 #endif
-    __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+    flush_current_as(root, va);
     return pa;
 }
 
@@ -497,11 +511,13 @@ void vmm_init(void)
             if (fb_hi && pa < fb_hi && pa + 0x200000UL > fb_lo)
                 continue; /* LFB page range */
         }
-        pd[idx] = pa | PG_P | PG_W | PG_PS;
+        pd[idx] = pa | PG_P | PG_W | PG_PS | PG_NX;
     }
 
-    /* kernel heap window (KHEAP_VMA -> PD_HI[256..271], 2 MiB pages) */
-    for (int i = 0; i < 16; i++) pdhi[256 + i] = (heap_phys + i * 0x200000UL) | PG_P | PG_W | PG_PS;
+    /* kernel heap window (KHEAP_VMA -> PD_HI[256..271], 2 MiB pages).
+     * Data only: NX keeps a heap pointer from ever being a code pointer. */
+    for (int i = 0; i < 16; i++)
+        pdhi[256 + i] = (heap_phys + i * 0x200000UL) | PG_P | PG_W | PG_PS | PG_NX;
 
     load_cr3(pml4_phys);
     kprintf("[vmm] CR3=0x%lx, RAM aliased up to 0x%lx\n", pml4_phys, hi);
@@ -627,6 +643,18 @@ int dup_user_aspace(u64 src, u64 dst)
     u64 *s4 = ptable_ptr(src);
     if (!(s4[USER_SLOT] & PG_P)) return 0; /* nothing mapped yet */
 
+    /* The source may be a LIVE address space (fork dups the running mm):
+     * each PTE's conversion to COW must be atomic against another thread of
+     * the same process breaking COW on that page (otherwise both can take
+     * a reference to a frame one of them has already freed).  The lock is
+     * taken per leaf, not across the walk: the page-table allocations in
+     * between have nothing to do with the parent's entries, and holding it
+     * across them would keep this CPU's interrupts off for the whole copy.
+     * ktest-built tables are nobody's live mm and skip the lock. */
+    struct mm_struct *srcm = NULL;
+    if (current && current->mm && current->mm->pml4 == src)
+        srcm = current->mm;
+
     u64 *d4 = ptable_ptr(dst);
     u64 d3_pa = pmm_alloc(), s3 = s4[USER_SLOT] & ~0xfffUL;
     if (!d3_pa) return LNXRM_EFAIL;
@@ -651,11 +679,23 @@ int dup_user_aspace(u64 src, u64 dst)
             u64 *spt = ptable_ptr(spd[i2] & ~0xfff), *dpt = ptable_ptr(d1_pa);
 
             for (int i1 = 0; i1 < 512; i1++) {
-                if (!(spt[i1] & PG_P)) continue;
+                u64 ptf = 0;
+                bool locked = false;
+                if (srcm) {
+                    spin_lock_irqsave(&srcm->pt_lock, &ptf);
+                    locked = true;
+                }
+                if (!(spt[i1] & PG_P)) {
+                    if (locked) spin_unlock_irqrestore(&srcm->pt_lock, ptf);
+                    continue;
+                }
                 u64 va = slot | ((u64)i3 << 30) | ((u64)i2 << 21) | ((u64)i1 << 12);
                 u64 spte = spt[i1];
                 u64 spa = spte & PTE_PA_MASK;
-                if (!spa) continue; /* defensive: present but names no frame */
+                if (!spa) { /* defensive: present but names no frame */
+                    if (locked) spin_unlock_irqrestore(&srcm->pt_lock, ptf);
+                    continue;
+                }
 
                 /* Copy-on-write: share the frame instead of
                  * cloning it.  Both address spaces take one reference
@@ -684,9 +724,17 @@ int dup_user_aspace(u64 src, u64 dst)
                 } else {
                     dpt[i1] = spte;
                 }
+                if (locked) spin_unlock_irqrestore(&srcm->pt_lock, ptf);
             }
         }
     }
+    /* The conversion above wrote the PARENT's page tables when src is the
+     * live address space (fork dups the running mm).  Any other CPU still
+     * running that mm has the old WRITABLE translations cached; without
+     * this flush a thread could keep writing a page that is now shared
+     * with the child.  ktest-built tables belong to no live mm and this
+     * check skips them. */
+    if (srcm) tlb_shootdown_mm(srcm, USER_BASE, (u64)USER_MAX_VMA - USER_BASE);
     return 0;
 
 fail:
