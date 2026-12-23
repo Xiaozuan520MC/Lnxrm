@@ -14,16 +14,12 @@
  * limitations under the License.
  */
 
-/* Credential state, the DAC rule and the set-id transitions. */
 #include <sys/cred.h>
 #include <sys/vfs.h>
 #include <sys/protect.h>
 #include <sys/sched.h>
 #include <sys/spinlock.h>
 
-/* Serialises every credential mutation and every decision read.  A set-id
- * call rewrites the whole thread group, so a sibling must never observe a
- * half-copied cred. */
 static spinlock_t cred_lock = SPINLOCK_INIT;
 
 static bool root_raw(const struct cred *c)
@@ -155,8 +151,6 @@ static void cred_apply_uid(struct cred *c)
     c->caps = 0;
 }
 
-/* POSIX credentials belong to the process, so the change reaches every
- * thread of the group (cred_lock keeps a reader from seeing half of it). */
 static void cred_commit(struct cred *c)
 {
     if (!current || c != &current->cred) return;

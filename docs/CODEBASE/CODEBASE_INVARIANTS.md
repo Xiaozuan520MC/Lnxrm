@@ -25,7 +25,11 @@
 - **#PF 的 `err` 逐位认。** demand 先按 VMA prot 拒绝再补帧；`stack_grow` 拒取指位；`cow_fault` 只认写位。
 - **mmap 窗、brk 上限、栈、守护区两两不相交。** `STACK_GROW_WINDOW == STACK_GUARD` 有静态断言；守护区永不映射。
 - **`kmalloc` 返回 `NULL` 必须检查。** 只有启动期不可恢复路径能用 `kmalloc_or_panic`。
-- **回收只碰"已经没人引用"的内存。** 堆页要求整页 chunk 全在空闲链上（`kheap_trim`）；文件页要求 `pmm_refcount(pa) == 1`（只剩缓存自己）。缺页失败时先 `mm_reclaim()` 重试一次，仍失败才 OOM。
+- **回收只碰"已经没人引用"的内存。** 堆页要求整页 chunk 全在空闲链上（`kheap_trim`）；文件页要求 `refcount == 1 + mapcount`、非脏、非回写（只剩缓存自己 + 每个 PTE 一份）。缺页失败时先 `mm_reclaim()` 重试一次，仍失败才 OOM。
+- **`#PF` 里绝不撤 PTE。** 它 IF=0，`reclaim_can_unmap()` 只放行无人映射的页；撤映射（`rmap_unmap_page` → `tlb_shootdown_mm`）只在 kswapd/flusher 的任务上下文做。
+- **`struct page` 固定 32 B**（`flags/refcount/mapcount/lru_prev/lru_next/mapping/index`），静态断言盯着；`page->mapping` 只由 page cache 或 `#PF` 的匿名记账写入，回收前必须"有主"。
+- **`address_space` 的生命周期按绑定的 vnode 计。** 每个持有 `vnode->pc_as` 的节点一份引用，最后一个 close 才摘链、清页、`kfree`；`pagecache_drop_file()` 必须在 `ops->close()` 之前（后者释放 vnode）。
+- **直接回收只在 `reclaim_threads_start()` 之后生效。** 引导期缺页不得触发回收，`mm_reclaim_active()` 是那道门。
 - **OOM killer 只在用户缺页取不到帧时触发。** 能回答 `ENOMEM`/`NULL` 的失败照旧回答；一次短缺只杀一个。
 
 ## 10.4 进程、调度与信号
@@ -67,7 +71,8 @@
 
 - **自旋锁默认 irqsave。** 只有能睡眠的 FS 变更序列例外：`fat_fs_lock` 与 ext2 的 inode/group mutex 是 `struct mutex`（`include/sys/wait.h`），竞争方睡眠而不是关中断自旋；mutex 可嵌套自旋锁，反向不行。ext2 锁序 **inode → group → gd**，`ns_lock` 只包多 inode 命名操作。
 - **mutex 等待不可被信号打断。** `waitq_park_locked` 期间置 `no_signal_wake`：握手可能已把所有权交给该任务，提前唤醒会让它带着"无人持有"的锁返回。信号位仍记录，等它拿到锁返回用户态再投递。
-- **持自旋锁不得调度。** 每 CPU 的 `spin_depth` 在 `spin_lock_irqsave`/成功 `trylock` 加、释放减；`schedule()` 与 `mutex_lock()` 断言为 0。mutex 可以嵌套自旋锁，反向禁止。
+- **持自旋锁不得调度。** 每 CPU 的 `spin_depth` 在 `spin_lock_irqsave`/成功 `trylock` 加、释放减；`schedule()` 与 `mutex_lock()` 断言为 0（panic 消息同时打印 `preempt_count`/`spin_depth`）。mutex 可以嵌套自旋锁，反向禁止。
+- **内核态可抢占，闸门是 `preempt_count`。** syscall 入口在帧完整后 `sti`，任务上下文 IF=1；每个 irqsave 自旋锁与每次 `preempt_disable()` 都使 `preempt_count > 0`，tick 只在它为 0 时切走 ring-0 帧（`sched_maybe_preempt` → `__schedule()`）。tick/IPI handler 自身 IF=0，抢占路径不会嵌套，因此不需要在切换前后临时加计数——`preempt_count` 是每 CPU 的，跨任务带入会让下一个任务断言失败。中断处理程序仍然 IF=0。
 - **跨核改 PTE 必须 shootdown 并等到 ack。** 释放页表/帧之前调用 `tlb_shootdown_mm()`；COW 破裂（`page_cow_break`）与 fork 的写保护（`dup_user_aspace`）也算改 PTE，必须补一次范围 shootdown。`mm->active_cpus` 由 `switch_to` 在 CR3 切换前后原子维护——离开的 CPU 写 CR3 已刷新自己的 TLB，只有仍活跃的 CPU 需要 IPI。发送锁只包住“发布序列号 + 发 IPI”，等待必须在锁外并开中断；ack 判定用 `ack >= seq`，容忍后来者已推进序列号。把锁带进等待会在 -smp 2 下两核互射时死锁。
 - **copy_to_user 的"检查后失效"由 #PF 兜底。** `user_ptr_writable` 检查/破裂 COW 之后，同进程另一线程的 fork 可能再次写保护该页；ring-0 写用户只读页且 PTE 带 `PG_COW` 时，`isr_common` 就地 `page_cow_break` 并返回重试，其余 supervisor 写仍按内核 bug 处理。
 - **struct page 的 refcount 0 仍必须可回收。** 0 表示"未跟踪"（播种帧/初始帧），不是"永久占用"；`pmm_ref`/`pmm_free` 的 CAS 语义由 `t_page` 钉住。

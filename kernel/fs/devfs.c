@@ -14,14 +14,6 @@
  * limitations under the License.
  */
 
-/* The builtin /dev mount.  It owns no blocks and has no private mount data:
- * a node there is a struct dev from the table below, and every door is the
- * device's own.
- *
- * A builtin mount
- * makes /dev routable like any other prefix -- and, because it is routed, an
- * ordinary root that happens to carry a /dev directory can no longer shadow
- * the kernel's devices. */
 #include <sys/dev.h>
 #include <sys/vfs.h>
 #include <console.h>
@@ -46,9 +38,6 @@ struct dev *dev_register(const char *name, const struct dev_ops *ops, void *priv
     return d;
 }
 
-/* Cursor over the registered devices (/proc/devices).  Start at 0; answers
- * 1 while a name was produced and 0 at the end.  An empty slot was never
- * possible -- dev_register appends contiguously. */
 int devfs_iter(int *idx, const char **name, u64 *ino)
 {
     if (!idx || *idx < 0 || *idx >= dev_count) return 0;
@@ -58,8 +47,6 @@ int devfs_iter(int *idx, const char **name, u64 *ino)
     return 1;
 }
 
-/* `path` is relative to the mount root, so /dev is "" and
- * /dev/console is "console". */
 static int devfs_lookup(void *mnt, const char *path, struct vnode *vn)
 {
     (void)mnt;
@@ -88,8 +75,6 @@ static int devfs_lookup(void *mnt, const char *path, struct vnode *vn)
         vn->ops = &devfs_ops;
         vn->ino = devs[i].ino;
         vn->ro = false;
-        /* Synthesised nodes carry no owner and are open to everyone;
-         * the capability their open hook checks is a separate gate. */
         vn->uid = 0;
         vn->gid = 0;
         vn->mode = LNXRM_S_IFCHR | 0666;
@@ -103,10 +88,6 @@ static int devfs_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_ou
 {
     (void)mnt;
     (void)dirnode;
-    /* End of directory, not an error: dir_getdent() treats a negative
-     * answer as a dead scan and keeps repeating it, so EFAIL here would
-     * turn "no more names" into a failure for every caller that reads
-     * until getdent returns 0. */
     if (*cookie >= (u64)dev_count) return 0;
     struct dev *dv = &devs[*cookie];
     (*cookie)++;

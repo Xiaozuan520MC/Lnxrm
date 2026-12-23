@@ -14,19 +14,9 @@
  * limitations under the License.
  */
 
-/* ext2 data-block layer: physical block I/O, bmap, block allocation out of
- * the group bitmaps, and truncation.  Each block is one device request of
- * fs->sectors_per_block sectors straight through blk_io_read()/write() --
- * no write-back cache is involved, so nothing is staged past the call.
- * Bitmap bit, descriptor and superblock free counters step together. */
 #include <fs/ext2.h>
 #include <sys/percpu.h> /* this_cpu_data(): the per-CPU group hint */
 
-/* Bounds of group `g`: the first block it owns and one past the last one it
- * may hand out.  The last group is short when the volume is not a whole
- * number of groups; blocks before s_first_data_block (block 0 on a 1 KiB
- * volume, which is where the superblock's own bytes start at 4 KiB) are
- * never in any group. */
 static u32 group_start(const struct ext2_mount *fs, u32 g)
 {
     return fs->first_data_block + g * fs->blocks_per_group;
@@ -38,8 +28,6 @@ static u32 group_end(const struct ext2_mount *fs, u32 g)
     return end > fs->blocks_count ? fs->blocks_count : (u32)end;
 }
 
-/* Which group owns `blk`, or fs->groups when it owns nothing (the caller
- * treats that as "not a block of this volume"). */
 static u32 group_of(const struct ext2_mount *fs, u32 blk)
 {
     if (blk < fs->first_data_block) return fs->groups;
@@ -49,23 +37,6 @@ static u32 group_of(const struct ext2_mount *fs, u32 blk)
 
 /* ---- physical block I/O ------------------------------------------------ */
 
-/* Read/write one whole block, as ONE device request rather than one request
- * per sector.  A block outside the volume is refused with LNXRM_EIO and said
- * out loud: that answer is the forged-image case, where a corrupted i_block
- * names a block the device does not have, and writing one would hand the
- * device bytes it does not own.
- *
- * The granularity is load-bearing, not cosmetic: ahciBlkWrite() issues an ATA
- * FLUSH CACHE (0xE7) after every blk_io_write() it is given, so the bytes are
- * on the medium when the call answers, and QEMU answers 0xE7 with a flush of
- * the image file.  Requesting a block sector by sector would therefore cost
- * one flush per 512 bytes: ktest's enospc case fills and frees the 64 MiB
- * root (all 15295 free blocks), which is half a million flushes and blows the
- * 420 s budget scripts/smoke_test.py gives the boot markers.  One request per
- * block is one flush, and the driver takes a sector count (AHCI_MAX_CHUNK =
- * 256 sectors per command), so this costs one command instead of eight on
- * reads as well -- reads never flushed, but they did pay eight command round
- * trips. */
 int ext2_read_data_block(struct ext2_mount *fs, u32 blk, void *buf)
 {
     if (blk < fs->first_data_block || blk >= fs->blocks_count) {
@@ -94,15 +65,6 @@ int ext2_write_data_block(struct ext2_mount *fs, u32 blk, const void *buf)
 
 /* ---- block bitmap ------------------------------------------------------ */
 
-/* Find one free bit in group `g`'s bitmap and claim it.  The new block is
- * zeroed before it is handed out: it may still hold the tail of the file that
- * owned it, and a reader of the new file would see those bytes as its own.
- *
- * Concurrency: the scan starts at this CPU's group, so creators on
- * different CPUs usually work on different bitmaps; the group mutex is what
- * makes the read-modify-write of one bitmap atomic.  The descriptor's
- * count is only an advisory "is this group full" test outside the lock --
- * the authoritative test is the one taken under it. */
 int ext2_block_alloc(struct ext2_mount *fs, u32 *out)
 {
     if (!fs->groups) return LNXRM_ENOSPC;
@@ -115,8 +77,6 @@ int ext2_block_alloc(struct ext2_mount *fs, u32 *out)
 
     for (u32 k = 0; k < fs->groups; k++) {
         u32 g = (start + k) % fs->groups;
-        /* The descriptor's own count is the cheap test; a group that says it
-         * is full is never scanned. */
         if (!fs->gd[g].bg_free_blocks_count) continue;
 
         struct mutex *gm = ext2_group_mutex(fs, g);
@@ -142,8 +102,6 @@ int ext2_block_alloc(struct ext2_mount *fs, u32 *out)
             }
             ext2_gd_account(fs, g, -1, 0, 0);
 
-            /* Reuse the buffer as the wipe: it has served its purpose as a
-             * bitmap and the block it describes is now the answer. */
             memset(bm, 0, fs->block_size);
             int rc = ext2_write_data_block(fs, blk, bm);
             mutex_unlock(gm);
@@ -158,9 +116,6 @@ int ext2_block_alloc(struct ext2_mount *fs, u32 *out)
     return LNXRM_ENOSPC;
 }
 
-/* Give a block back.  A block outside the volume is dropped silently: the
- * caller is unwinding and there is nobody left to answer to, but the counters
- * must not move for a block we never owned. */
 void ext2_block_free(struct ext2_mount *fs, u32 blk)
 {
     u32 g = group_of(fs, blk);
@@ -169,8 +124,6 @@ void ext2_block_free(struct ext2_mount *fs, u32 blk)
 
     u8 *bm = (u8 *)kmalloc(fs->block_size);
     if (!bm) {
-        /* A leak we cannot record is still a leak: say it rather than let the
-         * free counter drift away from the bitmap. */
         kprintf("[ext2] block %u free skipped: out of memory\n", blk);
         return;
     }
@@ -200,12 +153,7 @@ void ext2_block_free(struct ext2_mount *fs, u32 blk)
     kfree(bm);
 }
 
-/* ---- mapping ------------------------------------------------------------ */
 
-/* Logical -> physical, read-only.  A hole answers *pblk = 0 (the caller
- * zero-fills); a logical block past the double-indirect range answers
- * LNXRM_EIO, which no reachable offset on a 64 MiB volume can hit -- 12 +
- * 1024 + 1024*1024 blocks is 4 GiB at 4 KiB a block. */
 int ext2_bmap(struct ext2_mount *fs, const struct ext2_inode *in, u32 lblk, u32 *pblk)
 {
     u32 per = fs->block_size / 4; /* u32 entries per indirect block */
@@ -247,10 +195,6 @@ int ext2_bmap(struct ext2_mount *fs, const struct ext2_inode *in, u32 lblk, u32 
     return rc;
 }
 
-/* The growing half of bmap: allocate every missing piece on the path to
- * `lblk` -- the data block, and the single/double indirect blocks that name
- * it -- and report the physical block.  i_block[] and i_blocks move with it;
- * the caller persists the inode with ext2_write_inode(). */
 int ext2_bmap_alloc(struct ext2_mount *fs, struct ext2_inode *in, u32 lblk, u32 *pblk)
 {
     u32 per = fs->block_size / 4;
@@ -299,9 +243,6 @@ int ext2_bmap_alloc(struct ext2_mount *fs, struct ext2_inode *in, u32 lblk, u32 
         if (rc) return rc;
         in->i_blocks += spb;
     }
-    /* One buffer serves both levels in turn: the level-1 table is written
-     * back (if it changed) before the level-2 table is read into the same
-     * space, so nothing live is ever overwritten. */
     u32 *tab = (u32 *)kmalloc(fs->block_size);
     if (!tab) return LNXRM_ENOMEM;
 
@@ -333,20 +274,6 @@ int ext2_bmap_alloc(struct ext2_mount *fs, struct ext2_inode *in, u32 lblk, u32 
     return rc;
 }
 
-/* Release the blocks reachable from the table block `*slot` whose LOGICAL
- * index is >= `keep`.  `base` is the logical index the table's entry 0 maps
- * (12 for the single-indirect table, 12+per for the double, ...), so one
- * routine serves every level: `depth` is how many table levels sit between
- * this one and the data (0 = its entries are data blocks).
- *
- * Entries wholly below `keep` are left alone -- including the table block
- * itself, which is why `*slot` is cleared only when nothing survived.  A
- * keep that falls in the MIDDLE of an entry's range (the double-indirect
- * case, where the boundary lands inside one second-level table) descends
- * into that entry instead of dropping it.
- *
- * Returns the number of blocks freed -- a table block counts once it is
- * released -- or a negative error. */
 static int free_from(struct ext2_mount *fs, u32 *slot, u32 keep, int depth, u32 base)
 {
     u32 tab = *slot;
@@ -423,10 +350,6 @@ int ext2_truncate_blocks(struct ext2_mount *fs, struct ext2_inode *in, u32 keep_
         freed++;
     }
 
-    /* Indirect tables: one call each, base = the first logical block the
-     * table maps.  Every block they release -- data and table alike -- was
-     * counted in i_blocks when it was allocated, so the count comes back
-     * down by exactly the same unit. */
     if (in->i_block[12]) {
         r = free_from(fs, &in->i_block[12], keep_lblk, 0, 12);
         if (r < 0) return r;
@@ -440,10 +363,6 @@ int ext2_truncate_blocks(struct ext2_mount *fs, struct ext2_inode *in, u32 keep_
         in->i_blocks -= (u32)r * spb;
     }
     if (in->i_block[14]) {
-        /* This driver's bmap never builds a triple-indirect chain, so one
-         * only exists if another tool wrote the file.  Release it rather
-         * than orphan it -- a truncate to `keep` inside its range still
-         * frees everything past `keep`, which is what free_from does. */
         r = free_from(fs, &in->i_block[14], keep_lblk, 2, 12 + per + per * per);
         if (r < 0) return r;
         freed += r;

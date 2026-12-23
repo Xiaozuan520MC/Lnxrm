@@ -14,17 +14,6 @@
  * limitations under the License.
  */
 
-/* Sleeping waits and the sleepable mutex.
- *
- * A wait node lives on the waiter's own kernel stack: it is valid exactly
- * while that task is parked, so no allocation is needed on the sleep path
- * and a task that is woken by a signal can always unlink itself before
- * returning.  A waker that pops a node may only touch `node->task`; the
- * node memory belongs to the sleeper until it removes the node.
- *
- * Lock order: wait_queue_head::lock may nest the target CPU's run queue
- * lock (waking calls runqueue_add), never the other way.  The queue lock
- * is never held while schedule() runs. */
 #pragma once
 #include <types.h>
 #include <sys/spinlock.h>
@@ -39,9 +28,6 @@ struct wait_node {
     struct task *task;
     struct wait_node *next;
     bool queued;
-    /* false: a pending signal must not wake this wait (mutex-style,
-     * uninterruptible).  true: signal wake is allowed and the waiter is
-     * expected to re-check its condition. */
     bool interruptible;
 };
 
@@ -53,10 +39,6 @@ struct wait_queue_head {
 
 #define WAIT_QUEUE_INIT { SPINLOCK_INIT, 0, 0 }
 
-/* Sleepable mutex.  State is only written with waiters.lock held; the
- * uncontended acquire additionally has a lock-free CAS fast path.  Ownership
- * is handed directly from unlock to the first waiter, so a fresh contender
- * cannot barge in between the two.  Recursive locking is a bug and panics. */
 struct mutex {
     struct task *owner;
     struct wait_queue_head waiters;
@@ -71,9 +53,6 @@ void waitq_link_locked(struct wait_queue_head *q, struct wait_node *n);
 bool waitq_unlink_locked(struct wait_queue_head *q, struct wait_node *n);
 /* Caller holds q->lock: pop the oldest node, clearing its queued flag. */
 struct wait_node *waitq_pop_locked(struct wait_queue_head *q);
-/* Caller holds q->lock and has linked n: set SLEEPING, drop q, schedule,
- * reacquire q and unlink n if a waker did not already pop it.  Returns with
- * q->lock held and the task RUNNING. */
 void waitq_park_locked(struct wait_queue_head *q, struct wait_node *n,
                        u64 *flags);
 

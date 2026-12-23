@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-/* sys_nanosleep: park the caller until the tick wakes it.  Split out of
- * sched.c. */
 #include <sys/sched.h>
 #include <sys/spinlock.h>
 #include <cpu.h>
@@ -29,8 +27,6 @@ long sys_nanosleep(u64 ns, struct lnxrm_timespec *urem)
     bool interrupted = false;
 
     while ((i64)(jiffies - until) < 0) {
-        /* Abort only for a signal that would actually do something: a
-         * pending-but-ignored SIGCHLD must not cut the sleep short. */
         u64 ready = current->signal_pending & ~current->sig_blocked;
         interrupted = false;
         for (int s = 1; ready && s < _NSIG; s++) {
@@ -48,9 +44,6 @@ long sys_nanosleep(u64 ns, struct lnxrm_timespec *urem)
     }
 
     if (urem) {
-        /* Report what is left of the caller's own request, not of the
-         * tick-rounded deadline, so the value is in the same units the
-         * caller passed in. */
         i64 elapsed_ns = (i64)(jiffies - start) * (1000000000LL / HZ);
         i64 left_ns = (i64)ns - elapsed_ns;
         struct lnxrm_timespec rem;

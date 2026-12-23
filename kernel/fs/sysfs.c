@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/* kobject model and the sysfs view of it.  Registration happens once at
- * boot; afterwards the tree is read-only.  A kobject is a directory, each
- * entry of its type's attrs is a file whose bytes are produced by show(). */
 #include <fs/sysfs.h>
 #include <fs/procfs.h> /* LNXRM_OSRELEASE */
 #include <sys/dev.h>
@@ -82,7 +79,6 @@ struct kobject *kobject_find(struct kobject *parent, const char *name)
     return NULL;
 }
 
-/* ---------------- sysfs dentries ---------------- */
 
 struct sysfs_node {
     struct kobject *kobj;
@@ -208,7 +204,6 @@ static int sysfs_getdent(void *mnt, void *dirnode, u64 *cookie,
     return 0;
 }
 
-/* ---------------- attribute files ---------------- */
 
 static int sysfs_open_node(void *mnt, void *node, void **ctx, int flags)
 {
@@ -281,9 +276,7 @@ struct fs_ops sysfs_ops = {
     .name = "sysfs",
 };
 
-/* ---------------- the published tree ---------------- */
 
-/* vsnprintf takes a va_list; attribute shows want the printf shape. */
 static long fmt(char *buf, size_t n, const char *f, ...)
 {
     __builtin_va_list ap;
@@ -314,7 +307,6 @@ static long cpu_online_show(struct kobject *k, char *buf, size_t n)
                cpu_table[id].started || cpu_table[id].bsp ? 1 : 0);
 }
 
-/* The range of CPUs that are online, in Linux's cpulist form. */
 static long cpus_online_show(struct kobject *k, char *buf, size_t n)
 {
     (void)k;
@@ -381,30 +373,43 @@ static struct kobject *mkdir(const char *name, struct kobject *parent,
     return k;
 }
 
+/* Published for the hang reporter: which step of sysfs_init is running, and
+ * which device name is being turned into a kobject right now. */
+extern volatile u32 boot_stage;
+volatile const char *sysfs_busy;
+
 void sysfs_init(void)
 {
+    boot_stage = 50;
     /* /sys/block/<dev>: one directory per registered block device. */
     struct kobject *block = mkdir("block", &sysfs_root, NULL, NULL);
     if (block)
         for (int i = 0; i < blkdev_count(); i++) {
             struct blkdev *b = blkdev_at(i);
-            if (b) mkdir(b->name, block, &block_type, (void *)(uptr)i);
+            if (!b) continue;
+            sysfs_busy = b->name;
+            mkdir(b->name, block, &block_type, (void *)(uptr)i);
         }
+    boot_stage = 51;
 
-    /* /sys/class/mem/<name>: the character devices devfs registered. */
     struct kobject *cls = mkdir("class", &sysfs_root, NULL, NULL);
     struct kobject *mem = cls ? mkdir("mem", cls, NULL, NULL) : NULL;
+    boot_stage = 52;
     if (mem) {
         int idx = 0;
         const char *name;
         u64 ino;
-        while (devfs_iter(&idx, &name, &ino)) mkdir(name, mem, &charmem_type, (void *)(uptr)ino);
+        while (devfs_iter(&idx, &name, &ino)) {
+            sysfs_busy = name;
+            mkdir(name, mem, &charmem_type, (void *)(uptr)ino);
+        }
     }
+    boot_stage = 53;
 
-    /* /sys/devices/system/cpu: one directory per logical CPU. */
     struct kobject *devices = mkdir("devices", &sysfs_root, NULL, NULL);
     struct kobject *system = devices ? mkdir("system", devices, NULL, NULL) : NULL;
     struct kobject *cpus = system ? mkdir("cpu", system, &cpus_type, NULL) : NULL;
+    boot_stage = 54;
     if (cpus)
         for (int i = 0; i < MAX_CPUS; i++) {
             if (!cpu_table[i].started && !cpu_table[i].bsp) continue;
@@ -419,8 +424,10 @@ void sysfs_init(void)
             memcpy(copy, name, 8);
             if (!mkdir(copy, cpus, &cpu_type, (void *)(uptr)i)) kfree(copy);
         }
+    boot_stage = 55;
 
-    /* /sys/kernel/osrelease. */
+    sysfs_busy = NULL;
     struct kobject *kern = mkdir("kernel", &sysfs_root, &kernel_type, NULL);
     (void)kern;
+    boot_stage = 56;
 }

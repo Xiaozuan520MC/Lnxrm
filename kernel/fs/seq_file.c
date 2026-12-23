@@ -14,15 +14,11 @@
  * limitations under the License.
  */
 
-/* seq_file implementation.  See include/fs/seq_file.h for the contract. */
 #include <fs/seq_file.h>
 #include <console.h>        /* vsnprintf */
 #include <mm/mm.h>          /* kmalloc / kfree */
 #include <uapi/lnxrm_abi.h>  /* LNXRM_EINVAL */
 
-/* Run the iterator into the empty buffer.  Leaves at least one record (or
- * eof) unless a show() failed.  `index` only moves when next() is entered,
- * so a batch that ran out of room resumes at the record it stopped on. */
 static void seq_fill(struct seq_file *m)
 {
     m->base += m->from;
@@ -58,8 +54,6 @@ long seq_read(struct seq_file *m, u64 off, void *buf, size_t n)
     if (!n) return 0;
     if (m->err < 0) return m->err;
 
-    /* A backwards seek restarts the listing: the iterator kept only its
-     * index, so there is nothing to replay from. */
     if (off < m->base + m->from) {
         m->index = 0;
         m->base = 0;
@@ -67,7 +61,6 @@ long seq_read(struct seq_file *m, u64 off, void *buf, size_t n)
         m->count = 0;
         m->eof = false;
     }
-    /* Forward seek: generate and drop until the two cursors meet. */
     for (;;) {
         u64 cur = m->base + m->from;
         if (cur >= off) break;

@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/* The seam between task.c (kernel_spawn), fork.c, exec.c, exit.c and
- * pid.c.  The exec pipeline's types and the two doors kernel_spawn shares
- * with sys_execve are private to this directory. */
 #pragma once
 #include <types.h>
 #include <sys/sched.h>
@@ -27,8 +24,6 @@
 extern "C" {
 #endif
 
-/* "either no array, or a readable pointer to its first entry" -- the
- * argument-array gate execve and clone share. */
 #define UCP(p) ((p) ? user_ptr_ok((u64)(p), 8) : true)
 
 #define EXEC_MAX_ARGS 16
@@ -43,7 +38,6 @@ struct exec_args {
     int envc;
 };
 
-/* What exec_load_images() learned about the images it mapped. */
 struct exec_images {
     u64 entry;           /* AT_ENTRY: the program's entry, bias applied */
     u64 start;           /* where ring 3 begins: the interpreter's entry,
@@ -64,19 +58,12 @@ struct exec_auxv {
     u64 base;   /* AT_BASE: the interpreter's load bias */
 };
 
-/* First ring-3 instruction of a fresh task (entry64.S). */
 extern void glue_first(void);
 
-/* Map the 16 KiB user stack window ending at `stack_top`.  0, or a negative
- * LNXRM error. */
 int user_stack_map(u64 pml4, u64 stack_top);
-/* ASLR v1: the randomized stack top / mmap ceiling for a fresh image. */
 u64 exec_stack_top(void);
 u64 exec_mmap_top(void);
-/* Read `path` and its interpreter, prove the two cannot collide, map both
- * into `pml4`.  Shared by sys_execve() and kernel_spawn(). */
 long exec_load_images(u64 pml4, const char *path, struct exec_images *out);
-/* Lay the SysV entry frame on the new stack; answers its rsp. */
 u64 exec_build_stack(int argc, char (*argv)[EXEC_ARG_LEN], int envc,
                      char (*envp)[EXEC_ARG_LEN], const struct exec_auxv *aux,
                      u64 stack_top);

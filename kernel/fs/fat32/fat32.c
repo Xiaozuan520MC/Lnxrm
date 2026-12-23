@@ -14,24 +14,13 @@
  * limitations under the License.
  */
 
-/* FAT32 driver core: cached FAT table access, mount and the locked fs_ops
- * table.  Scanning: fat32_dir.c; file data: fat32_file.c; namespace:
- * fat32_meta.c; shared types: fat32.h. */
 #include <fs/fat32.h>
 #include <sys/sched.h> /* current->cred: the mounting task owns the volume */
 
 void *fat_priv; /* active mount or NULL */
 
-/* Serialises cluster allocation, directory scans and FAT updates across CPUs
- * (otherwise two CPUs cross-link the same free cluster).  Lock order: fat ->
- * cache -> driver; a sleepable mutex (see fat32.h). */
 struct mutex fat_fs_lock = MUTEX_INIT;
 
-/* Corruption reporting is rate limited: a hostile image can trip it on every
- * operation, and an unbounded console flood is its own denial of service.
- * Read callbacks do not hold fat_fs_lock, so the counter is stepped
- * atomically -- two racing reports must not both read the same value and
- * write it back as one. */
 #define FAT_WARN_LIMIT 16
 
 static bool fat_warn_allowed(struct fat_mount *m)
@@ -71,17 +60,12 @@ static void fat_warn_steps(struct fat_mount *m, u32 clus, u32 budget)
             budget, clus, fat_warn_tail(m));
 }
 
-/* Rate-limited I/O failure report, so every layer can say *which* transfer
- * died. */
 void fat_warn_io(struct fat_mount *m, const char *op, u64 lba)
 {
     if (!fat_warn_allowed(m)) return;
     kprintf("[fat32] I/O error %s LBA %llu%s\n", op, lba, fat_warn_tail(m));
 }
 
-/* --- paged FAT access --------------------------------------------------- */
-/* One frame holds 1024 entries and every FAT offset divides evenly into a
- * frame: frame lookup + in-frame offset, computed nowhere else. */
 u32 fat_entry_get(struct fat_mount *m, u32 clus)
 {
     u64 off = (u64)clus * 4;
@@ -96,8 +80,6 @@ void fat_entry_put_raw(struct fat_mount *m, u32 clus, u32 val)
 
 void *fat_sector_ptr(struct fat_mount *m, u64 off)
 {
-    /* `off` is sector-aligned and bytes_per_sector | PAGE_SIZE, so the sector
-     * lies wholly inside the frame the offset starts in. */
     return fat_page_at(m, off) + (off & (PAGE_SIZE - 1));
 }
 
@@ -111,12 +93,6 @@ void fat_pages_free(struct fat_mount *m)
     m->fat_npages = 0;
 }
 
-/* Follow the chain out of `clus`.  Only two kinds of entry are legal in a
- * FAT: one that names a cluster of this volume, or an end-of-chain marker.
- * A free entry (0), cluster 1, the reserved range 0x0FFFFFF0-7 and any
- * cluster number past the end of the volume are all corruption, and are
- * reported instead of followed -- returning an out-of-volume number would
- * otherwise turn a forged FAT into a read past the end of the disk. */
 u32 fat_next_cluster(struct fat_mount *m, u32 clus)
 {
     if (clus < 2 || clus >= m->max_cluster) return FAT_EOC;
@@ -127,7 +103,6 @@ u32 fat_next_cluster(struct fat_mount *m, u32 clus)
     return FAT_EOC;
 }
 
-/* Longest walk this volume can legally need, capped by FAT_CHAIN_MAX_STEPS. */
 static u32 fat_chain_limit(struct fat_mount *m)
 {
     return fat_chain_cap(m);
@@ -162,10 +137,6 @@ void fat_chain_advance(struct fat_chain *ch)
     u32 prev = ch->clus;
     if (ch->clus >= 2 && !cluster_is_eoc(ch->clus))
         ch->clus = fat_next_cluster(ch->m, ch->clus);
-    /* A cell that points back at its own cluster can never end: the walk
-     * replays that cluster forever while a file's byte count keeps the
-     * loop looking legitimate.  Cut the chain here and say so instead --
-     * the fat_chain budget only catches longer cycles. */
     if (ch->clus == prev && !cluster_is_eoc(ch->clus)) {
         fat_warn_loop(ch->m, prev);
         ch->clus = FAT_EOC;
@@ -189,35 +160,14 @@ int fat_set_entry(struct fat_mount *m, u32 clus, u32 val)
     if (clus >= m->max_cluster) return LNXRM_EINVAL;
     u32 old = fat_entry_get(m, clus);
     fat_entry_put_raw(m, clus, (old & 0xF0000000) | (val & 0x0FFFFFFF));
-    /* write back the touched sector.: the result matters a silently
-     * lost FAT update is how two files end up owning the same cluster after
-     * the next remount, so the caller is told and the transfer is reported.
-     * The in-memory entry stays updated either way: it is what stops the next
-     * allocation scan from handing this cluster out again in the meantime. */
     u64 off = clus * 4;
     u64 lba = m->reserved_sectors + off / m->bytes_per_sector;
     void *sec = fat_sector_ptr(m, off & ~(u64)(m->bytes_per_sector - 1));
-    /* Through the journal: with a transaction open the after-image is only
-     * buffered (the commit record has to reach the log first, or a crash
-     * here would leave the FAT updated with no record to finish from), and
-     * with none open it is written direct -- mirroring into FAT#2, since
-     * fsck.fat compares both tables and "FATs differ" alone makes it exit
-     * nonzero.  The in-memory entry stays updated either way: it is what
-     * stops the next allocation scan from handing this cluster out again in
-     * the meantime. */
     int wrc = fat_journal_add(m, lba, sec);
     if (wrc) {
         fat_warn_io(m, "write FAT", lba);
         return wrc;
     }
-    /* Track the FSInfo free-cluster summary across claim/release.  mkfs
-     * seeds it and fsck.fat verifies it ("Free cluster summary wrong" is an
-     * error), so never touching it turns any allocating session into a
-     * failing smoke gate too.  0xFFFFFFFF means "unknown" per spec, and an
-     * FSInfo sector with bad signatures is not ours to patch.  The read
-     * consults the open transaction first: several fat_set_entry() calls in
-     * one operation each nudge the count, and until the commit lands none of
-     * their edits are on the disk this sector would otherwise be read from. */
     u32 oldv = old & 0x0FFFFFFF, newv = val & 0x0FFFFFFF;
     if ((oldv == 0) != (newv == 0) && m->reserved_sectors > 1) {
         u8 info[512];
@@ -242,19 +192,7 @@ u32 fat_find_free_cluster(struct fat_mount *m)
     return 0;
 }
 
-/* --- read side: no FS lock ----------------------------
- * The callbacks below never take fat_fs_lock.  What a read touches is
- * per-descriptor (a resolve copy), per-call (scan buffers) or immutable
- * after mount (the resident FAT image, the BPB geometry), so there is no
- * shared RAM state for the lock to protect; the one shared thing -- an open
- * journal transaction -- is consulted through fat_journal_read()'s seqlock.
- * Device I/O therefore runs with the FS lock FREE: a slow disk or a long
- * mutation stalls other mutations, never a lookup/read/stat/readdir.
- *
- * The mutations below keep FAT_ENTER across their whole read-modify-write
- * sequence -- two creates interleaved mid-sequence would cross-link
- * clusters.  The cache layer underneath already runs its own transfers with
- * cache_lock released. */
+/* --- read side: no FS lock */
 static u64 fat_freespace_impl(void *mnt)
 {
     struct fat_mount *m = mnt;
@@ -264,7 +202,6 @@ static u64 fat_freespace_impl(void *mnt)
     return free_clusters * m->cluster_size;
 }
 
-/* --- fs_ops wrappers --- */
 static int fat_lookup(void *mnt, const char *path, struct vnode *out)
 {
     return fat_lookup_impl(mnt, path, out);
@@ -280,21 +217,7 @@ static int fat_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_out 
     return fat32_getdent_impl(mnt, dirnode, cookie, d);
 }
 
-/* --- mutation transactions ---------------------------------------------
- * Directory and data sectors go through the write-back cache, and *nothing*
- * flushes it outside mount time: there is no sync syscall and no
- * shutdown path, and eviction only helps if the LRU ever picks the slot -- a
- * root-dir sector is re-hit by every path lookup, so it essentially never
- * does.  Each mutating operation is therefore one journal transaction.
- * fat_journal_begin() opens it, the impl's
- * metadata writes are buffered rather than applied, and fat_journal_commit()
- * -- still under FAT_ENTER -- writes the records to the on-disk log, stamps
- * the commit, applies everything home and flushes.  The whole operation
- * lands as one unit, and if the machine dies anywhere inside that sequence
- * the next mount finishes it from the log.  Commit runs on failure paths
- * too: the impl may have claimed clusters or half-renamed a file before it
- * gave up, and leaving those changes in RAM while the disk never sees them
- * is exactly the divergence that hands the same cluster to two files. */
+/* --- mutation transactions */
 static int fat_write(void *mnt, void *node, u64 off, const void *buf, size_t n)
 {
     FAT_ENTER();
@@ -358,8 +281,6 @@ static int fat_rename(void *mnt, const char *oldpath, const char *newpath)
     return r ? r : c;
 }
 
-/* read doors: a FAT-entry snapshot, one dirent-sector read and a kfree
- * respectively -- none of them needs the mutation lock. */
 static u64 fat_freespace(void *mnt)
 {
     return fat_freespace_impl(mnt);
@@ -391,18 +312,8 @@ struct fs_ops fat32_ops = {
     .name = "fat32",
 };
 
-/* ---------------- mount ---------------- */
-/* ---- mount, in pieces ----
- *
- * Each stage keeps its own failures: it returns false with its reason
- * already printed, and fat_reject() does the whole teardown in one place,
- * so no rejection can hand back one of the two allocations (the mount
- * object, the FAT frames) and forget the other. */
+/* ---- mount, in pieces */
 
-/* Hand a half-built mount back: the FAT frames first (they exist only
- * after the page array is up, and fat_pages_free() is a no-op before
- * that), then the object.  Every rejection in fat_mount() funnels through
- * here. */
 static void *fat_reject(struct fat_mount *m)
 {
     fat_pages_free(m);
@@ -410,22 +321,9 @@ static void *fat_reject(struct fat_mount *m)
     return NULL;
 }
 
-/* a volume is FAT32 only when the BPB itself says so -- the boot
- * signature, the filesystem type and a power-of-two cluster factor (the
- * allocation and merge logic divides and masks by it).
- *
- * every sector-sized buffer in the driver and the block cache moves
- * exactly CACHE_SECTOR_SIZE bytes, so anything else is mounted only after
- * it overflows -- reject here, at the only layer that sees both numbers.
- * Not a valid FAT32 filesystem either way, and rejecting it here is what
- * turns "no disk" into a named reason. */
 static bool fat_bpb_ok(const u8 *bpb, const struct fat_mount *m,
                        const struct blkdev *dev)
 {
-    /* Name a few nearby formats explicitly: "not FAT32" without saying
-     * which one it is leaves the operator guessing.  Only log when the
-     * sector identifies itself, so probing an ext2 volume (empty boot
-     * block) stays silent. */
     if (memcmp(&bpb[3], "EXFAT   ", 8) == 0) {
         kprintf("[fat32] %s: exFAT is not FAT32\n", dev->name);
         return false;
@@ -464,12 +362,6 @@ static bool fat_bpb_ok(const u8 *bpb, const struct fat_mount *m,
     return true;
 }
 
-/* Volume geometry from the BPB: totsec clamped to the real device, the
- * data-region start, the cluster range -- with every "this BPB is a lie"
- * rejection attached to the number that exposed it.  Returns false with
- * the reason printed where there is one to print.  *totsec_out carries the
- * clamped size back for the mount banner, which reports the VOLUME's size
- * (a BPB that lies about it is already refused by the checks above). */
 static bool fat_layout(struct fat_mount *m, struct blkdev *dev, const u8 *bpb,
                        u32 *totsec_out)
 {
@@ -478,8 +370,6 @@ static bool fat_layout(struct fat_mount *m, struct blkdev *dev, const u8 *bpb,
     u32 totsec = totsec16 ? totsec16 : totsec32;
     u16 rootents = *(u16 *)&bpb[17];
 
-    /* totsec must not exceed the real device; a forged BPB could make
-     * cluster->LBA math run off the end of the disk. */
     if (totsec && dev->num_sectors && totsec > dev->num_sectors)
         totsec = (u32)dev->num_sectors;
 
@@ -494,13 +384,6 @@ static bool fat_layout(struct fat_mount *m, struct blkdev *dev, const u8 *bpb,
                          : 2;
     m->cluster_size = m->bytes_per_sector * m->sectors_per_cluster;
 
-    /* FAT entry arithmetic in 64 bits: fatsz * bytes_per_sector overflows a
-     * 32-bit product long before either field does, so a u32 entry count
-     * would clamp every volume whose FAT crosses 4 GiB to half its true
-     * size.  FAT32's own cluster count stops at 2^28-11, so anything leaning
-     * on a bigger table is not a FAT32 volume even if the BPB says so --
-     * refuse it here, with a reason, instead of dying later on a kmalloc the
-     * log cannot explain. */
     u64 fat_entries = (u64)m->fatsz * m->bytes_per_sector / 4;
     if (fat_entries > (1u << 28)) {
         kprintf("[fat32] reject %s: FAT too large, %llu entries is not a "
@@ -509,18 +392,9 @@ static bool fat_layout(struct fat_mount *m, struct blkdev *dev, const u8 *bpb,
         return false;
     }
 
-    /* CRITICAL: clamp the cluster range to what the FAT table can hold.
-     * Without this, chain walks / allocation scans read & WRITE past the end
-     * of the cached FAT heap buffer, corrupting neighbouring objects.
-     * The bound is exclusive: cluster N lives in FAT cell N, so cells
-     * 0..fat_entries-1 make every cluster < fat_entries addressable,
-     * including the very last cell. */
     if ((u64)m->max_cluster > fat_entries)
         m->max_cluster = fat_entries ? (u32)fat_entries : 2;
 
-    /* The root directory cluster is turned into an LBA before any chain
-     * walk could object to it, so a BPB that names a cluster past the end
-     * of the volume must kill the mount here. */
     if (m->root_cluster >= m->max_cluster) {
         kprintf("[fat32] reject %s: root cluster %u outside volume "
                 "(data clusters 2..%u)\n",
@@ -532,18 +406,6 @@ static bool fat_layout(struct fat_mount *m, struct blkdev *dev, const u8 *bpb,
     return true;
 }
 
-/* The whole FAT is loaded into RAM up front, frame by frame (see the
- * paged allocation below).  On the 64 MiB test image that is a couple of
- * hundred kilobytes and invisible; on a real volume it is proportional to
- * the partition size.  Say how much before starting, otherwise the log
- * stops at "trying FAT32" and a machine that is merely busy looks wedged.
- *
- * Paged FAT: one order-0 frame per PAGE_SIZE of table, so no single
- * allocation has to be contiguous across the whole FAT (a contiguous 8 MiB
- * table fails every kmalloc above the buddy's biggest block).  The page array
- * itself is tiny -- fat_npages pointers -- and each frame is one
- * pmm_alloc()ed block.  A partial fill is left for fat_reject() to unwind:
- * fat_pages_free() skips the slots that are still NULL. */
 static bool fat_fat_alloc(struct fat_mount *m)
 {
     m->fat_bytes = (u64)m->fatsz * m->bytes_per_sector;
@@ -571,12 +433,6 @@ static bool fat_fat_alloc(struct fat_mount *m)
     return true;
 }
 
-/* Fill the frames through one contiguous bounce buffer per read, sized to
- * the block driver's max transfer (256 sectors = 128 KiB), so the command
- * count stays that of a whole-FAT read -- going frame by frame would cost
- * one non-NCQ round trip (200 us-1 ms) per 4 KiB on real hardware, i.e.
- * minutes for a large table.  Every sector divides PAGE_SIZE, so each lands
- * wholly inside one frame and the scatter is a plain per-sector copy. */
 static bool fat_fat_read(struct fat_mount *m)
 {
     u32 chunk = 256; /* sectors per bounce read */
@@ -625,9 +481,6 @@ void *fat_mount(struct blkdev *dev)
     m->m_uid = current ? current->cred.uid : CRED_UID_PRIV;
     m->m_gid = current ? current->cred.gid : CRED_UID_PRIV;
 
-    /* BPB fields, straight off sector 0.  fatsz and totsec each come in a
-     * 16-bit and a 32-bit flavour; the 32-bit one only counts when the
-     * 16-bit one says 0, which is FAT's own rule. */
     m->bytes_per_sector = *(u16 *)&bpb[11];
     m->sectors_per_cluster = bpb[13];
     m->reserved_sectors = *(u16 *)&bpb[14];
@@ -641,24 +494,12 @@ void *fat_mount(struct blkdev *dev)
     if (!fat_fat_alloc(m)) return fat_reject(m);
     if (!fat_fat_read(m)) return fat_reject(m);
 
-    /* Lay out the journal in the unused reserved sectors and roll forward
-     * any transaction the last session committed but did not get to apply.
-     * It runs after the FAT load on purpose: replay rewrites FAT sectors,
-     * and m->fat_pages is the image every chain walk and allocation scan
-     * below reads, so the two have to be brought to the same state here,
-     * before anything can look at either. */
     fat_journal_mount(m);
 
     kprintf("[fat32] mounted %s: %u MiB, %u B/sector x %u/cluster, root=%u\n",
             dev->name, totsec * m->bytes_per_sector >> 20,
             m->bytes_per_sector, m->sectors_per_cluster, m->root_cluster);
 
-    /* only the first mount claims fat_priv. The VFS can now place a
-     * second volume (a data disk at /mnt...), and letting each one take this
-     * over would repoint every caller that works through fat_priv -- the boot
-     * self-tests above all -- at a volume that is not the root.  The volume
-     * that takes "/" sets it explicitly instead (vfs.c), so probe order
-     * alone never decides which volume "the active one" means. */
     if (!fat_priv) fat_priv = m;
     return m;
 }

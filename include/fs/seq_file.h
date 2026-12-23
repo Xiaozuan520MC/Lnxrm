@@ -14,12 +14,6 @@
  * limitations under the License.
  */
 
-/* seq_file: the iterator-to-bytes adapter procfs/sysfs files are written
- * with.  A file is a (start, next, stop, show) set; seq_read() runs it into
- * a per-open buffer and hands the bytes out across as many read() calls as
- * the caller makes.  The iterator is index-based: start(pos) names the
- * record at `pos`, next(v, &pos) advances pos and answers the next record,
- * and re-reading from a new offset restarts at index 0. */
 #pragma once
 #include <types.h>
 
@@ -36,9 +30,6 @@ struct seq_operations {
     int (*show)(struct seq_file *m, void *v);
 };
 
-/* Delivery cursor: the absolute file position is base + from, so a forward
- * lseek is served by generating and dropping bytes.  `index` is the
- * iterator's position and survives a refill. */
 struct seq_file {
     struct seq_operations *op;
     char *buf;
@@ -53,9 +44,6 @@ struct seq_file {
 };
 
 #define SEQ_BUF_SIZE 4096
-/* Headroom one show() may need.  A refill stops before the remaining space
- * drops below this, so a record is never cut in half -- it moves to the
- * next batch instead. */
 #define SEQ_SHOW_RESERVE 512
 
 struct seq_file *seq_open(struct seq_operations *op, void *priv);
@@ -63,7 +51,6 @@ void seq_close(struct seq_file *m);
 void seq_putc(struct seq_file *m, char c);
 void seq_puts(struct seq_file *m, const char *s);
 void seq_printf(struct seq_file *m, const char *fmt, ...);
-/* Bytes for read() at absolute offset `off`; 0 = end of file. */
 long seq_read(struct seq_file *m, u64 off, void *buf, size_t n);
 
 #ifdef __cplusplus

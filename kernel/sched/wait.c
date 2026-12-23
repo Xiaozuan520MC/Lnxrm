@@ -14,26 +14,6 @@
  * limitations under the License.
  */
 
-/* Wait queues and the sleepable mutex (see <sys/wait.h> for the contract).
- *
- * The interesting races:
- *
- *  - Wake-before-sleep: the caller links the node and checks its condition
- *    under the queue lock, then parks with the same lock held, so a waker
- *    either sees the node (and wakes it) or runs before the link, in which
- *    case the condition check sees its effect.
- *
- *  - Signal wake: sched's send_signal() wakes T_SLEEPING tasks directly,
- *    without knowing about this queue.  The node therefore stays linked
- *    until the waiter itself removes it after schedule(); a waker that pops
- *    it first clears `queued`, and the waiter's unlink becomes a no-op.
- *
- *  - CPU ownership: a waker may run while the sleeper is still between
- *    "state = T_SLEEPING" and swtch().  runqueue_add() refuses to enqueue a
- *    task that still owns a CPU; switch_finish() queues it once the stack is
- *    parked, so the wake is not lost.  This is what makes it safe to call
- *    runqueue_add() from a waker while holding the queue lock.
- */
 #include <sys/wait.h>
 #include <sys/sched.h>
 #include <sys/percpu.h>
@@ -66,7 +46,6 @@ bool waitq_unlink_locked(struct wait_queue_head *q, struct wait_node *n)
         if (*pp == n) {
             *pp = n->next;
             if (q->tail == n) q->tail = NULL;
-            /* find the new tail when the removed node was the last one */
             if (!n->next) {
                 struct wait_node *t = q->head;
                 while (t && t->next) t = t->next;
@@ -106,7 +85,6 @@ void waitq_park_locked(struct wait_queue_head *q, struct wait_node *n,
     schedule();
     spin_lock_irqsave(&q->lock, flags);
 
-    /* A waker normally popped us; a signal wake leaves the node linked. */
     if (n->queued) waitq_unlink_locked(q, n);
     t->no_signal_wake = false;
     t->state = T_RUNNING;
@@ -129,8 +107,9 @@ void mutex_lock(struct mutex *m)
     struct task *self = current;
     if (!self) panic("mutex_lock without a current task");
     struct cpu_info *ci = this_cpu_data();
-    if (ci && ci->spin_depth)
-        panic("mutex_lock with %u spinlock(s) held", (unsigned)ci->spin_depth);
+    if (ci && ci->preempt_count)
+        panic("mutex_lock with %u preempt-disabled region(s) (%u spinlock(s))",
+              (unsigned)ci->preempt_count, (unsigned)ci->spin_depth);
 
     /* Uncontended: one CAS, no queue lock. */
     struct task *o = __atomic_load_n(&m->owner, __ATOMIC_ACQUIRE);
@@ -159,9 +138,6 @@ void mutex_lock(struct mutex *m)
         waitq_link_locked(&m->waiters, &n);
         waitq_park_locked(&m->waiters, &n, &flags);
 
-        /* Unlock either handed ownership to us or released it to nobody;
-         * in the latter case the loop retries and may win the claim.  A
-         * signal wake lands here with the node already removed. */
         bool mine = (m->owner == self);
         spin_unlock_irqrestore(&m->waiters.lock, flags);
         if (mine) return;
@@ -184,8 +160,6 @@ void mutex_unlock(struct mutex *m)
     if (m->owner != self) panic("mutex_unlock: not the owner");
     struct wait_node *n = waitq_pop_locked(&m->waiters);
     if (n) {
-        /* Direct handoff: the first waiter becomes owner now, so a fresh
-         * contender cannot steal the lock in the gap. */
         struct task *t = n->task;
         m->owner = t;
         if (t->state == T_SLEEPING) {

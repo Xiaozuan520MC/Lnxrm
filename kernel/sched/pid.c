@@ -14,8 +14,6 @@
  * limitations under the License.
  */
 
-/* pid allocation: the monotonic counter and its lock.  Split out of
- * task.c so fork/clone/spawn share the one allocator. */
 #include <sys/sched.h>
 #include <sys/spinlock.h>
 

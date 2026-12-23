@@ -26,18 +26,9 @@
 #include <sys/spinlock.h>
 #include <mm/pagefault.h>
 #include <mm/mm.h>
+#include <mm/vma.h>
 
-/* ---- keyboard: IRQ1's stub ----
- *
- * The broker owns every 0x60 read.  ps2_irq_pump() takes at most one
- * non-AUX byte under ps2_lock, refuses while the ring3 driver is in its
- * claim window, and routes the byte to that module's dipc ring or to the
- * kernel decoder.  Keeping the read and the route in one critical section
- * is what stops IRQ1/IRQ12/release-drain from double-reading OBF or
- * reordering two scancodes across CPUs. */
-/* kbd_info bookkeeping: keys the ring accepted vs. lost to a full ring,
- * and how many scancodes IRQ1 ever carried (the keyboard detector).
- * All monotonic, atomic, never reset. */
+/* ---- keyboard: IRQ1's stub */
 static volatile u32 in_pushed, in_dropped, kbd_scans;
 
 void kbd_irq_handler(struct intr_frame *f)
@@ -47,17 +38,11 @@ void kbd_irq_handler(struct intr_frame *f)
         __atomic_add_fetch(&kbd_scans, 1u, __ATOMIC_RELAXED);
 }
 
-/* ktest plumbing: one scancode byte down the exact decode path an IRQ1
- * byte takes (the state machine included: shift, capslock, the E0
- * prefix, break codes).  Deliberately *not* a bump of kbd_scans -- that
- * counter means "bytes the hardware carried" (the headless detector), and
- * injection is not hardware, exactly as kbd_inject 35 leaves it alone. */
 void kbd_inject_scancode(u8 sc)
 {
     kbd_process_sc(sc);
 }
 
-/* ---- serial COM1 receive ---- */
 extern int lnxrm_uart_trygetc(void);
 void serial_rx_handler(struct intr_frame *f)
 {
@@ -65,18 +50,10 @@ void serial_rx_handler(struct intr_frame *f)
     while ((c = lnxrm_uart_trygetc()) >= 0) input_push((char)c);
 }
 
-/* ---- ring buffer for console input ---- */
 #define INBUF_SZ 256
 static volatile char inbuf[INBUF_SZ];
 static volatile u32 in_r, in_w;
 
-/* every task blocked in console_read, linked through each task's
- * con_next.  A single slot could only ever hold one reader -- a second arm()
- * threw the first waiter away, so it fell back on its 1-jiffy timeout instead
- * of waking on the key, and two looping readers kept overwriting each other.
- * con_lock guards the list: arm()/disarm() run in process context on any CPU
- * while input_push() runs in the UART ISR (hence irqsave -- see spinlock.h).
- * The lock, not a `volatile` head, is what orders access. */
 static spinlock_t con_lock = SPINLOCK_INIT;
 static struct task *con_waiters;
 
@@ -115,11 +92,6 @@ void input_push(char c)
     __atomic_store_n(&in_w, (in_w + 1) % INBUF_SZ, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&in_pushed, 1u, __ATOMIC_RELAXED);
 
-    /* wake *every* reader, not whoever held the single slot. Detach
-     * the whole chain under the lock, then wake outside it so con_lock is
-     * never held across runqueue_add().  The readers race for the byte; a
-     * loser finds the queue empty, arms again and sleeps -- so the wait
-     * never depends on a timeout. */
     u64 flags;
     spin_lock_irqsave(&con_lock, &flags);
     struct task *w = con_waiters;
@@ -129,14 +101,6 @@ void input_push(char c)
     while (w) {
         struct task *next = w->con_next;
         w->con_next = NULL;
-        /* A task that is still EXECUTING (cpu_id != -1) is inside
-         * console_read's arm-then-recheck window: it has set T_SLEEPING
-         * but has not switched away yet.  Enqueueing it now would let a
-         * second CPU run it while its kernel stack is still live on the
-         * first -- the double-run runqueue_add's contract forbids.  The
-         * byte is already in the ring, so that task's own recheck (or its
-         * 1-jiffy timeout) sees it; only a sleeper that has genuinely
-         * switched away (cpu_id == -1) is woken here. */
         if (w->state == T_SLEEPING && w->cpu_id == (u32)-1) {
             w->state = T_RUNNABLE;
             runqueue_add(w);
@@ -161,9 +125,6 @@ long kbd_get_byte(void)
     return c == LNXRM_EFAIL ? LNXRM_EAGAIN : c;
 }
 
-/* kbd_inject 35: run bytes through the same input_push() a keystroke
- * would -- waiters wake, the ring is the only consumer-visible effect --
- * and answer how many were accepted (ring-full drops are honest). */
 long kbd_inject_bytes(const char *kbuf, u32 len)
 {
     u32 d0 = __atomic_load_n(&in_dropped, __ATOMIC_RELAXED);
@@ -172,9 +133,6 @@ long kbd_inject_bytes(const char *kbuf, u32 len)
     return (long)len - (long)(d1 - d0);
 }
 
-/* kbd_info 36: counters snapshot.  in_r/in_w are seq_cst singles like the
- * ISR writers; a concurrent SMP inject may skew this by one key, which a
- * stats read is allowed to be. */
 void kbd_stats(struct lnxrm_kbd_info *k)
 {
     u32 r = __atomic_load_n(&in_r, __ATOMIC_SEQ_CST);
@@ -194,10 +152,6 @@ u32 kbd_pending(void)
                   __atomic_load_n(&in_r, __ATOMIC_SEQ_CST)) % INBUF_SZ);
 }
 
-/* ---- central dispatch ---- */
-/* Per-vector interrupt counts (/proc/interrupts, /proc/stat intr line).
- * Bumped with one locked add per entry, which is also what makes the count
- * correct when two CPUs take the same vector concurrently. */
 u64 irq_counts[256];
 u64 irq_cpu_counts[MAX_CPUS][256];
 
@@ -218,16 +172,12 @@ static const char *exc_names[32] = {
 
 extern void ipi_dispatch(u32 vector);
 
-/* ---- IPI vectors (0xF0..0xF3) ---- */
 static bool handle_ipi(struct intr_frame *f)
 {
     if (f->intno < 0xF0 || f->intno > 0xF3) return false;
     ipi_dispatch((u32)f->intno);
     apic_eoi();
-    /* Reschedule IPI (runqueue_add on this CPU) must preempt a
-     * returning-to-user task; without this, APs have no PIT and would only
-     * schedule when the current task voluntarily blocks. */
-    if (current && (f->cs & 3) == 3) sched_maybe_preempt(f);
+    if (current) sched_maybe_preempt(f);
     return true;
 }
 
@@ -238,14 +188,7 @@ static u64 cr2_read(void)
     return v;
 }
 
-/* ---- #PF page-table diagnostics ----
- * The report wants the same four-slot walk twice: once BEFORE anything is
- * printed (kprintf costs serial milliseconds and any CPU can write memory
- * in that window, so the first pass is the closest thing to the fault
- * moment) and once after, so the two lines can be compared.  Both passes
- * keep the table pointer of every level, not just the entry, so "read it
- * again" reads through the snapshot's own pointers rather than through
- * whatever the root points at now. */
+/* ---- #PF page-table diagnostics */
 struct pf_walk {
     u64 idx[4];  /* slot at pml4 / pdp / pd / pt */
     u64 e[4];    /* entry read there -- 0 when the level above was absent */
@@ -269,18 +212,12 @@ static struct pf_walk pf_walk(u64 root, u64 va)
     return w;
 }
 
-/* One slot re-read after the snapshot line, through the table the
- * snapshot captured.  Level 0 is read unconditionally -- it is the pml4
- * itself, which has no level above it to gate on. */
 static u64 pf_slot_again(const struct pf_walk *w, int lvl)
 {
     if (lvl == 0) return w->tbl[0][w->idx[0]];
     return w->e[lvl] ? w->tbl[lvl][w->idx[lvl]] : 0;
 }
 
-/* How much of a leaf page is alive: a wholesale zeroing means the frame
- * was repurposed (double alloc / memset), a lone zero entry means a
- * precise unmap hit it. */
 static int pf_leaf_alive(const u64 *l1)
 {
     int alive = 0;
@@ -288,171 +225,172 @@ static int pf_leaf_alive(const u64 *l1)
     return alive;
 }
 
-/* `pfx` labels whose root this walk came from: "" for current->mm->pml4 (the
- * shape the log has always had) and "cr3 " for the table the CPU is
- * actually paging with, printed alongside it on a desync. */
-static void pf_walk_print(const struct pf_walk *w, const char *pfx)
+/* A protection fault is decided by the weakest level: print U/W/NX per level. */
+static void pf_walk_print(const struct pf_walk *w, const char *pfx, u32 cpu, u32 pid)
 {
     static const char *lvl_name[4] = {"pml4", "pdp", "pd", "pt"};
     for (int lvl = 0; lvl < 4; lvl++) {
         if (lvl && !(w->e[lvl - 1] & 1)) break; /* never reached: stop */
-        kprintf("[exception] walk %s%s[%u]=%p\n", pfx, lvl_name[lvl],
-                (unsigned)w->idx[lvl], (void *)w->e[lvl]);
-        if (lvl == 3) /* leaf page: how much of it survived */
-            kprintf("[exception] %sL1@%p alive=%d/512\n", pfx,
-                    (void *)PHYS_TO_VIRT(w->e[2] & ~0xfffUL),
-                    pf_leaf_alive(w->tbl[3]));
+        kprintf_unlocked("[pf c%u p%u] %s%s[%u]=%#lx U%u W%u N%u\n", cpu, pid, pfx,
+                         lvl_name[lvl], (unsigned)w->idx[lvl],
+                         (unsigned long)w->e[lvl], (unsigned)!!(w->e[lvl] & PG_U),
+                         (unsigned)!!(w->e[lvl] & PG_W),
+                         (unsigned)!!(w->e[lvl] & PG_NX));
+        if (lvl == 3) /* leaf table: how much of it survived */
+            kprintf_unlocked("[pf c%u p%u] %sL1=%#lx alive=%d/512\n", cpu, pid, pfx,
+                             (unsigned long)(w->e[2] & ~0xfffUL),
+                             pf_leaf_alive(w->tbl[3]));
     }
 }
 
-/* Decode the #PF error code so a WP/SMAP regression is readable straight
- * from the log: P=1+W=1+U=0 is a ring-0 store to a read-only page OR a
- * SMAP violation -- identical error codes.  Tell them apart: f->rflags is
- * the hardware-pushed pre-clac value, so AC=1 means a STAC window was
- * open (SMAP disarmed -> must be WP); AC=0 plus a user-space cr2 means
- * the store/load had no window at all -> SMAP (or WP against a RO page). */
-static void pf_error_print(struct intr_frame *f, u64 cr2)
+static void pf_error_print(const struct intr_frame *f, u64 cr2, u32 cpu, u32 pid)
 {
-    kprintf("[exception] #PF %s%s%s%s%s\n",
-            (f->err & 1) ? "protection" : "not-present",
-            (f->err & 2) ? ", write" : ", read",
-            (f->err & 4) ? ", user" : ", supervisor",
-            (f->err & 8) ? ", reserved-bit" : "",
-            (f->err & 16) ? ", instr-fetch" : "");
+    kprintf_unlocked("[pf c%u p%u] %s%s%s%s%s\n", cpu, pid,
+                     (f->err & 1) ? "protection" : "not-present",
+                     (f->err & 2) ? ", write" : ", read",
+                     (f->err & 4) ? ", user" : ", supervisor",
+                     (f->err & 8) ? ", reserved-bit" : "",
+                     (f->err & 16) ? ", instr-fetch" : "");
     if ((f->err & 7) != 3) return;
 
     if (f->rflags & (1UL << 18))
-        kprintf("[exception] ring-0 store to a read-only page (CR0.WP, "
-                "AC=1 so SMAP was open)\n");
+        kprintf_unlocked("[pf] ring-0 store to a RO page (CR0.WP, AC=1)\n");
     else if (cr2 >= USER_BASE && cr2 <= USER_MAX_VMA)
-        kprintf("[exception] supervisor %s to a user page with AC=0: "
-                "missing STAC window (SMAP) or store to a RO user page "
-                "(CR0.WP)\n",
-                (f->err & 2) ? "store" : "load");
+        kprintf_unlocked("[pf] ring-0 %s to a user page with AC=0 "
+                         "(SMAP) or to a RO page (CR0.WP)\n",
+                         (f->err & 2) ? "store" : "load");
     else
-        kprintf("[exception] ring-0 store to a read-only page "
-                "(CR0.WP)\n");
+        kprintf_unlocked("[pf] ring-0 store to a read-only page (CR0.WP)\n");
 }
 
-/* The table state itself, read twice with the serial traffic in between
- * so a printout can be compared line by line, plus the hardware state
- * around the walk (PCID leftovers, cache mode).  Diagnostic only: nothing
- * here decides what the fault does. */
-static void pf_tables_dump(u64 cr2)
+/* what the mm thinks cr2 should be -- gathered before print_lock is taken */
+struct pf_hint {
+    bool has;
+    u64 start, end;
+    u32 prot;
+    bool file;
+};
+
+static struct pf_hint pf_hint_get(u64 cr2)
+{
+    struct pf_hint h = {0};
+    struct vma *v = current ? vma_find(current, cr2) : NULL;
+    if (!v) return h;
+    h.has = true;
+    h.start = v->start;
+    h.end = v->end;
+    h.prot = v->prot;
+    h.file = v->file != NULL;
+    return h;
+}
+
+static void pf_tables_dump(u64 cr2, u64 err, const struct pf_hint *h)
 {
     if (!current) return;
 
+    u32 cpu = 0;
+    struct cpu_info *ci = this_cpu_data();
+    if (ci) cpu = ci->id;
+    u32 pid = current->pid;
+
     u64 cr3 = 0;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    struct task *owner = (cr3 != current->mm->pml4) ? task_find_by_pml4(cr3) : NULL;
 
-    /* BOTH roots, walked at the same instant: the task's own table and the
-     * one the CPU is really paging with.  Walking only current->mm->pml4 would
-     * print "present" (from this walk) and "not-present" (from the
-     * hardware) for the same address on a CR3 desync -- the walk that
-     * matters would never be shown. */
-    struct pf_walk snap = pf_walk(current->mm->pml4, cr2);
-    struct pf_walk csnap = pf_walk(cr3, cr2);
-    kprintf("[exception] snapshot cr3=%p match=%d pml4[e]: %p %p %p %p\n",
-            (void *)cr3, (int)(cr3 == current->mm->pml4), (void *)snap.e[0],
-            (void *)snap.e[1], (void *)snap.e[2], (void *)snap.e[3]);
+    kprintf_unlocked("[pf c%u p%u] err=%#lx cr2=%#lx cr3=%#lx mm=%#lx match=%d\n",
+                     cpu, pid, err, (unsigned long)cr2, (unsigned long)cr3,
+                     (unsigned long)current->mm->pml4,
+                     (int)(cr3 == current->mm->pml4));
 
-    __asm__ volatile("mfence" ::: "memory");
-    kprintf("[exception] live-now gfns: %p %p %p %p\n",
-            (void *)pf_slot_again(&snap, 0), (void *)pf_slot_again(&snap, 1),
-            (void *)pf_slot_again(&snap, 2), (void *)pf_slot_again(&snap, 3));
-    kprintf("[exception] cr3=%p current->mm->pml4=%p%s\n", (void *)cr3,
-            (void *)current->mm->pml4,
-            cr3 == current->mm->pml4 ? " (match)" : " (*MISMATCH*)");
+    struct pf_walk sn = pf_walk(current->mm->pml4, cr2);
+    kprintf_unlocked("[pf c%u p%u] again %#lx %#lx %#lx %#lx\n", cpu, pid,
+                     (unsigned long)pf_slot_again(&sn, 0),
+                     (unsigned long)pf_slot_again(&sn, 1),
+                     (unsigned long)pf_slot_again(&sn, 2),
+                     (unsigned long)pf_slot_again(&sn, 3));
 
-    /* The walk again, live, through the same high-half alias the C
-     * walkers use (a raw low-half read is the identity alias, which is not
-     * a guarantee of what the C walk actually reads). */
     struct pf_walk now = pf_walk(current->mm->pml4, cr2);
-    pf_walk_print(&now, "");
-    kprintf("[exception] vmm_translate_in=%p\n",
-            (void *)vmm_translate_in(current->mm->pml4, cr2));
+    pf_walk_print(&now, "", cpu, pid);
+    kprintf_unlocked("[pf c%u p%u] translate=%#lx\n", cpu, pid,
+                     (unsigned long)vmm_translate_in(current->mm->pml4, cr2));
+
+    if (h->has)
+        kprintf_unlocked("[pf c%u p%u] vma %#lx-%#lx prot=%u file=%d\n", cpu, pid,
+                         (unsigned long)h->start, (unsigned long)h->end, h->prot,
+                         (int)h->file);
+    else
+        kprintf_unlocked("[pf c%u p%u] vma none\n", cpu, pid);
 
     if (cr3 != current->mm->pml4) {
-        /* The table the hardware actually used, plus who owns it.  A named
-         * owner = paging with another task's live tables; NONE = no live
-         * task claims that root, i.e. it was destroyed (execve frees the
-         * old pml4) and the frame has been recycled -- the CPU is walking
-         * garbage and every answer below this line describes the wrong
-         * table. */
-        pf_walk_print(&csnap, "cr3 ");
-        kprintf("[exception] vmm_translate_in(cr3)=%p\n",
-                (void *)vmm_translate_in(cr3, cr2));
-        struct task *owner = task_find_by_pml4(cr3);
+        struct pf_walk csn = pf_walk(cr3, cr2);
+        pf_walk_print(&csn, "cr3 ", cpu, pid);
         if (owner)
-            kprintf("[exception] cr3 owner: pid=%u name=%s state=%d%s\n",
-                    owner->pid, owner->name, (int)owner->state,
-                    owner == current ? " (=current)" : "");
+            kprintf_unlocked("[pf c%u p%u] cr3 owner pid=%u name=%s state=%d\n", cpu,
+                             pid, owner->pid, owner->name, (int)owner->state);
         else
-            kprintf("[exception] cr3 owner: NONE -- root %p belongs to no "
-                    "live task (destroyed / recycled)\n", (void *)cr3);
+            kprintf_unlocked("[pf c%u p%u] cr3 owner none (dead/recycled root)\n",
+                             cpu, pid);
     }
 
-    u64 cr0 = 0, cr4 = 0;
-    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    u64 cr4 = 0, efer = 0;
+    u32 pkru = 0;
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
-    kprintf("[exception] cr3.low=%#lx cr0=%p (CD=%d NW=%d) cr4=%p "
-            "(PCIDE=%d SMAP=%d PSE=%d PAE=%d)\n",
-            (unsigned long)(cr3 & 0xfff), (void *)cr0,
-            (int)(!!(cr0 & (1UL << 30))), (int)(!!(cr0 & (1UL << 29))),
-            (void *)cr4, (int)(!!(cr4 & (1UL << 17))),
-            (int)(!!(cr4 & (1UL << 21))), (int)(!!(cr4 & (1UL << 4))),
-            (int)(!!(cr4 & (1UL << 5))));
+    efer = rdmsr(MSR_IA32_EFER);
+    __asm__ volatile("xor %%ecx, %%ecx; rdpkru" : "=a"(pkru)::"ecx", "edx");
+    kprintf_unlocked("[pf c%u p%u] cr4=%#lx SMEP=%d SMAP=%d PKE=%d NXE=%d pkru=%#x\n",
+                     cpu, pid, (unsigned long)cr4, (int)!!(cr4 & (1UL << 20)),
+                     (int)!!(cr4 & (1UL << 21)), (int)!!(cr4 & (1UL << 22)),
+                     (int)!!(efer & EFER_NXE), pkru);
 
     if (!(now.e[2] & 1)) return;
-    /* The same L1 read through BOTH mappings of the frame: WB alias vs
-     * the boot identity map.  A disagreement means the CPU is serving one
-     * of them a stale cache line.  Then a WBINVD and one re-read says
-     * which side is the truth. */
     u64 pa1 = now.e[2] & ~0xfffUL;
     volatile u64 *via_alias = (volatile u64 *)PHYS_TO_VIRT(pa1 + now.idx[3] * 8);
     volatile u64 *via_low = (volatile u64 *)(pa1 + now.idx[3] * 8);
     u64 a1 = *via_alias, l1 = *via_low;
     __asm__ volatile("wbinvd" ::: "memory");
     u64 a2 = *via_alias;
-    kprintf("[exception] leaf pa=%p pt[%u]: alias=%p low=%p; "
-            "after wbinvd alias=%p\n",
-            (void *)pa1, (unsigned)now.idx[3], (void *)a1, (void *)l1,
-            (void *)a2);
+    kprintf_unlocked("[pf c%u p%u] leaf pt=%#lx alias=%#lx low=%#lx wbinvd=%#lx\n",
+                     cpu, pid, (unsigned long)pa1, (unsigned long)a1,
+                     (unsigned long)l1, (unsigned long)a2);
 }
 
-/* Everything an exception prints, in the order the log has always had it:
- * header, #PF decode, #PF tables, the task, and -- for a #UD -- the bytes
- * the CPU actually decoded from.  The last one is what tells "the text is
- * bad" from "control was transferred there (bad frame, wild jump)" in a
- * single line. */
 static void exception_report(struct intr_frame *f, u64 cr2)
 {
-    kprintf("\n[exception] %s (%d) err=%#lx rip=%#lx rsp=%#lx cr2=%#lx\n",
-            exc_names[f->intno & 31], (int)f->intno, f->err, f->rip, f->ussp,
-            cr2);
+    unsigned char b[8] = {0};
+    bool have_b = false;
+    struct pf_hint h = {0};
+    u32 cpu = 0;
+    struct cpu_info *ci = this_cpu_data();
+    if (ci) cpu = ci->id;
+
+    /* gathers that take other locks happen before print_lock is taken */
+    if (f->intno == 6 && copy_from_user(b, (const void *)f->rip, sizeof b) == 0)
+        have_b = true;
+    if (f->intno == 14) h = pf_hint_get(cr2);
+
+    u64 lk;
+    console_out_lock(&lk);
+    kprintf_unlocked("\n[exception] c%u %s (%d) err=%#lx rip=%#lx rsp=%#lx "
+                     "cr2=%#lx\n",
+                     cpu, exc_names[f->intno & 31], (int)f->intno,
+                     (unsigned long)f->err, (unsigned long)f->rip,
+                     (unsigned long)f->ussp, (unsigned long)cr2);
     if (f->intno == 14) {
-        pf_error_print(f, cr2);
-        pf_tables_dump(cr2);
+        pf_error_print(f, cr2, cpu, current ? current->pid : 0);
+        pf_tables_dump(cr2, f->err, &h);
     }
     if (current)
-        kprintf("[exception] task pid=%u name=%s cs=%#lx ss=%#lx\n",
-                current->pid, current->name, f->cs, f->usss);
-
-    if (f->intno == 6) {
-        unsigned char b[8];
-        if (copy_from_user(b, (const void *)f->rip, sizeof b) != 0) return;
-        kprintf("[exception] text@rip:");
-        for (unsigned i = 0; i < sizeof b; i++) kprintf(" %02x", b[i]);
-        kprintf("\n");
+        kprintf_unlocked("[exception] c%u task pid=%u name=%s cs=%#lx ss=%#lx\n",
+                         cpu, current->pid, current->name, (unsigned long)f->cs,
+                         (unsigned long)f->usss);
+    if (have_b) {
+        kprintf_unlocked("[exception] text@rip:");
+        for (unsigned i = 0; i < sizeof b; i++) kprintf_unlocked(" %02x", b[i]);
+        kprintf_unlocked("\n");
     }
+    console_out_unlock(lk);
 }
 
-/* A fault from user mode must kill the offending process, not panic the
- * whole kernel (this is what SIGSEGV/SIGILL/... are for).  Returns true
- * when the frame was redirected into a handler -- the caller iretq's back
- * to user mode and runs it there; false means "not a user-mode fault",
- * after which the only thing left to do is panic.  sys_exit() is noreturn,
- * so every path that kills falls out of the bottom of this function. */
 static bool fault_to_signal(struct intr_frame *f)
 {
     if (!current || (f->cs & 3) != 3) return false;
@@ -466,17 +404,9 @@ static bool fault_to_signal(struct intr_frame *f)
         sig = SIGBUS;
     kprintf("[exception] user fault -> sig %d pid=%u\n", sig, current->pid);
 
-    /* A handler installed with sigaction() must win over the default
-     * disposition, otherwise SIGSEGV/SIGILL/SIGFPE are uncatchable and
-     * sigaction() is a lie.  Redirect to the handler the same way any
-     * other deliverable signal does.  sig_in_handler keeps a fault inside
-     * the handler from recursing forever: the second one kills it. */
     void *h = current->sig->handlers[sig];
     bool catchable = h != SIG_DFL && h != SIG_IGN && !current->sig_in_handler &&
                      !(current->sig_blocked & (1ULL << sig));
-    /* sigreturn puts rip back on the faulting instruction.  If it faults
-     * again at the very same RIP the handler did not fix the problem, so
-     * kill instead of looping forever. */
     if (!catchable || current->sig_fault_rip == f->rip) sys_exit(-sig);
 
     current->sig_fault_rip = f->rip;
@@ -498,30 +428,12 @@ static void kernel_context_dump(struct intr_frame *f)
     kprintf("\n");
 }
 
-/* ---- hardware interrupt path ---- */
 static void irq_path(struct intr_frame *f)
 {
     int irq = f->intno - 32;
-    /* current->tf is the frame this task will iretq THROUGH to get back to
-     * user mode -- sys_fork() copies it, sys_execve() rewrites its rip/ussp,
-     * signal.c() redirects it (see the contract at signal.c:159).  An IRQ
-     * that arrived in ring 0 pushed a frame that is discarded on the way
-     * back INTO the kernel, so publishing it here hands those callers a
-     * frame nobody returns through. made the HBA interrupt-driven,
-     * which put an IRQ inside exactly the syscall that matters:
-     * sys_execve() then wrote {rip=entry, ussp=sp} into the dead IRQ
-     * frame, the live syscall frame kept /bin/init's "int 0x80" return
-     * address, and iretq re-entered that address in the address space
-     * execve had just installed -- /bin/sh died with #UD at a rip that was
-     * not even an instruction boundary in its own text.  Only a user-mode
-     * frame IS that frame, so only one is published. */
     if (current && current->pid != 0 && (f->cs & 3) == 3) current->tf = f;
 
     if (irq >= 0 && irq < 16) {
-        /* EOI BEFORE the handler: handlers such as the PIT tick may call
-         * schedule() and switch away; a delayed EOI would leave the LAPIC
-         * ISR bit set and stall this vector until the interrupted task
-         * resumes (losing ticks / hanging idle's hlt). */
         apic_eoi();
         irq_handler_t h = irq_get_handler(irq);
         if (h) h(f);
@@ -529,8 +441,40 @@ static void irq_path(struct intr_frame *f)
         kprintf("stray vector %d\n", (int)f->intno);
     }
 
-    /* deliver pending signals on every return path to user mode */
     if (current && (f->cs & 3) == 3) do_signal_check(current);
+}
+
+/* A fixer that says "fixed" but leaves the page broken loops forever with no
+ * output at all: count repeats at one address and let the fault kill the task. */
+struct pf_loop {
+    u64 cr2;
+    u32 pid;
+    u32 n;
+};
+static struct pf_loop pf_loops[MAX_CPUS];
+
+static bool pf_loop_fixed(struct intr_frame *f, u64 cr2)
+{
+    if ((f->cs & 3) != 3) return false;
+    struct cpu_info *ci = this_cpu_data();
+    struct pf_loop *lp = &pf_loops[(ci && ci->id < MAX_CPUS) ? ci->id : 0];
+    u32 pid = current ? current->pid : 0;
+
+    if (!page_fault_try_fix(f, cr2)) {
+        lp->n = 0;
+        return false;
+    }
+    if (lp->cr2 == cr2 && lp->pid == pid) {
+        if (++lp->n < 64) return true;
+        lp->n = 0;
+        kprintf("[pf] loop pid=%u cr2=%#lx err=%#lx: fixer says fixed, page "
+                "stays broken\n", pid, (unsigned long)cr2, (unsigned long)f->err);
+        return false;
+    }
+    lp->cr2 = cr2;
+    lp->pid = pid;
+    lp->n = 1;
+    return true;
 }
 
 void isr_common(struct intr_frame *f)
@@ -543,12 +487,6 @@ void isr_common(struct intr_frame *f)
                                __ATOMIC_RELAXED);
     }
 
-    /* Ring-0 entry: drop EFLAGS.AC unconditionally (when SMAP exists).
-     * Userspace owns AC and may have set it with POPF; entering the kernel
-     * with AC=1 would let the very next user-page access bypass SMAP.
-     * Hardware preserves AC across the iretq back (the frame carries the
-     * user's original flags), so userspace loses nothing.  CLAC #UDs while
-     * CR4.SMAP=0, hence the gate. */
     if (g_smap) __asm__ volatile("clac" ::: "memory");
 
     if (handle_ipi(f)) return;
@@ -557,20 +495,7 @@ void isr_common(struct intr_frame *f)
         u64 cr2 = 0;
         if (f->intno == 14) {
             cr2 = cr2_read();
-            /* try to RESOLVE the fault (lazy stack growth) before
-             * reporting or killing.  Only a user-mode fault is a
-             * candidate; a kernel #PF (a bug) or an unfixable fault falls
-             * through to the safe report+kill below.  A fixed fault is
-             * silent -- iretq simply retries the instruction, now that
-             * the page exists. */
-            if ((f->cs & 3) == 3 && page_fault_try_fix(f, cr2)) return;
-            /* A ring-0 store through copy_to_user() can meet a page that a
-             * sibling thread re-COW'd (fork write-protects every writable
-             * page) AFTER user_ptr_writable() cleared it.  That store is a
-             * legitimate write to this task's own memory, so break the COW
-             * and retry instead of dying -- the same fix the ring-3 path
-             * makes.  Only a present, read-only, supervisor WRITE inside
-             * user space qualifies; anything else is still a kernel bug. */
+            if (pf_loop_fixed(f, cr2)) return;
             if ((f->cs & 3) != 3 && (f->err & 3) == 3 && current &&
                 vmm_is_user_range(cr2, cr2 + 1)) {
                 u64 pg = cr2 & ~4095ULL;

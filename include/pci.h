@@ -21,13 +21,8 @@
 extern "C" {
 #endif
 
-/* returns nonzero when the device is claimed */
 typedef int (*pci_match_fn)(void *ctx, u8 bus, u8 dev, u8 fn, u16 vendor, u16 devid, u8 base_class);
 
-/* Fixed-size device table filled by pci_scan(): what the firmware exposed
- * is enumerated once, then drivers look devices up instead of re-reading
- * configuration space.  C56's guard lives in pci_scan: without a host
- * bridge at 00:00.0 the table stays empty. */
 #define PCI_MAX_DEVICES 32
 struct pci_device {
     u8 bus, dev, fn;
@@ -46,11 +41,8 @@ const struct pci_device *pci_device_at(u32 i);
 u32 pci_read(u8 bus, u8 dev, u8 fn, u8 off);
 void pci_write(u8 bus, u8 dev, u8 fn, u8 off, u32 val);
 
-/* AHCI/SATA controller (kernel/drivers/ahci/) — a PCI class 01h/06h device. */
 void ahci_init(void);
 #ifdef CONFIG_KTEST
-/* one transfer, counted by the interrupt that retires it. See the
- * definition for the return contract (>0 pass, 0 fail, <0 skip). */
 int ahci_irq_selftest(void);
 #endif
 

@@ -37,7 +37,7 @@ blk_io_read/write：每设备 io_lock + FIFO 队列
 | `kernel/fs/sysfs.c` | kobject 模型与内建 `/sys` | `kobject_create/add/del/put/find`、`sysfs_init`、`sysfs_ops` |
 | `kernel/fs/seq_file.c` | 迭代器到字节流的适配层 | `seq_open`、`seq_read`、`seq_printf`、`seq_close` |
 | `kernel/fs/pipe.c` | 字节流管道 | `sys_pipe`、`pipe_read`、`pipe_write` |
-| `kernel/fs/shm.c` | 命名共享内存 | `sys_shm_open`、`sys_shm_unlink` |
+| `kernel/ipc/shm.c` | 命名共享内存 | `sys_shm_open`、`sys_shm_unlink` |
 | `kernel/ipc/dipc.c` | 驱动 IPC 通道 | `sys_dipc_open`、`sys_dipc_send`、`sys_dipc_recv` |
 | `kernel/fs/blk_cache.c` | 块缓存与请求队列入口 | `blk_cache_read/write`、`blk_cache_flush`、`blk_io_read/write` |
 | `kernel/fs/mbr.c` | MBR/GPT 解析 | `mbr_parse`、`gpt_parse`、`mbr_get_partition` |

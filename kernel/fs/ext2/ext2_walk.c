@@ -14,19 +14,12 @@
  * limitations under the License.
  */
 
-/* The one path walker: split a mutation path into parent+name, resolve a
- * path to an inode (following symlinks with an iterative restart), and the
- * directory-chain helper.  Split out of ext2_dir.c so lookup and mutation
- * callers share exactly one interpretation of a path. */
 #include <fs/ext2.h>
 #include <internal/ext2_internal.h>
 
 int ext2_split_path(const char *path, struct ext2_split *sp)
 {
     while (*path == '/') path++;
-    /* Trailing slashes are punctuation, not name: "st_d/" names "st_d".
-     * Measured against `end` rather than a terminator, because sp->name
-     * points into the caller's string, which must not be written to. */
     size_t end = strlen(path);
     while (end && path[end - 1] == '/') end--;
     if (!end) return LNXRM_EINVAL; /* the root is not a name */
@@ -51,10 +44,6 @@ int ext2_split_path(const char *path, struct ext2_split *sp)
     return 0;
 }
 
-/* "." and ".." are entries every directory already carries, so lookup
- * answers them straight from the dot records -- but a mutation that created,
- * removed or renamed one would rewrite those very records, and POSIX says
- * EINVAL for it.  Every mutating callback runs this after the split. */
 bool ext2_split_is_dot(const struct ext2_split *sp)
 {
     if (sp->nlen == 1) return sp->name[0] == '.';
@@ -71,7 +60,6 @@ bool is_dot(const u8 *p, u32 nlen) { return name_is(p, nlen, ".", 1); }
 bool is_dotdot(const u8 *p, u32 nlen) { return name_is(p, nlen, "..", 2); }
 
 
-/* Is the rest of the path nothing but separators? */
 bool ext2_path_rest_is_slash(const char *p)
 {
     while (*p) {
@@ -81,18 +69,6 @@ bool ext2_path_rest_is_slash(const char *p)
     return true;
 }
 
-/* Resolve `path` to an inode, following symlinks in every component before
- * the last and -- when follow_last is set -- in the last one too.  This is
- * the one path walker: lookup, resolve_dir, lstat and readlink all call it,
- * so "what does a link mean here" has a single answer.
- *
- * A symlink restarts the walk from the volume root with its target spliced
- * in place: an absolute target replaces the path, a relative one is joined
- * to the directory that holds the link (the `prefix` built on the way
- * down).  Restarts are iterative rather than recursive -- the kernel stack
- * is 32 KiB and a chain of eight links must not eat it.  Every splice is
- * bounded by EXT2_PATH_MAX, and a target by EXT2_SYMLINK_MAX, so no link
- * can make resolution run off a fixed buffer. */
 int ext2_walk(struct ext2_mount *fs, const char *path, bool follow_last,
                      u32 *out)
 {
@@ -111,8 +87,6 @@ int ext2_walk(struct ext2_mount *fs, const char *path, bool follow_last,
 
 restart:;
     u32 cur = EXT2_ROOT_INO;
-    /* `prefix` is the resolved directory holding the component under
-     * examination; a relative symlink target is joined to it. */
     size_t pi = 1;
     prefix[0] = '/';
     prefix[1] = 0;
@@ -155,9 +129,6 @@ restart:;
         int rc = ext2_dir_find(fs, cur, p, nlen, &child, NULL, NULL);
         if (rc) return rc;
 
-        /* The inode's own mode is authoritative: a tool that left the
-         * directory entry's type byte empty must not turn a real link or
-         * directory into a plain file. */
         struct ext2_inode cin;
         rc = ext2_read_inode(fs, child, &cin);
         if (rc) return rc;
@@ -181,9 +152,6 @@ restart:;
             memcpy(next + nl, target, tlen);
             nl += tlen;
             if (!final || trailing) {
-                /* The link is followed but what came after it (a trailing
-                 * slash, or the remaining components) still has to be
-                 * resolved against the target. */
                 size_t rest = strlen(e);
                 if (nl + rest + 1 > sizeof(next)) return LNXRM_ENAMETOOLONG;
                 memcpy(next + nl, e, rest + 1);
@@ -195,9 +163,6 @@ restart:;
         }
 
         if (fmt != EXT2_S_IFDIR) {
-            /* A non-directory may only end the walk, and "file/" is not a
-             * way to name a file (POSIX: the trailing slash asks for a
-             * directory). */
             if (!final) return LNXRM_ENOTDIR;
             if (trailing) return LNXRM_ENOTDIR;
             *out = child;
@@ -218,8 +183,6 @@ restart:;
     return 0;
 }
 
-/* Walk `path` as a chain of directories, returning its inode.  "" is the
- * mount root; a component that resolves to a non-directory is ENOTDIR. */
 int ext2_resolve_dir(struct ext2_mount *fs, const char *path, u32 *ino)
 {
     u32 got = 0;

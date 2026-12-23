@@ -14,13 +14,6 @@
  * limitations under the License.
  */
 
-/* Spinlock: busy-wait mutual exclusion for SMP.
- * The irqsave variant is the default: most locks in this kernel can be
- * taken from interrupt context (handlers print, the tick calls the
- * scheduler), so a lock held with interrupts on would self-deadlock when
- * the same CPU re-enters it from an IRQ.  Locks that may sleep (the FS
- * mutation sequences) are `struct mutex` in <sys/wait.h> instead.
- * static initialization goes through SPINLOCK_INIT. */
 #pragma once
 #include <types.h>
 
@@ -40,8 +33,6 @@ void spin_lock_irqsave(spinlock_t *l, u64 *flags);
 /* Restore old IF and release lock. */
 void spin_unlock_irqrestore(spinlock_t *l, u64 flags);
 
-/* panic path: acquire only when free, never wait. Same irqsave
- * contract; false denies without touching the lock. */
 bool spin_trylock_irqsave(spinlock_t *l, u64 *flags);
 
 #ifdef __cplusplus

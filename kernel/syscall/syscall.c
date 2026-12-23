@@ -14,12 +14,6 @@
  * limitations under the License.
  */
 
-/* System call dispatch (nr in rax, args in rdi rsi rdx r10 r8 r9 -- the
- * Linux six-register layout).  Two doors reach it: the `syscall`
- * instruction through entry_SYSCALL_64 (the one userland uses) and
- * `int 0x80` through isr128, kept as the compatibility gate.  Both build
- * the same struct intr_frame, which is why nothing below knows or cares
- * which one it was entered from. */
 #include <sys/vfs.h>
 #include <sys/dev.h>
 #include <sys/pipe.h>
@@ -35,24 +29,9 @@
 #include <mm/vma.h>
 #include <internal/syscall_internal.h>
 
-/* ================= dispatch =================
- *
- * One row per system call: the entry point, the gates that must answer
- * before it runs, and the name those gates print when they refuse.  The
- * h_* functions live in the family files beside this one (sys_file.c,
- * sys_proc.c, sys_cred.c, sys_misc.c) and are only the frame-to-C
- * translation -- one call wide, no dispatch logic of their own.
- *
- * Adding a call: a number in lnxrm_syscalls.def, one wrapper, one row
- * here.  LNXRM_SYSCALL_LAST is the table's bound, so every number above
- * it still answers ENOSYS without needing a row of its own. */
 typedef long (*sys_fn)(struct intr_frame *f, u64 a3);
 
 enum {
-    /* the process table and the block-device list enumerate
-     * everyone else's state, and so does every raw device surface that
-     * names a kernel object -- one CAP_SYS_ADMIN receipt each, printed by
-     * cap_gate naming the row that said no. */
     GATE_ADMIN = 1u << 0,
 };
 
@@ -62,9 +41,6 @@ struct sysent {
     const char *name; /* what a refused gate reports */
 };
 
-/* The table itself, in lnxrm_syscalls.def order.  Rows are complete on
- * purpose: clang's -Wmissing-field-initializers (under -Wextra) flags a
- * partial one, so the two zero fields are spelled out rather than left. */
 static const struct sysent sysents[LNXRM_SYSCALL_LAST + 1] = {
     [SYS_read]      = { h_read, 0, NULL },
     [SYS_write]     = { h_write, 0, NULL },
@@ -103,41 +79,19 @@ static const struct sysent sysents[LNXRM_SYSCALL_LAST + 1] = {
     [SYS_reboot]    = { h_reboot, GATE_ADMIN, "reboot" },
     [SYS_chdir]     = { h_chdir, 0, NULL },
     [SYS_getcwd]    = { h_getcwd, 0, NULL },
-    /* 37/38: no gate.  Sharing memory is not a privileged act, and unlike
-     * open/unlink these never name anything on a volume -- the table they
-     * look in is their own (kernel/fs/shm.c), so there is no path a caller
-     * could aim at /etc to worry about. */
     [SYS_shm_open]  = { h_shm_open, 0, NULL },
     [SYS_shm_unlink] = { h_shm_unlink, 0, NULL },
-    /* 39: no gate.  arch_prctl names nothing but the CALLER's own segment
-     * bases, every address it accepts is confined to ring 3 by
-     * USER_MAX_VMA, and there is no object here another process could aim
-     * at -- so the only thing a "capability" would be gating is a program
-     * editing its own TLS. */
     [SYS_arch_prctl] = { h_arch_prctl, 0, NULL },
     [SYS_clone]       = { h_clone,       0, NULL },
     [SYS_futex]       = { h_futex,       0, NULL },
-    /* 40: GATE_ADMIN.  Halting, powering off or resetting the machine is an
-     * administrative act -- root passes, a plain user answers -EACCES. */
     [SYS_shutdown]   = { h_shutdown,   GATE_ADMIN, "shutdown" },
-    /* 41/42: GATE_ADMIN.  A mount changes what every path in the system
-     * resolves through (and umount takes a subtree away); the root volume
-     * stays "/" -- neither call can detach it. */
     [SYS_mount]      = { h_mount,      GATE_ADMIN, "mount" },
     [SYS_umount]     = { h_umount,     GATE_ADMIN, "umount" },
-    /* 43..46: no gate.  Creating or inspecting a name is the same
-     * administrative surface open/unlink/stat already expose. */
     [SYS_symlink]     = { h_symlink,     0, NULL },
     [SYS_link]        = { h_link,        0, NULL },
     [SYS_readlink]    = { h_readlink,    0, NULL },
     [SYS_lstat]       = { h_lstat,       0, NULL },
-    /* 47: no gate.  The device decides what a request means and whether it
-     * is allowed; the dispatcher hands it both scalars untouched. */
     [SYS_ioctl]       = { h_ioctl,       0, NULL },
-    /* 50..72: the permission model.  No dispatcher gate on any of them:
-     * each call applies its own credential rule (the set-id transitions in
-     * cred_*, the owner checks in the VFS), and a blanket capability gate
-     * here would make chmod/chown root-only instead of owner-only. */
     [SYS_getuid]      = { h_getuid,      0, NULL },
     [SYS_geteuid]     = { h_geteuid,     0, NULL },
     [SYS_getgid]      = { h_getgid,      0, NULL },
@@ -163,14 +117,11 @@ static const struct sysent sysents[LNXRM_SYSCALL_LAST + 1] = {
     [SYS_faccessat]   = { h_faccessat,   0, NULL },
 };
 
-/* Look the row up, refuse what the gates refuse, then run it.  Register
- * ABI plumbing lives in syscall_entry(); everything after that is this. */
 static long syscall_do(struct intr_frame *f, u64 nr, u64 a3)
 {
     const struct sysent *e = nr <= (u64)LNXRM_SYSCALL_LAST ? &sysents[nr] : NULL;
 
     if (!e || !e->fn) {
-        /* Anything the table does not name: numbers above LNXRM_SYSCALL_LAST. */
         kprintf("[sys] unknown syscall %lu from pid %u\n", (unsigned long)nr,
                 current ? current->pid : 0);
         return LNXRM_ENOSYS;
@@ -183,51 +134,50 @@ static long syscall_do(struct intr_frame *f, u64 nr, u64 a3)
     return e->fn(f, a3);
 }
 
+const char *syscall_name(u64 nr)
+{
+    static const char *const names[] = {
+#define LNXRM_SYS(name, n) [n] = #name,
+#include <lnxrm_syscalls.def>
+#undef LNXRM_SYS
+    };
+    if (nr >= sizeof(names) / sizeof(names[0]) || !names[nr]) return "?";
+    return names[nr];
+}
+
 void syscall_entry(struct intr_frame *f)
 {
-    /* Same ring-0 entry contract as isr_common: a user-set EFLAGS.AC must
-     * not survive into the kernel (it would disable SMAP for everything
-     * below), while the iretq frame restores the user's flags later. */
     if (g_smap) __asm__ volatile("clac" ::: "memory");
 
-    /* kxld exists to protect the kernel and never acts as a
-     * user-side client; reaching the syscall path as kxld means a
-     * privilege invariant broke. */
+    __asm__ volatile("sti" ::: "memory");
+
     BUG_ON(current && current->cred.kind == CRED_KXLD);
 
-    if (current) current->tf = f;
+    if (current) {
+        current->tf = f;
+        current->last_sys = (u32)f->rax;
+    }
 
-    /* Third argument = rdx, the third slot of the Linux layout.  It is a
-     * separate parameter only because sysent rows take (frame, a3); the
-     * other five are read out of the frame by the handler that wants them. */
+    /* "diag" boot: the first calls of the first processes say what an unknown
+     * userland expects from this kernel.  Bounded, and off by default. */
+    extern bool diag;
+    static u32 trace_left = 48;
+    if (diag && current && current->pid && trace_left) {
+        trace_left--;
+        kprintf("[sys] p%u nr=%lu %s\n", current->pid, (unsigned long)f->rax,
+                syscall_name(f->rax));
+    }
+
     long ret = syscall_do(f, f->rax, f->rdx);
 
     f->rax = (u64)(long)ret;
     f->rflags |= 0x200;
-    /* Handle pending SIGSTOP/SIGCONT/SIGKILL and default-terminate signals
-     * before iretq back to user mode. */
     if (current && (f->cs & 3) == 3) do_signal_check(current);
 }
 
 #ifdef CONFIG_KTEST
-/* ktest hook: run the dispatch table against caller-built arguments.
- *
- * syscall_entry()'s half of the contract -- CLAC, the kxld BUG_ON, the tf
- * save, the signal check -- is ring-0 *user-entry* plumbing and starts
- * with a ring-3 `syscall` or `int 0x80`, neither of which a kernel
- * self-test can raise on itself.  The other half -- the capability/owner
- * gates, the pointer validation, the per-syscall error codes -- is what the
- * self-test wants, and this calls exactly that half: syscall_do() with a
- * zeroed frame.  Not reachable from user space (it is not a syscall of its
- * own) and built only when CONFIG_KTEST is defined. */
 long syscall_probe(u64 nr, u64 a1, u64 a2, u64 a3)
 {
-    /* The three-argument shape every existing call uses.  mmap is wider
-     * than this now, so its last three arguments default to "no file, no
-     * flags, no offset" -- which is exactly what an anonymous mapping is --
-     * and a test that wants a real descriptor goes through
-     * syscall_probe6().  Zeroing them rather than reading a fresh frame
-     * is what keeps the two-argument callers of SYS_mmap honest. */
     return syscall_probe6(nr, a1, a2, a3, 0, (u64)-1, 0);
 }
 
@@ -235,9 +185,6 @@ long syscall_probe6(u64 nr, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 {
     struct intr_frame f;
 
-    /* Lay the six arguments out exactly where a real entry would have
-     * left them: rdi rsi rdx r10 r8 r9, the Linux six-register layout the
-     * `syscall` instruction's caller uses. */
     memset(&f, 0, sizeof(f));
     f.rax = nr;
     f.rdi = a1;

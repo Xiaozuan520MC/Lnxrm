@@ -21,7 +21,6 @@
 extern "C" {
 #endif
 
-/* ELF64 (usr/include flavor kept minimal) */
 typedef struct {
     u8 e_ident[16];
     u16 e_type, e_machine;
@@ -55,20 +54,10 @@ typedef struct {
 #define PF_W       2
 #define PF_R       4
 
-/* e_type values this loader accepts.  ET_EXEC is linked at absolute
- * addresses and is mapped where it says; ET_DYN is linked at 0 and is
- * mapped at a load bias the kernel picks (elf_place).  Everything else --
- * ET_REL, ET_CORE, a value nobody assigned -- is not an image to run. */
 #define ET_EXEC 2
 #define ET_DYN  3
 
-/* ---- dynamic linking ------------------------------------------------ *
- * The kernel reads PT_INTERP and nothing else from this half: everything
- * below exists for userland's loader (userland/ldso), which walks the
- * dynamic section, loads DT_NEEDED objects and applies relocations.  It
- * shares this header so the two cannot drift apart on structure layout --
- * a wrong Elf64_Dym size would be a silent stack-smash in ldso, not a
- * compile error.                                              */
+/* ---- dynamic linking */
 
 typedef struct {
     u64 d_tag; /* DT_* below */
@@ -93,8 +82,6 @@ typedef struct {
     i64 r_addend;
 } Elf64_Rela;
 
-/* Dynamic section tags.  Only the ones a loader actually consumes; the
- * numbering is the ELF spec's, not ours. */
 #define DT_NULL     0
 #define DT_NEEDED   1  /* a shared object this one depends on */
 #define DT_PLTRELSZ 2  /* bytes of .rela.plt */
@@ -126,10 +113,6 @@ typedef struct {
 #define DF_BIND_NOW 0x8 /* DT_FLAGS: resolve every PLT slot at load */
 #define DF_1_NOW    0x1 /* DT_FLAGS_1: the same request, newer tag */
 
-/* x86-64 relocation types this loader applies.  RELATIVE carries no
- * symbol: it is `*where += load_bias`, which is how an ET_DYN object fixes
- * up its own internal pointers.  GLOB_DAT/JUMP_SLOT look a name up in the
- * global scope -- GOT slots and PLT slots respectively. */
 #define R_X86_64_64       1
 #define R_X86_64_COPY     5
 #define R_X86_64_GLOB_DAT 6
@@ -166,29 +149,18 @@ typedef struct {
 #define STV_PROTECTED 3
 #define SHN_UNDEF  0
 
-/* sysv hash header sitting at DT_HASH: nbucket, nchain, buckets[],
- * chains[].  nchain IS the symbol count, which is what makes a linear
- * name scan possible at all when the object carries no GNU hash. */
 typedef struct {
     u32 nbucket;
     u32 nchain;
-    /* u32 bucket[nbucket]; u32 chain[nchain]; -- flexible tail */
 } Elf64_Hash;
 
-/* GNU hash (DT_GNU_HASH): the header is followed by bloom[bloom_size]
- * 64-bit words, bucket[nbuckets] and a chain[] whose length must be walked
- * (there is no stored symbol count). */
 typedef struct {
     u32 nbuckets;
     u32 symoffset;  /* first symbol index covered by bucket/chain */
     u32 bloom_size; /* number of 64-bit bloom words */
     u32 bloom_shift;
-    /* u64 bloom[bloom_size]; u32 bucket[nbuckets]; u32 chain[]; */
 } Elf64_GnuHash;
 
-/* Symbol versioning (DT_VERSYM + DT_VERDEF/DT_VERNEED).  Offsets inside a
- * Verdef/Verneed are relative to THAT structure, not to the table start --
- * the walkers add them to the current entry, not to the base. */
 typedef struct {
     u16 vd_version;
     u16 vd_flags;
@@ -231,46 +203,15 @@ typedef struct {
 #define VER_FLG_BASE   0x1 /* the Verdef naming the object itself */
 #define VER_FLG_WEAK   0x2
 
-/* kernel/sched/elf.c -- load an ET_EXEC image into address space `pml4`
- * at the addresses it is linked at (load bias 0).  Returns the entry point
- * or 0 on failure; sets *brk_end to the first free byte.  ET_DYN images
- * are refused here -- they need a bias, which is elf_load_dyn()'s job. */
 u64 elf_load(u64 pml4, const void *img, size_t imgsize, u64 *brk_end);
 
-/* Load an ET_DYN image into `pml4` at load bias `bias`: segment p_vaddr
- * lands at bias + p_vaddr, and the returned entry point has the bias
- * applied.  `bias` comes from elf_place(); an ET_EXEC image is refused
- * (it cannot be relocated) and so is a bias that would push any part of
- * the image outside user space.  Returns 0 on failure; *brk_end is only
- * written on success. */
 u64 elf_load_dyn(u64 pml4, const void *img, size_t imgsize, u64 bias, u64 *brk_end);
 
-/* Where `img` will be loaded, so two images can be proved disjoint before
- * either is mapped.  `*cursor` is the first user address not yet claimed;
- * on success it is advanced past this image.  Returns the image's ELF type
- * (ET_EXEC or ET_DYN, which is also which loader to call), and fills *bias
- * with the load bias, plus `lo` and `hi` with the span in LINK addresses --
- * add *bias to either end for the span as it will be mapped (for ET_EXEC the
- * bias is 0, so they already are).  Returns -1 for an image that is not a
- * loadable ELF64, that has no PT_LOAD, or that cannot be placed at *cursor. */
 int elf_place(const void *img, size_t imgsize, u64 *cursor, u64 *bias, u64 *lo,
               u64 *hi);
 
-/* Path of PT_INTERP, NUL-terminated into `out` (capacity `outsz`).
- * Returns 1 when the image names an interpreter, 0 for a static image,
- * and -1 when the segment is malformed (truncated, absurdly long): the
- * caller must turn -1 into ENOEXEC rather than silently running the
- * program without the loader it asked for.  `img` is the whole file, so
- * the path is read straight out of it. */
 int elf_interp_path(const void *img, size_t imgsize, char *out, size_t outsz);
 
-/* Program-header facts execve publishes in the auxiliary vector.  `vaddr`
- * is the table's virtual address in the image's OWN address space: add the
- * load bias from elf_place() to get AT_PHDR (an ET_EXEC image has bias 0,
- * so for it `vaddr` already is the answer).  It is 0 when no PT_LOAD covers
- * the table -- a `-Ttext` link can put the ELF header below USER_BASE,
- * where elf_load skips it, and a program built that way simply has no
- * AT_PHDR to offer.  Returns 0, or -1 when `img` is not a usable ELF64. */
 struct elf_phdrs {
     u64 vaddr;    /* table address in link space; + bias = AT_PHDR */
     u64 entsize;  /* AT_PHENT */
@@ -278,15 +219,6 @@ struct elf_phdrs {
 };
 int elf_get_phdrs(const void *img, size_t imgsize, struct elf_phdrs *out);
 
-/* Memory span the image's PT_LOAD segments occupy, in LINK addresses:
- * [*lo, *hi), page aligned, or -1 when it has none.  Add the load bias
- * from elf_place() for the span as mapped (ET_EXEC has bias 0).
- * execve loads a program and its interpreter into ONE address space, and
- * elf_load() reuses a page that is already mapped instead of failing --
- * so two images whose spans overlap would have their bytes silently merged
- * rather than one of them refused.  This is what proves they cannot: a
- * segment is counted when SOME legal bias could map it, so the answer can
- * only ever over-estimate, never certify a real collision as safe. */
 int elf_image_range(const void *img, size_t imgsize, u64 *lo, u64 *hi);
 
 #ifdef __cplusplus

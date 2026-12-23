@@ -55,7 +55,7 @@
 | 内存 | `brk/mmap/munmap/mprotect` | `kernel/mm/mmap_syscall.c`、`kernel/mm/vma.c` |
 | 文件系统 | `mkdir/unlink/rmdir/rename/stat/lstat/symlink/link/readlink/sync/mount/umount/chdir/getcwd` | `kernel/syscall/sys_file.c`（壳）、`kernel/syscall/sys_misc.c`（mount/umount）、`kernel/fs/vfs/vfs_syscall.c` + 根 fs 的 `fs_ops` |
 | 时间 | `nanosleep/gettimeofday` | `kernel/sched/sleep.c`、`kernel/syscall/sys.c`、`kernel/rtc.c` |
-| IPC | `pipe/shm_open/shm_unlink`（驱动通道走 `/dev/dipc-*`） | `kernel/fs/pipe.c`、`shm.c`、`kernel/ipc/dipc.c` |
+| IPC | `pipe/shm_open/shm_unlink`（驱动通道走 `/dev/dipc-*`） | `kernel/fs/pipe.c`、`kernel/ipc/shm.c`、`kernel/ipc/dipc.c` |
 | 图形 | `ioctl(/dev/fb0)`：`FBIO_INFO/CLEAR/FILL/CHAR/PUTS/FLIP` | `kernel/fs/vfs/vfs_syscall.c`、`kernel/drivers/framebuffer/framebuffer.c` |
 | 输入 | `open/read/write/ioctl(/dev/kbd0,mouse0,input0,ps2-*)` | `kernel/fs/vfs/vfs_syscall.c`、`kernel/drivers/` |
 | 系统 | `uname/reboot/shutdown/arch_prctl` | `kernel/syscall/sys.c`、`kernel/syscall/sys_misc.c`、`arch/x86_64/acpi/acpi.c` |

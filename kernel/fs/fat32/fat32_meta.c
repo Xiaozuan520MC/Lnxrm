@@ -14,13 +14,8 @@
  * limitations under the License.
  */
 
-/* FAT32 namespace layer: create / mkdir / rmdir / unlink, including the
- * parent-directory split and the free-dirent claim helper. */
 #include <fs/fat32.h>
 
-/* Split "parent/name" for a create, resolve the parent directory cluster
- * and reject the name if it is already taken.
- * pd->name points into pd->full, so the struct must outlive its users. */
 struct parent_dir {
     char full[128];
     const char *name;
@@ -32,7 +27,6 @@ static int parent_dir_init(struct fat_mount *m, const char *path, struct parent_
     strncpy(pd->full, path, sizeof(pd->full) - 1);
     pd->full[sizeof(pd->full) - 1] = 0;
 
-    /* find parent directory cluster */
     char parent[128] = "";
     char *slash = strrchr(pd->full, '/');
     pd->name = slash ? slash + 1 : pd->full;
@@ -54,7 +48,6 @@ static int parent_dir_init(struct fat_mount *m, const char *path, struct parent_
     }
     if (!pd->name[0]) return LNXRM_EFAIL;
 
-    /* refuse duplicates */
     struct find_ctx fc = {.want = pd->name};
     int seen = fat_scan_dir(m, pd->cluster, fat_scan_find_cb, &fc);
     if (seen < 0) return seen; /* ENOMEM from a dry heap, not "duplicate" */
@@ -62,18 +55,7 @@ static int parent_dir_init(struct fat_mount *m, const char *path, struct parent_
     return 0;
 }
 
-/* one claimable-slot rule for both writers. A slot is free when its
- * first byte is ENT_END (0x00, the never-used tail a claim shortens) or
- * ENT_E5 (deleted).  Everything else is a live record, including the 0x05
- * alias escape and the 0x05 first byte of long-name piece five. */
 
-/* Claim slot (lba, doff): read the owning sector, fill the record and
- * write it back. Returns 0 or LNXRM_EIO when a step failed: the
- * buffer handed to the writer must always be a sector that was really
- * read, or the entry written is whatever happened to be on this stack. */
-/* The final cluster of a directory chain: the very last slot of a
- * directory must stay unclaimed (keep the 0x00 end marker alive), so
- * claim paths protect it and grow the chain instead. */
 static u32 dir_last_cluster(struct fat_mount *m, u32 pdir)
 {
     struct fat_chain ch;
@@ -95,23 +77,12 @@ static int dirent_fill(struct fat_mount *m, u64 lba, u32 doff, const char *name,
     struct fat_dirent *e = (struct fat_dirent *)(buf + doff);
     memset(e, 0, DIRENT_SIZE);
     name_to_short(name, e->name);
-    /* Case for the alias we just wrote: without it a file created
-     * as "st_f" would come back as "ST_F", because the reader
-     * honours the bits rather than lowercasing everything. */
     e->ntres = fat_short_ntres(name);
     e->attr = attr;
     e->crttime = 0x6000;
-    /* FAT date 0x5A21 = 2025-01-01: a 0x5A00 date encodes the
-     * month and day as 0 (invalid), which mtools shows as
-     * "" on every file this kernel creates. Time stays
-     * 12:00:00 (0x6000). */
     e->crtdate = 0x5A21;
     e->wrttime = 0x6000;
     e->wrtdate = 0x5A21;
-    /* 's identity stamp lives in crttenth: every record this
-     * kernel creates gets a different one, so a record that
-     * replaced a deleted one (same name, same slot) is never
-     * mistaken by an open file for the incarnation it holds. */
     e->crttenth = (u8)(++m->dirent_stamp % 200);
     e->fstcluslo = first_clus & 0xFFFF;
     e->fstclushi = first_clus >> 16;
@@ -122,19 +93,12 @@ static int dirent_fill(struct fat_mount *m, u64 lba, u32 doff, const char *name,
     return rc;
 }
 
-/* Append one zeroed cluster to the directory chain (a directory that runs
- * out of slots grows instead of answering ENOSPC forever).  On any failure
- * the new cluster is unlinked again, so a refused growth can leak a
- * cluster at worst, never cross-link one.  *out gets the new cluster. */
 static int dir_chain_extend(struct fat_mount *m, u32 pdir, u32 *out)
 {
     u32 nc = fat_find_free_cluster(m);
     if (!nc) return LNXRM_ENOSPC;
 
     u32 last = dir_last_cluster(m, pdir);
-    /* The walk must have reached the real end of the chain: if the step
-     * budget cut the walk short, `last` sits mid-chain and linking the
-     * extension there would fork the directory. */
     if (!last || !cluster_is_eoc(fat_next_cluster(m, last))) return LNXRM_EFAIL;
 
     if (fat_set_entry(m, nc, FAT_EOC)) {
@@ -160,10 +124,6 @@ static int dir_chain_extend(struct fat_mount *m, u32 pdir, u32 *out)
     return 0;
 }
 
-/* Claim a free dirent slot in the parent chain and fill it in.
- * Returns 0, LNXRM_ENOSPC when the directory is full (including a
- * full volume, since the chain is grown before giving up), or
- * LNXRM_EIO when a sector could not be read or written. */
 static int parent_entry_add(struct fat_mount *m, u32 pdir, const char *name, u8 attr,
                             u32 first_clus)
 {
@@ -184,8 +144,6 @@ static int parent_entry_add(struct fat_mount *m, u32 pdir, const char *name, u8 
             for (u32 doff = 0; doff <= last_doff; doff += DIRENT_SIZE) {
                 u8 first = pbuf[doff];
                 if (first != ENT_END && first != ENT_E5) continue;
-                /* never take the directory's very last slot: the 0x00 end
-                 * marker must outlive every claim */
                 if (cc == lastc && s == m->sectors_per_cluster - 1 && doff == last_doff)
                     continue;
                 return dirent_fill(m, lba, doff, name, attr, first_clus);
@@ -199,7 +157,6 @@ static int parent_entry_add(struct fat_mount *m, u32 pdir, const char *name, u8 
     return dirent_fill(m, cluster_lba(m, nc), 0, name, attr, first_clus);
 }
 
-/* ---------------- directory record primitives ---------------- */
 
 #define LFN_ENTRIES_MAX 20 /* FAT caps a name at 20 * 13 = 260 chars */
 
@@ -208,8 +165,6 @@ struct dirent_pos {
     u32 off; /* byte offset of the record inside that sector */
 };
 
-/* Where a name lives in a directory: its 8.3 record plus the long-name
- * records stacked in front of it (lfn[n-1] carries sequence number 1). */
 struct dirent_loc {
     struct dirent_pos pos;
     struct fat_dirent de;
@@ -217,11 +172,6 @@ struct dirent_loc {
     struct dirent_pos lfn[LFN_ENTRIES_MAX];
 };
 
-/* Read-modify-write a single 32-byte directory record.
- * Every step is checked and reported as LNXRM_EIO: a failure here must stop
- * the caller rather than publish the sector's uninitialised twin (an ignored
- * read followed by a commit of the buffer is the exact shape of that
- * defect). */
 static int dirent_write(struct fat_mount *m, struct dirent_pos p, const struct fat_dirent *de)
 {
     u8 buf[512];
@@ -250,12 +200,6 @@ static int dirent_free(struct fat_mount *m, struct dirent_pos p)
     return rc;
 }
 
-/* Drop a name together with the long-name records in front of it; leaving
- * those behind would make the *next* entry of the directory inherit them.
- * Stops at the first failure: writing E5 over the records after a failed
- * one would strand a half-deleted name on disk, and the caller is told so
- * it can leave the cluster chain alone (an entry that still exists with a
- * stale chain is recoverable; a freed chain behind a live entry is not). */
 static int free_dirent_record(struct fat_mount *m, const struct dirent_loc *loc)
 {
     int rc = 0;
@@ -264,12 +208,6 @@ static int free_dirent_record(struct fat_mount *m, const struct dirent_loc *loc)
     return rc;
 }
 
-/* Find the 8.3 record `sn` in `dirclus` and remember the LFN records in
- * front of it.  Returns 1 when found, 0 when the directory does not contain
- * it, or a negative LNXRM error.: an unreadable cluster must not be
- * reported as "no such name" -- every caller turns that answer into a
- * destructive action (unlink/rmdir/rename) or into ENOENT for a file that
- * is still there. */
 static int dirent_locate(struct fat_mount *m, u32 dirclus, const u8 sn[11],
                          struct dirent_loc *out)
 {
@@ -321,13 +259,6 @@ out:
     return found ? 1 : 0;
 }
 
-/* Claim `need` consecutive free records inside `dirclus`.  The same
- * claimable rule parent_entry_add() uses -- 0x00 tail and 0xE5 deleted are
- * free, any live record ends every run.  The directory's very last slot is
- * protected (the 0x00 terminator stays), so a run that needs it grows the
- * chain first and rescans.
- * Returns 0 with out[0..need-1] filled, or LNXRM_EINVAL / LNXRM_EIO /
- * LNXRM_ENOSPC.  Nothing is written: the caller owns the claimed slots. */
 static int dir_claim_run(struct fat_mount *m, u32 dirclus, int need, struct dirent_pos *out)
 {
     if (need <= 0 || need > LFN_ENTRIES_MAX + 1) return LNXRM_EINVAL;
@@ -365,9 +296,6 @@ static int dir_claim_run(struct fat_mount *m, u32 dirclus, int need, struct dire
         }
         if (nrun >= need) break;
 
-        /* Directory full: extend the chain, then rescan -- nothing has
-         * been written, so the same walk now finds fresh slots (a run may
-         * straddle the cluster boundary, positions track sectors). */
         u32 nc;
         int rc = dir_chain_extend(m, dirclus, &nc);
         if (rc) {
@@ -388,21 +316,12 @@ int fat_create_impl(void *mnt, const char *path)
 
     rc = parent_entry_add(m, pd.cluster, pd.name, ATTR_ARCHIVE, 0);
     if (rc) {
-        /* Say out loud which of the two it was: "no slot" is the caller's
-         * fault, an I/O error is the disk's, and hiding the difference would
-         * report success over a write that never happened. */
         kprintf("[fat32] create '%s': %s\n", pd.name,
                 rc == LNXRM_EIO ? "I/O error, no entry written" : "no free dirent slot");
         return rc;
     }
     return 0;
 }
-/* Value a ".." record stores for `parent`: the root is recorded as cluster
- * 0, not as the root's real cluster.  mtools' mmd writes 0 and fsck.fat
- * demands it -- storing the root cluster (2) instead gets every mkdir'ed
- * directory flagged with "Invalid '..' entry in the second slot".  Readers
- * are unaffected: dir_dotdot()/dir_contains() already treat 0 as "top of
- * the chain". */
 static u32 dotdot_store(struct fat_mount *m, u32 parent)
 {
     return parent == m->root_cluster ? 0 : parent;
@@ -415,24 +334,20 @@ int fat_mkdir_impl(void *mnt, const char *path)
     int rc = parent_dir_init(m, path, &pd);
     if (rc) return rc;
 
-    /* allocate a cluster for the new directory content */
     u32 new_clus = fat_find_free_cluster(m);
     if (!new_clus) return LNXRM_ENOSPC; /* ENOSPC */
     if (fat_set_entry(m, new_clus, 0x0FFFFFFF)) /* mark end of chain */
         return LNXRM_EIO;
 
-    /* write "." and ".." entries to the new cluster */
     u8 dir_buf[512];
     memset(dir_buf, 0, sizeof(dir_buf));
     struct fat_dirent *dot = (struct fat_dirent *)dir_buf;
-    /* "." entry */
     dot->name[0] = '.';
     memset(dot->name + 1, ' ', 10);
     dot->attr = ATTR_DIR;
     dot->fstcluslo = new_clus & 0xFFFF;
     dot->fstclushi = new_clus >> 16;
     dot->filesize = 0;
-    /* ".." entry */
     struct fat_dirent *dotdot = (struct fat_dirent *)(dir_buf + DIRENT_SIZE);
     dotdot->name[0] = '.';
     dotdot->name[1] = '.';
@@ -443,14 +358,12 @@ int fat_mkdir_impl(void *mnt, const char *path)
     dotdot->fstclushi = dd >> 16;
     dotdot->filesize = 0;
 
-    /* write the first sector of the new directory cluster */
     u64 new_lba = cluster_lba(m, new_clus);
     if (fat_write_sector(m, new_lba, dir_buf)) {
         fat_warn_io(m, "write dir", new_lba);
         goto free_cluster;
     }
 
-    /* zero remaining sectors of the cluster */
     memset(dir_buf, 0, sizeof(dir_buf));
     for (u32 s = 1; s < m->sectors_per_cluster; s++) {
         if (fat_write_sector(m, new_lba + s, dir_buf)) {
@@ -459,11 +372,8 @@ int fat_mkdir_impl(void *mnt, const char *path)
         }
     }
 
-    /* create directory entry in parent */
     rc = parent_entry_add(m, pd.cluster, pd.name, ATTR_DIR | ATTR_ARCHIVE, new_clus);
     if (rc) {
-        /* no free slot, or the parent could not be written -- free the
-         * cluster we allocated, or it is leaked as "used but unreachable" */
         kprintf("[fat32] mkdir '%s': %s\n", pd.name,
                 rc == LNXRM_EIO ? "I/O error, no entry written" : "no free dirent slot");
         fat_set_entry(m, new_clus, 0); /* best effort: nothing points at it yet */
@@ -506,7 +416,6 @@ int fat_rmdir_impl(void *mnt, const char *path)
                 if (e->name[0] == ENT_END) goto done_check;
                 if (e->name[0] == ENT_E5) continue;
                 entry_count++;
-                /* . and .. are allowed */
                 if (e->name[0] == '.' && (e->name[1] == ' ' || e->name[1] == '.')) continue;
                 return LNXRM_ENOTEMPTY; /* ENOTEMPTY */
             }
@@ -520,10 +429,6 @@ done_check:
     if (rc < 0) return rc;
     if (!rc) return LNXRM_ENOENT;
 
-    /* Remove the parent directory entry FIRST, then free the chain --
-     * see fat_unlink() for the rationale (avoids cross-linked clusters).
-     * A failure here stops before the chain is touched: an entry that still
-     * exists over a live chain is a normal filesystem, the reverse is not. */
     rc = free_dirent_record(m, &loc);
     if (rc) return rc;
 
@@ -546,10 +451,6 @@ int fat_unlink_impl(void *mnt, const char *path)
 
     /* Start a transaction for atomic updates */
 
-    /* Remove the directory entry FIRST, then free the cluster chain.
-     * Reversing the order would free the chain before the dirent is gone: a
-     * failed dirent lookup would then leave the chain freed while the dirent
-     * still points at it -> cross-linked clusters shared by two files. */
     rc = free_dirent_record(m, &loc);
     if (rc) return rc; /* entry (partly) there, chain untouched */
 
@@ -557,10 +458,7 @@ int fat_unlink_impl(void *mnt, const char *path)
     return fat_free_chain(m, first);
 }
 
-/* ---------------- rename / move ---------------- */
 
-/* How many LFN records `name` needs.  0 when the 8.3 alias plus the NT case
- * bits already render back as `name`, negative when it cannot be stored. */
 static int fat_lfn_count(const char *name)
 {
     size_t len = strlen(name);
@@ -569,17 +467,10 @@ static int fat_lfn_count(const char *name)
     char back[13];
     name_to_short(name, alias);
     fat_short_to_name(alias, fat_short_ntres(name), back);
-    /* Case-sensitive on purpose: 8.3 + bits can only spell a part that is
-     * uniform in case, so "Hello.txt" must lose the strcmp here and take an
-     * LFN record -- accepting it insensitively stored a name that read back
-     * as "HELLO.txt". */
     if (!strcmp(back, name)) return 0;
     return (int)((len + 12) / 13);
 }
 
-/* Fill one 32-byte long-name record.  `seq` runs from 1 (immediately in
- * front of the 8.3 record) up to `total`, which carries the 0x40 mark;
- * `sum` is fat_lfn_checksum() of the alias the run belongs to. */
 static void lfn_fill(struct fat_dirent *e, int seq, int total, u8 sum, const char *name)
 {
     static const int off[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
@@ -622,13 +513,6 @@ static int rename_exists_cb(const char *name, const struct fat_dirent *e, u32 di
     return 0;
 }
 
-/* The ".." record of a directory cluster.  *out gets the parent cluster,
- * or 0 when the directory has none (the FAT32 root created by mkfs has no
- * dot entries) or when the parent *is* the root, which a ".." record
- * stores as cluster 0 (see dotdot_store).  Returns 0 or a negative LNXRM
- * error: an unreadable sector is *not* "this directory has no
- * parent", because the caller uses that answer to decide whether a move
- * would put a directory inside its own subtree. */
 static int dir_dotdot(struct fat_mount *m, u32 clus, u32 *out)
 {
     u8 buf[512];
@@ -653,8 +537,6 @@ static int dir_dotdot(struct fat_mount *m, u32 clus, u32 *out)
     return 0;
 }
 
-/* Point a directory's ".." record at its new parent (directories only).
- * Returns 0 (updated, or there is nothing to update) or LNXRM_EIO. */
 static int dir_set_dotdot(struct fat_mount *m, u32 clus, u32 parent)
 {
     u8 buf[512];
@@ -682,11 +564,6 @@ static int dir_set_dotdot(struct fat_mount *m, u32 clus, u32 parent)
     return 0;
 }
 
-/* Is `node` the same directory as `dir` or nested inside it?  Walking the
- * ".." chain upward keeps a directory from being moved into its own
- * subtree, which would orphan everything below it.
- * Returns 1 yes / 0 no / negative when a ".." record could not be read --
- * the answer must not be guessed when the walk broke off halfway. */
 static int dir_contains(struct fat_mount *m, u32 dir, u32 node)
 {
     u32 c = node;
@@ -701,17 +578,13 @@ static int dir_contains(struct fat_mount *m, u32 dir, u32 node)
     return 0;
 }
 
-/* Rewrite a record where it already sits, shrinking/growing its LFN run
- * to exactly n_lfn entries (all of them live in the same directory). */
 static int rename_in_place(struct fat_mount *m, const struct dirent_loc *loc, int n_lfn,
                            const char *nname, const u8 alias[11], u8 sum)
 {
-    /* records that are no longer part of the name are deleted ... */
     for (int i = 0; i < loc->n_lfn - n_lfn; i++) {
         int rc = dirent_free(m, loc->lfn[i]);
         if (rc) return rc;
     }
-    /* ... the survivors are the last n_lfn, carrying seq n_lfn .. 1 */
     for (int i = 0; i < n_lfn; i++) {
         struct fat_dirent e;
         int rc;
@@ -731,10 +604,6 @@ static void path_trim(char *p)
     while (n > 1 && p[n - 1] == '/') p[--n] = 0;
 }
 
-/* rename(2)/mv(2) core: relocate the directory record of `oldpath` to
- * `newpath`.  The cluster chain never moves -- only the record does -- so
- * files keep their contents and directories keep their subtree; the ".."
- * link of a moved directory is repointed at the new parent. */
 int fat_rename_impl(void *mnt, const char *oldpath, const char *newpath)
 {
     struct fat_mount *m = mnt;
@@ -757,7 +626,6 @@ int fat_rename_impl(void *mnt, const char *oldpath, const char *newpath)
     u32 old_clus = ((u32)ro.de.fstclushi << 16) | ro.de.fstcluslo;
     bool is_dir = (ro.de.attr & ATTR_DIR) != 0;
 
-    /* split the destination into parent + final component */
     char pdir[128], nname[56];
     const char *slash = strrchr(nb, '/');
     const char *tail = slash ? slash + 1 : nb;
@@ -787,18 +655,14 @@ int fat_rename_impl(void *mnt, const char *oldpath, const char *newpath)
         new_dir = ((u32)rp.de.fstclushi << 16) | rp.de.fstcluslo;
     }
 
-    /* already where it should be? */
     if (old_dir == new_dir && !strcasecmp(ro.name, nname)) return 0;
 
-    /* the destination name must be free (never counting the record we are
-     * about to move, which lives in the same directory for a plain rename) */
     struct rename_ctx rc = {.want = nname, .hit = false};
     if (old_dir == new_dir) rc.skip = ro.de.name;
     int scan = fat_scan_dir(m, new_dir, rename_exists_cb, &rc);
     if (scan < 0) return scan; /* "the name is free" needs the read */
     if (rc.hit) return LNXRM_EEXIST;
 
-    /* a directory may not be moved into itself or its own subtree */
     if (is_dir) {
         int inside = dir_contains(m, old_clus, new_dir);
         if (inside < 0) return inside; /* could not walk the ".." chain */
@@ -816,13 +680,9 @@ int fat_rename_impl(void *mnt, const char *oldpath, const char *newpath)
     if (found < 0) return found;
     if (!found) return LNXRM_ENOENT;
 
-    /* Same directory and the existing long-name run is already big enough:
-     * rewrite the record in place, no directory reshuffling needed. */
     if (old_dir == new_dir && n_lfn <= loc.n_lfn)
         return rename_in_place(m, &loc, n_lfn, nname, alias, sum);
 
-    /* Otherwise claim a fresh run of records in the destination directory
-     * (LFN records first, then the 8.3 record) and drop the old one. */
     struct dirent_pos slots[LFN_ENTRIES_MAX + 1];
     int err = dir_claim_run(m, new_dir, n_lfn + 1, slots);
     if (err) return err;

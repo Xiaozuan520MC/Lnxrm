@@ -14,24 +14,17 @@
  * limitations under the License.
  */
 
-/* Process, clone/futex and signal handlers.  Split out of syscall.c. */
 #include <sys/sched.h>
 #include <console.h>
 #include <uapi/lnxrm_abi.h>
 #include <internal/syscall_internal.h>
 
-/* futex: uaddr, op, val, timeout, uaddr2, val3.  All six arguments matter:
- * REQUEUE carries its second count in the `timeout` slot (r10) and its
- * target word in r8, exactly as Linux's six-argument futex does. */
 long h_futex(struct intr_frame *f, u64 a3)
 {
     (void)a3;
     return sys_futex(f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9);
 }
 
-/* clone: flags, stack, ptid, ctid, tls -- five arguments.  a3 is rdx (the
- * dispatcher's third-argument slot), so ctid and tls are read from r10 and
- * r8 directly; using a3 for the fourth would pass ptid twice. */
 long h_clone(struct intr_frame *f, u64 a3)
 {
     (void)a3;
@@ -47,8 +40,6 @@ long h_execve(struct intr_frame *f, u64 a3)
 {
     return sys_execve((const char *)f->rdi, (char *const *)f->rsi, (char *const *)a3);
 }
-/* sys_exit is noreturn, so this row never comes back -- wait4 is its own
- * row rather than a fall-through target. */
 long h_exit(struct intr_frame *f, u64 a3) { sys_exit((int)f->rdi); }
 long h_wait4(struct intr_frame *f, u64 a3)
 {
@@ -63,7 +54,5 @@ long h_sigprocmask(struct intr_frame *f, u64 a3)
 {
     return sys_sigprocmask((int)f->rdi, (const u64 *)f->rsi, (u64 *)a3);
 }
-/* the stored pid half of the link; 0 when there is no parent
- * (init, or an orphan whose parent was reaped before reparenting). */
 long h_getppid(struct intr_frame *f, u64 a3) { return (int32_t)current->parent_pid; }
 long h_sigreturn(struct intr_frame *f, u64 a3) { return sys_sigreturn(); }

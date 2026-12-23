@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/* Init's bring-up: build pid 1's address space and entry frame from an
- * image on disk.  The rest of process management lives next door (fork.c,
- * exec.c, exit.c, pid.c). */
 #include <sys/sched.h>
 #include <io.h>
 #include <sys/vfs.h>
@@ -29,8 +26,6 @@
 #include <sys/ps2.h>
 #include <sys/spinlock.h>
 
-/* The user-visible state numbering in <uapi/lnxrm_abi.h> is what `ps`
- * hands out; it must stay identical to the kernel's enum. */
 LNXRM_STATIC_ASSERT((int)LNXRM_TS_RUNNABLE == (int)T_RUNNABLE &&
                         (int)LNXRM_TS_RUNNING == (int)T_RUNNING &&
                         (int)LNXRM_TS_SLEEPING == (int)T_SLEEPING &&
@@ -40,7 +35,6 @@ LNXRM_STATIC_ASSERT((int)LNXRM_TS_RUNNABLE == (int)T_RUNNABLE &&
 
 
 #include <internal/task_internal.h>
-/* ================= first user process ================= */
 int kernel_spawn(const char *path)
 {
     struct task *t = task_alloc_slot();
@@ -55,9 +49,6 @@ int kernel_spawn(const char *path)
     t->pid = next_pid();
     t->tgid = t->pid; /* a spawned program is its own thread group */
     strncpy(t->name, path, TASK_NAME_LEN - 1);
-    /* init has no argv beyond its path: publish both /proc descriptions
-     * here, since spawn builds the entry frame directly instead of going
-     * through exec_commit(). */
     memset(t->exe, 0, sizeof(t->exe));
     strncpy(t->exe, path, sizeof(t->exe) - 1);
     size_t pl = strlen(path);
@@ -65,7 +56,6 @@ int kernel_spawn(const char *path)
     memcpy(t->cmdline, path, pl);
     t->cmdline[pl] = 0;
     t->cmdline_len = (u32)(pl + 1);
-    /* what kernel_spawn starts (init) runs as root. */
     t->cred.kind = CRED_ROOT;
     t->cred.uid = CRED_UID_PRIV;
     t->cred.ruid = CRED_UID_PRIV;
@@ -86,15 +76,6 @@ int kernel_spawn(const char *path)
     u64 stack_top = exec_stack_top();
     if (user_stack_map(t->mm->pml4, stack_top) < 0) goto fail_res;
 
-    /* Read both images, place them and map them -- the same helper
-     * sys_execve() uses, so init and every execve'd program get the same
-     * placement rule, the same overlap proof and the same auxiliary
-     * vector.  elf_load*() fills frames through the high-half alias and an
-     * explicit `t->mm->pml4` root, so CR3 need not point there yet -- and must
-     * not: this runs as the idle task, whose own root is
-     * master_pml4_phys(), so switching here would hold
-     * CR3 != current->mm->pml4 across the whole load.  The switch moves down to
-     * the first direct user-VA store. */
     struct exec_images im;
     memset(&im, 0, sizeof im);
     long ierr = exec_load_images(t->mm->pml4, path, &im);
@@ -114,17 +95,11 @@ int kernel_spawn(const char *path)
     t->mm->brk_base = (void *)im.brk;
     t->mm->mmap_top = exec_mmap_top();
 
-    /* Initial user stack: path string + argc/argv/NULL + auxv.  Direct
-     * user-VA stores, so they need their own SMAP window -- and CR3 has
-     * to name the new address space while they run.  The auxv describes
-     * the MODULE, so it carries the module's own bias in AT_PHDR and the
-     * interpreter's in AT_BASE. */
     vmm_switch_to(t->mm->pml4);
     u64 sp = stack_top - 256;
     u64 ac_sp = smap_enter();
     strcpy((char *)sp, path);
     u64 argp[2] = {sp, 0};
-    /* argc + argv[0] + NULL + envp NULL + auxv 6 pairs + AT_NULL pair = 18 words */
     u64 ap = sp - 18 * 8;
     ((u64 *)ap)[0] = 1;            /* argc */
     ((u64 *)ap)[1] = argp[0];      /* argv[0] */
@@ -149,10 +124,7 @@ int kernel_spawn(const char *path)
     vmm_switch_to(master_pml4_phys());
     t->mm->brk_base = (void *)ALIGN_UP((uptr)t->mm->brk_base, PAGE_SIZE);
     t->mm->brk_cur = t->mm->brk_base;
-    /* init's stack is the same 16 KiB window; record its low-watermark. */
     t->ustack_lo = stack_top - 0x4000;
-    /* the spawn twin of sys_execve's refresh -- stack, restorer and
-     * image, counted from the tables rather than added up by hand. */
     t->mm->mem_pages = vmm_count_user_pages(t->mm->pml4);
     t->mm->mem_peak = t->mm->mem_pages;
 
@@ -179,8 +151,6 @@ int kernel_spawn(const char *path)
     return t->pid;
 
 fail_res:
-    /* Whatever part of the quartet exists is dropped; each put is the same
-     * last-reference rule the rest of the lifetime follows. */
     if (t->sig) {
         sig_put(t->sig);
         t->sig = NULL;

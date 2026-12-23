@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/* The seam between sched.c, idle.c and task_table.c: the table itself and
- * the lock that guards its T_UNUSED <-> in-use transitions.  Private to
- * kernel/sched/. */
 #pragma once
 #include <sys/sched.h>
 #include <sys/spinlock.h>

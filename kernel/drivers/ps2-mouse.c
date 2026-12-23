@@ -14,11 +14,6 @@
  * limitations under the License.
  */
 
-/* ps2-mouse.c: PS/2 aux-port mouse sharing the i8042 with the keyboard.
- * IRQ12 (IOAPIC wire 12 -> vector 44) carries aux reads only; packets are
- * 3-byte [flags, dx, dy] (LNXRM_MOUSE_PKT_MIN) until the 0xF2 probe says
- * IntelliMouse, then 4-byte (LNXRM_MOUSE_PKT_WHEEL).  While a ring3 role
- * owns the device its dipc ring gets the bytes instead of ms_feed_byte(). */
 #include <types.h>
 #include <io.h>
 #include <console.h>
@@ -36,13 +31,8 @@
 #define ST_OBF    0x01 /* output buffer holds a byte for us */
 #define ST_AUX    0x20 /* ...and it came from the aux (mouse) port */
 
-/* 64-slot ring, usable 63 (kbd's full/empty convention).  A 100-packet/s
- * stream overflows it after ~0.6 s unread -- events are honestly dropped. */
 #define MSR_SZ 64
 
-/* The decoder carries the framing: LNXRM_MOUSE_PKT_MIN until the 0xF2
- * identify probe says the device is an IntelliMouse, LNXRM_MOUSE_PKT_WHEEL
- * after.  ms_set_packet_bytes() lets ktest drive both framings. */
 static struct lnxrm_mouse_dec ms_dec = {{0}, 0, LNXRM_MOUSE_PKT_MIN};
 
 struct ms_event {
@@ -99,21 +89,12 @@ static void ms_push(int dx, int dy, u32 buttons, int wheel)
     spin_unlock_irqrestore(&ms_lock, flags);
 }
 
-/* A finished packet, whichever half decoded it: the ring0 path above and
- * the ring3 path (mouse_sink, below) both land here, so mouse_get 37, the
- * unified queue39-41 and the counters cannot tell the two apart. */
 static void ms_feed_packet(int dx, int dy, u32 buttons, int wheel)
 {
     ms_push(dx, dy, buttons, wheel);
-    /* 39: the same decoded packet feeds the unified queue, which keeps
-     * its own BTN-changed baseline and its own counters (see
-     * input_event.c for what a packet means there). */
     input_push_mouse(dx, dy, buttons, wheel);
 }
 
-/* Drop the fallback reassembler's half-assembled packet.  A ring3 claim
- * starts from a clean frame boundary, and a release must not finish a
- * packet the module began. */
 void mouse_reset_state(void)
 {
     ms_dec.pkt[0] = 0;
@@ -124,18 +105,6 @@ void mouse_reset_state(void)
     ms_dec.bytes = LNXRM_MOUSE_PKT_MIN;
 }
 
-/* One byte down the exact path the ISR rides: a flags byte must carry the
- * 0x08 sanity bit or the stream is desynced and the byte is discarded
- * (counted); a complete packet (ms_dec.bytes long) becomes one ring event
- * and one cursor nudge.  In wheel mode the 4th byte carries a
- * sign-extended 4-bit scroll delta.
- *
- * The reassembly itself is lnxrm_mouse_decode() in uapi/ps2-mouse.h, shared
- * with the ring3 module; this function keeps only what is kernel-local --
- * the lock, the resync counter and the decoder state.  Writers run under
- * ms_lock, so the ISR and a ktest caller cannot race a half-assembled
- * packet.: IRQ12 calls this only when no ring3 reader owns the
- * stream; ktest drives it directly to run packets without any IRQ. */
 void ms_feed_byte(u8 b)
 {
     u64 flags;
@@ -155,14 +124,6 @@ void ms_feed_byte(u8 b)
     ms_feed_packet(p.dx, p.dy, p.buttons, p.wheel);
 }
 
-/* The ring3 module's return path: one packet lnxrm_mouse_decode
- * finished over there, sent with dipc_send(55) in the shape both
- * syscalls already want (uapi/ps2-mouse.h).  One struct, one event -- the copy
- * dipc_send makes is cheaper than a second ring, which is the reason the
- * reverse direction exists (include/sys/dipc.h).  Anything that is not
- * exactly one packet is refused rather than half-applied.  Called outside
- * dipc_lock (see sys_dipc_send), so ms_lock/evq_lock here are the same
- * lock order the IRQ path already uses. */
 static long mouse_sink(const u8 *buf, u32 len)
 {
     if (len != sizeof(struct lnxrm_mouse_packet)) return LNXRM_EINVAL;
@@ -172,7 +133,6 @@ static long mouse_sink(const u8 *buf, u32 len)
     return 1; /* one packet fed, like input_pop's one-event answer */
 }
 
-/* mouse_get 37's kernel half: pop one decoded event, 0 or empty. */
 long mouse_pop(struct lnxrm_mouse_state *out)
 {
     u64 flags;
@@ -192,8 +152,6 @@ long mouse_pop(struct lnxrm_mouse_state *out)
     return 0;
 }
 
-/* mouse_info 38's kernel half: a counters snapshot, same slackness as
- * kbd_stats -- a concurrent SMP pop may skew one field, never turn a lie. */
 void ms_stats(struct lnxrm_mouse_info *m)
 {
     if (!m) return;
@@ -206,11 +164,7 @@ void ms_stats(struct lnxrm_mouse_info *m)
     m->inited = ms_count(&ms_inited);
 }
 
-/* ---- i8042 aux plumbing ---- */
 
-/* Bounded aux reply: wait for an OBF byte that carries AUX (a keyboard
- * byte flying by is drained, never kept), give up after `budget` port
- * polls so a dead port costs milliseconds, not the boot. */
 static int aux_read(u32 budget, u8 *out)
 {
     while (budget--) {
@@ -258,9 +212,6 @@ static int aux_ack(u8 port_reply, u32 budget)
     return aux_read(budget, &r) == 0 && r == port_reply ? 0 : -1;
 }
 
-/* The config reply arrives on the *keyboard* channel (AUX bit clear), so
- * it needs a raw reader with no AUX discrimination.  Only safe before any
- * kbd IRQ routing -- which mouse init is, running ahead of ps2_kbd_init. */
 static int i8042_read_any(u32 budget, u8 *out)
 {
     while (budget--) {
@@ -279,27 +230,16 @@ static int i8042_read_any(u32 budget, u8 *out)
 static void mouse_irq_handler(struct intr_frame *f)
 {
     (void)f;
-    /* The broker owns the 0x60 read.  Each pump takes one AUX byte
-     * under ps2_lock, refuses while the ring3 driver is in its claim
-     * window, and routes it to that module or to the fallback decoder. */
     for (int i = 0; i < 32; i++)
         if (!ps2_irq_pump(LNXRM_PS2_MOUSE)) break;
 }
 
-/* Boot-time fallback init.  Deliberately stops at a plain 3-byte stream:
- * the wheel/intellimouse probe (rate triples + 0xF2) is owned by
- * ps2-mouse.km, which resets and re-negotiates the device when it claims
- * the role.  If no module is on the image, this is the mouse the system
- * gets -- buttons and motion, no wheel. */
 void ps2_mouse_init(void)
 {
     mouse_reset_state();
     i8042_flush();
     i8042_cmd(0xA8); /* enable the aux port */
 
-    /* Controller config: aux interrupt on, aux clock on.  The reply is a
-     * plain data read; bit1 is why routing below may see packets, so
-     * descriptor ordering matters. */
     i8042_cmd(0x20);
     u8 r;
     u32 cfg = 0;
@@ -308,7 +248,6 @@ void ps2_mouse_init(void)
     i8042_cmd(0x60);
     i8042_write((u8)((cfg | 0x02) & ~0x20));
 
-    /* reset -> expect ACK 0xFA, then 0xAA and its id 0x00 */
     aux_cmd(0xFF);
     if (aux_ack(0xFA, ACK_BUDGET_SLOW) || aux_ack(0xAA, ACK_BUDGET_SLOW) ||
         aux_ack(0x00, ACK_BUDGET_FAST))
@@ -320,8 +259,6 @@ void ps2_mouse_init(void)
     aux_cmd(0xF4); /* enable streaming: packets may start any moment */
     if (aux_ack(0xFA, ACK_BUDGET_FAST)) goto fail;
 
-    /* route before the first packet matters: an unhandled vector is a
-     * silent EOI and the byte waits in the OBF for the future handler */
     ioapic_set_irq(12, 44, 0);
     ioapic_unmask_irq(12);
     irq_install(12, mouse_irq_handler);
@@ -336,19 +273,6 @@ fail:
     kprintf("[mouse] no aux device, IRQ12 left down\n");
 }
 
-/* Bind IRQ12's raw byte stream to a ring3 reader.  Called once from
- * start_kernel, deliberately LATE for the same reason kbd_decode_init is:
- * the channel takes one of the eight dipc slots and t_dipc's capacity
- * valve measures exactly those eight, so creating it before ktest would
- * turn that case into a red herring.  By the time this runs the 0xF2
- * probe has already fixed ms_dec.bytes -- though the module cannot read
- * it (mouse_info 38 has no field for it and mouse_get 37 is GATE_ADMIN),
- * which is why it works its own framing out of the stream.
- *
- * The channel is created even on a mouse-less machine: an empty ring is
- * the honest answer to "is there a pointer", mouse_info(38).inited still
- * says so outright, and a module that cannot open the name would have to
- * distinguish "no driver" from "no device" -- it does not need to. */
 void mouse_decode_init(void)
 {
     int rc = dipc_create(LNXRM_MOUSE_CHANNEL, mouse_sink);

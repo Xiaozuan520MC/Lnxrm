@@ -42,7 +42,7 @@
 | 1 | 进程与线程 | 基本 | fork/clone/exec/exit/wait + 线程组；无进程组/会话/调试 |
 | 2 | 调度 | 基本 | per-CPU FIFO + RR 时间片；无优先级/亲和/迁移 |
 | 3 | 信号 | 部分 | 13 个信号；缺 `SIGPIPE/SIGALRM`、`siginfo`、作业控制信号 |
-| 4 | 内存管理 | 基本 | 按需分页/COW/文件页缓存/回收/OOM/配额；无 swap/大页/NUMA |
+| 4 | 内存管理 | 基本 | 按需分页/COW/按 inode 键控的页缓存/双 LRU + 水位/直接回收 + kswapd + flusher/OOM/配额；无 swap/大页/NUMA |
 | 5 | 文件系统 | 部分 | ext2 + FAT32 + 三个内存 fs；无 tmpfs/日志/扩展属性/网络 fs |
 | 6 | 设备与驱动 | 部分 | UART/PS2/AHCI/PCI/帧缓冲/ACPI；无 USB/网络/virtio/热插拔 |
 | 7 | 终端与输入 | 缺失 | 只有行缓冲控制台，无 tty 层 |
@@ -92,8 +92,8 @@
 
 - "Round-robin preemptive scheduler with per-CPU FIFO run queues"。
 - 时间片 `quantum = 6` ticks；时钟中断递减，归零换下一个就绪任务。
-- 抢占只发生在**ring-3 返回**（`sched_maybe_preempt`）；idle 任务在 `sti;hlt` 循环也可被抢占。
-- `syscall` 入口 `cli`（`entry64.S`），**内核态不可抢占**；慢 I/O（磁盘、串口）期间该 CPU 不响应时钟。
+- 抢占发生在**返回 ring 3**、**可抢占的 ring 0 帧**（`sched_maybe_preempt`）与 idle 的 `sti;hlt` 循环；`preempt_count != 0`（持 irqsave 自旋锁或 `preempt_disable()`）时只记一次延迟，等下次 tick。
+- `syscall` 入口在帧完整后 `sti`，**内核态可抢占**；中断处理程序本身仍 IF=0（不嵌套）。慢 I/O 由每设备 `io_lock` 占住 `preempt_count`，该核照常收时钟但不切换，I/O 完成由中断/唤醒接续。
 - 每 CPU 一条运行队列，**没有迁移/负载均衡**（`sched.c` 无 steal/migrate 逻辑）。
 
 **缺什么**：
@@ -104,7 +104,6 @@
 | `nice`/优先级 | 后台任务不能降权；编译时前台卡顿 | 多级队列或权重（CFS 式子集） | P1 |
 | 实时策略 | 延迟敏感任务无保证 | `SCHED_FIFO/RR` + 优先级队列 | P2 |
 | CPU 亲和 | 绑核/隔离核 | `sched_setaffinity` | P2 |
-| 内核抢占 | 长 syscall/大页复制造成调度延迟 | 可抢占点/自愿抢占 | P2 |
 | `NO_HZ` | 空闲功耗 | 停止周期 tick | P2 |
 
 **判断**：单核/轻负载够用；多核重负载下会因为"无迁移"出现明显不均，这是最值得先补的调度功能。
@@ -142,18 +141,21 @@
 **LNXRM 提供**（`kernel/mm/`）：
 
 - buddy 物理页分配（`pmm.c`）、内核堆（`kheap.c`）、页表与地址空间（`vmm.c`）、VMA（`vma.c`）。
-- 按需分页（`pagefault.c`）、COW（注释明确"copy FIRST, swap PTE SECOND"）、文件页缓存（`filepage.c`）。
-- 回收（`reclaim.c`）：只回收文件页，明确"无 swap、无 page-cache 压力算法"。
-- OOM killer（`oom.c`）：无帧可给时选进程杀掉。
+- 按需分页（`pagefault.c`）、COW（注释明确"copy FIRST, swap PTE SECOND"）。
+- **统一文件页缓存**（`pagecache.c`）：按 `(dev, ino)` 键控，`MAP_SHARED` 与 `MAP_PRIVATE` 共用一帧（私有映射只读 + 首次写 COW），`struct page` 的 `mapping/index` 做反向映射；同一 inode 的多次打开共享对象，引用按绑定的 vnode 计。
+- **页面回收 v1**（`reclaim.c`）：文件/匿名双 LRU、`refcount == 1 + mapcount` 判据、三级水位（min = managed/64、low = 1.25×min、high = 1.5×low）、直接回收 + 单实例 kswapd（50 ms）+ flusher（1 s）；匿名页只记账不回收，无 swap。
+- `/proc/meminfo` 的 `MemAvailable = free + 可丢弃干净文件页`，并给出 `WatermarkMin/Low/High`、`FilePages`、`AnonPages`。
+- OOM killer（`oom.c`）：无帧可给时选进程杀掉；内核线程（`mm == kernel_mm`）与 kxld 除外。
 - 每凭据内存配额（`cred_mem_quota`，`mmap_syscall.c` 检查），普通用户不能无限吃内存。
-- 用户拷贝边界（`uaccess.c`）、跨 CPU TLB shootdown（`tlb.c`）。
+- 用户拷贝边界（`uaccess.c`）、跨 CPU TLB shootdown（`tlb.c`）、反向映射（`rmap.c`，anon_vma + `address_space.i_mmap`）。
 
 **缺什么**：
 
 | 缺口 | 影响 | 要做什么 | 优先级 |
 |---|---|---|---|
 | swap | 内存压力下只能 OOM 杀进程 | 需要块设备 swap 层 + 页换出 | P2（设计取舍） |
-| 周期性回写 | 脏文件页只在 munmap/exit/execve/`sync` 落盘；崩溃可能丢数据 | 后台回写线程 + 脏页链表 | P1 |
+| 匿名页回收 | LRU 只记账，回收只挑干净文件页 | 需要 swap 或压缩 | P2（随 swap） |
+| 周期性回写 | 脏文件页只在 munmap/exit/execve/`sync` 落盘；flusher 只回收干净页 | 页缓存持可写句柄 + 脏页链表 + 后台 I/O | P1 |
 | `mlock`/`mlockall` | 实时/加密程序无法锁定内存 | 无 swap 时可返回成功并记账 | P2 |
 | `mremap`/`madvise` | `realloc` 大块、内存归还 | 可选 | P2 |
 | 大页/NUMA/KSM | 性能与密度 | 单机小内存场景不需要 | P3 |

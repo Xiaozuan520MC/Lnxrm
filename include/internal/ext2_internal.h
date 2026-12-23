@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/* The seam between ext2.c, ext2_dir.c and ext2_file.c: helpers defined in
- * ext2.c that the other two use, and the fs_ops callbacks that ext2.c's
- * table names.  Not part of the public ext2 surface in include/fs/ext2.h. */
 #pragma once
 #include <fs/ext2.h>
 
@@ -24,7 +21,6 @@
 extern "C" {
 #endif
 
-/* ---- helpers owned by ext2.c ---- */
 u32 now_secs(void);
 u8 dt_of_ft(u8 ft);
 u8 ft_of_mode(u16 mode);
@@ -33,7 +29,6 @@ void ext2_inode_discard(struct ext2_mount *fs, u32 ino,
                         const struct ext2_inode *in);
 int ext2_fill_vnode(struct ext2_mount *fs, u32 ino, struct vnode *out);
 
-/* ---- path walk (ext2_walk.c) ---- */
 struct ext2_split {
     char parent[128];
     const char *name; /* points into the caller's buffer */
@@ -45,7 +40,6 @@ bool ext2_path_rest_is_slash(const char *p);
 int ext2_walk(struct ext2_mount *fs, const char *path, bool follow_last,
               u32 *out);
 int ext2_resolve_dir(struct ext2_mount *fs, const char *path, u32 *ino);
-/* Directory-entry helpers the walker and the mutation callbacks share. */
 bool name_is(const u8 *p, u32 nlen, const char *s, u32 slen);
 bool is_dot(const u8 *p, u32 nlen);
 bool is_dotdot(const u8 *p, u32 nlen);
@@ -54,10 +48,8 @@ int ext2_dir_find(struct ext2_mount *fs, u32 dir_ino, const char *name,
 int ext2_symlink_target(struct ext2_mount *fs, const struct ext2_inode *in,
                         char *buf, size_t cap, u32 *out_len);
 
-/* ---- directory entries (ext2_dir.c) ---- */
 int ext2_lookup(void *mnt, const char *path, struct vnode *out);
 int ext2_lookup_nofollow(void *mnt, const char *path, struct vnode *out);
-/* Directory-record editing, shared with the namei half (ext2_namei.c). */
 int ext2_dir_link(struct ext2_mount *fs, u32 dir_ino, int delta);
 int ext2_dir_set_dotdot(struct ext2_mount *fs, u32 dir_ino, u32 parent);
 int ext2_dir_add(struct ext2_mount *fs, u32 dir_ino, const char *name,
@@ -81,7 +73,6 @@ int ext2_unlink(void *mnt, const char *path);
 int ext2_rmdir(void *mnt, const char *path);
 int ext2_rename(void *mnt, const char *oldpath, const char *newpath);
 
-/* ---- file half (ext2_file.c) ---- */
 int ext2_read(void *mnt, void *node, u64 off, void *ubuf, size_t n);
 int ext2_write(void *mnt, void *node, u64 off, const void *ubuf, size_t n);
 u64 ext2_size(void *mnt, void *node);

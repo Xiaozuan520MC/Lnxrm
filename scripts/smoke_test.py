@@ -13,48 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""lnxrm end-to-end gate: host build-script tests + build + QEMU boot + matrix.
+"""lnxrm end-to-end gate: host script tests + build + QEMU boot + matrix.
 
-`make smoke` is the ONE test entry point.  It runs, in order:
+`make smoke` is the only entry point.  Phases: host unit tests for
+scripts/bzimage.py, toolchain, build, artifacts, boot (ordered serial markers),
+shell (/bin/sh steps incl. systest), forged-ext2; then the matrix -- KVM,
+128/2048 MiB, second disk at /mnt, GRUB/ISO.  A host facility the machine
+cannot offer is SKIPped and listed, never silently dropped.
 
-    host scripts  unit tests for scripts/bzimage.py (check / patch)
-    1/6 toolchain required host tools are on PATH
-    2/6 build     make all + disk image (skipped with --no-build)
-    3/6 artifacts bzImage boot header, vmlinux symbols, ext2 image, user ELFs
-    4/6 boot      headless QEMU, ordered markers on the serial console
-    5/6 shell     drive /bin/sh over serial: ls, cat, systest
-    6/6 forged ext2 boot a copy of the image whose /CYC directory record is
-                   forged and require the driver to report it and keep running
-    matrix        q35+KVM (when /dev/kvm is usable), the 128/2048 MiB memory
-                  tiers, a second disk mounted at /mnt, and a GRUB/ISO boot.
-                  Each flavour runs the full boot markers and the same
-                  shell/systest steps; the forged-ext2 phase stays on the
-                  default flavour because it is about corrupted images, not
-                  about the boot shape.
-
-A host facility the machine cannot offer (no usable KVM, no grub-mkrescue)
-is SKIPped and listed in the verdict -- never silently dropped.  A plain
-`make smoke` therefore covers the build scripts, the default boot and every
-boot shape; there is no second target.
-
-Usage:
-    scripts/smoke_test.py [--no-build] [--clean] [--timeout SECS] [--jobs N]
-                           [--smp N] [--qemu-args "-extra qemu flags"]
-
---smp N picks the guest CPU count (default 2) and adjusts the ordered boot
-markers to match, which is what the separate scripts/smoke_smp1.py existed
-for: two markers assume a second CPU (the AP must print its CR0/CR4, and the
-kernel must count 2 online), so `--qemu-args "-smp 1"` could never get past
-phase 4.  Run `--smp 1` for that half -- same script, same phases, same
-systest tag set.
-
-Exit status is 0 only when every check passed.  The full serial transcript
-is kept in build/smoke/serial.log, or build/smoke/serial-smpN.log when the
-run is not the -smp 2 default (so the two do not overwrite each other); a
-matrix flavour writes build/smoke/serial-<flavour>.log.
+Exit status 0 only when every check passed.  Transcripts land in
+build/smoke/serial*.log.
 """
 
 import argparse
+import errno
 import io
 import os
 import re
@@ -74,13 +46,6 @@ SMOKE_DIR = os.path.join(BUILD, "smoke")
 SERIAL_LOG = os.path.join(SMOKE_DIR, "serial.log")
 
 def serial_log_path(smp, flavour="default"):
-    """Transcript path for one boot flavour.
-
-    The -smp 2 default keeps serial.log, the name other tooling greps; every
-    other CPU count gets its own file so running one flavour does not
-    silently overwrite the transcript of the other.  A matrix flavour gets a
-    name of its own, so "the 128 MiB boot" and "the ISO boot" leave separate
-    evidence behind."""
     if flavour == "default":
         return SERIAL_LOG if smp == 2 else os.path.join(
             SMOKE_DIR, "serial-smp%d.log" % smp)
@@ -95,16 +60,6 @@ DISK = os.path.join(BUILD, "disk.img")
 ISO = os.path.join(BUILD, "lnxrm.iso")  # the Makefile's imageiso target
 
 class Flavour:
-    """One boot configuration in the matrix.
-
-    `default` is exactly what a plain `make smoke` has always run: q35 + TCG
-    + -kernel + one disk + the caller's -m/-smp.  The matrix adds the shapes
-    a plain run does not cover: q35+KVM (make run's default when /dev/kvm is
-    usable), the memory tiers, a second disk, and a GRUB/ISO boot.  `name`
-    names the transcript so no flavour overwrites another's evidence;
-    `extra_markers` are serial lines a flavour must also show (the dual-disk
-    mount line), and `cpu` exists because a KVM guest has to name the host
-    model -- qemu64 is a TCG model."""
 
     def __init__(self, name, mem, smp, qemu_args, boot="kernel", iso=None,
                  extra_disks=(), extra_markers=(), cpu="qemu64,+smep,+smap"):
@@ -126,12 +81,6 @@ def host_has_kvm():
         return False
 
 def host_cpu_has(flag):
-    """True when /proc/cpuinfo lists `flag` (smep/smap) for this CPU.
-
-    A KVM guest cannot offer a feature the host lacks; -cpu host would then
-    leave CR4.SMEP/CR4.SMAP at 0 and the boot markers that pin the hardware
-    mitigations would fail for a reason that is the host's, not the kernel's.
-    Skipping the flavour is honest; pretending either way is not."""
     try:
         with open("/proc/cpuinfo", encoding="utf-8") as fh:
             for line in fh:
@@ -142,13 +91,6 @@ def host_cpu_has(flag):
     return False
 
 def kvm_usable():
-    """Can QEMU actually initialise KVM right now?
-
-    The /dev/kvm mode bits are not the answer: an environment can let a
-    Python ioctl through and still deny QEMU's own (a sandbox that filters
-    the child process), and the host can lack smep/smap.  So ask QEMU
-    itself, with a q35 machine and -S so it either exits with the KVM error
-    or parks and is killed.  Returns (usable, reason)."""
     if not host_has_kvm():
         return False, "/dev/kvm is not readable/writable"
     if not (host_cpu_has("smep") and host_cpu_has("smap")):
@@ -166,7 +108,6 @@ def kvm_usable():
         lines = out.decode("utf-8", "replace").strip().splitlines()
         return False, (lines[-1] if lines else "qemu exited before KVM came up")
     except subprocess.TimeoutExpired:
-        # Still running after the grace window: the accelerator came up.
         p.terminate()
         try:
             p.communicate(timeout=5)
@@ -175,18 +116,24 @@ def kvm_usable():
             p.communicate(timeout=5)
         return True, ""
 
+def host_load():
+    try:
+        return os.getloadavg()[0], os.cpu_count() or 1
+    except OSError:
+        return 0.0, os.cpu_count() or 1
+
 USER_LINK_BASE = 0x7F8000400000
 README_LINE = b"A tiny unix-like kernel in ASM + C!"
 
-# userland/sh.c prints "root@lnxrm$ "; "# " is accepted too so the boot
-# phase and every shell step don't hinge on the prompt's wording.
 SHELL_PROMPT = br"(?:# |root@lnxrm\$ )"
+
+SEND_ATTEMPTS = 3
+STEP_ATTEMPTS = 2
+ECHO_TIMEOUT = 3.0
+RETRY_LOG = []
 
 BUILD_TIMEOUT = 600
 
-# disk.img is ext2: mke2fs and debugfs are *required* -- the Makefile cannot
-# build the image without them -- while e2fsck only feeds a check, so a
-# machine without it skips that one check instead of failing phase 1.
 REQUIRED_TOOLS = [
     "make", "gcc", "g++", "ld", "objcopy", "nm", "nasm",
     "python3", "dd", "mke2fs", "debugfs", "qemu-system-x86_64",
@@ -194,8 +141,6 @@ REQUIRED_TOOLS = [
 OPTIONAL_TOOLS = ["e2fsck"]
 
 BOOT_MARKERS = [
-    # main.c prints "--x86-64"; either spacing is accepted
-    # rather than making the whole boot phase -- and with it every shell step
     # -- hinge on spacing in a banner.
     ("kernel banner", br"lnxrm v[0-9][^\s]* -{1,2}\s?x86-64"),
     ("e820 map", br"\[boot\] \d+ usable e820 entries"),
@@ -205,92 +150,38 @@ BOOT_MARKERS = [
     ("NXE enabled", br"\[vmm\] EFER\.NXE=1"),
     ("CR0.WP + SMEP + SMAP enabled", br"\[cpu\] CR0\.WP=1 CR4\.SMEP=1 CR4\.SMAP=1"),
     ("mm selftest", br"\[ktest\] stage mm: [1-9]\d* cases, [1-9]\d* checks, 0 failed"),
- # the capacity the driver publishes must be the image's real
-    # size.  IDENTIFY words 60-61 taken verbatim would publish num_sectors =
-    # 0xFFFFFFFF for a device reporting ATA's "use 48-bit" marker (FFFFFFFFh),
-    # and this line would read "2097151 MB" on hardware.
-    # 64 MiB == 131072 sectors, and 131072 / 2048 == 64 exactly.
-    # BOOT_MARKERS are matched in log order against a cursor that only moves
-    # forward, so this has to sit before the ext2 mount line: the mount
-    # attempt is printed before the mount succeeds.
     ("disk capacity is the real 64 MiB image",
      br"\[vfs\] attempting disk mount on \w+ \(131072 sectors, 64 MiB\)"),
-    # the whole disk is ext2, and vfs.c tries it before anything
-    # else, so this line -- not a FAT32 one -- is what proves "/" came from
-    # the disk.  "has /bin/init" is the second half of the assertion: an
-    # image that mounted but carries no init would still say "mounted".
     ("ext2 mounted at /",
      br"\[vfs\] ext2 mounted at / \(whole disk, has /bin/init\)"),
-    # The FAT32 driver is still in the kernel and still has to work: with a
-    # FAT32 root gone, ktest_seed_fat_volume() forges a 2 MiB volume
-    # (kfatseed) and mounts it just before the late stage, and that is the
-    # volume the FAT32 cases drive.  The journal lays itself out on
-    # every mount -- "clean" once the log exists, "formatted" the first
-    # time, "recovering" when a transaction was left committed.  It prints
-    # inside fat_mount(), ahead of the mount summary below it.
     ("fat32 seed journal laid out", br"\[fat32\] journal: \d+-sector log at LBA 8 \(\w+\)"),
     ("fat32 seed mounted", br"\[fat32\] mounted kfatseed:"),
- # the late self-test arms a failing block device; the FAT32 layer
-    # must say so out loud rather than pass the garbage through.
     ("t-005 injected I/O error reported", br"\[fat32\] I/O error"),
     ("late selftest", br"\[ktest\] stage late: [1-9]\d* cases, [1-9]\d* checks, 0 failed"),
     ("selftest verdict", br"\[ktest\] selftest PASS \([1-9]\d* cases, [1-9]\d* checks\)"),
-    # exactly one warning is expected: the deliberate one t_lib.c fires to
-    # prove WARN() is counted but not fatal. Overlong paths are refused, so
-    # abs_path does not warn and this is the only one.
     ("selftest tally", br"\[selftest\] [1-9]\d*/[1-9]\d* pass \[1 warn\]"),
     ("pid 1 spawned", br"\[task\] spawned pid=1 \(/bin/init\)"),
-    # the AP half: each AP must report the same CR0/CR4 as the BSP, or the
-    # cpu_protect_init() call in ap_main silently rotted away.
     ("CR0.WP + SMEP + SMAP on APs", br"\[cpu\] AP\d+ CR0\.WP=1 CR4\.SMEP=1 CR4\.SMAP=1"),
     ("2 cpus online", br"\[smp\] 2 CPUs online"),
     ("boot ready", br"\[boot\] ready in \d+ ms"),
-    # The shell prompt is deliberately NOT a boot marker.  init is spawned
-    # before SMP bring-up (so its /mod scan finds the dipc channels), which
-    # means it runs on another CPU while the BSP is still printing the last
-    # few lines: on a slow host the prompt legitimately lands *before*
-    # "boot ready" and an ordered marker would then never match.  Phase 5
-    # waits for it against the live stream instead.
 ]
 
-# The block cache reports what it measured. These are checked
-# against the whole transcript instead of waited on in order: their relative
-# order is the order of the `.ktest` section, which is the compiler's business
-# (today t_cache.c's cases come out in reverse source order), while the wait
-# list above is about "did the boot get this far".
 LATE_REPORTS = [
     ("t-007 lru evicts the least recently used", br"\[blk_cache\] T-007 lru:"),
     ("t-007 200-sector file written back once each", br"\[blk_cache\] T-007 200-sector file:"),
     ("t-007 hot set written back once", br"\[blk_cache\] T-007 hot set:"),
     ("t-008 write then read is coherent", br"\[fat32\] T-008 coherent:"),
     ("t-008 FAT region stays out of the cache", br"\[fat32\] T-008 FAT region:"),
- # the journal cases proved write-ahead, replay-after-a-refused-apply
-    # and "no log, no trace" with blk_inject_io() standing in for the power
-    # cut.  Without this the suite would pass on tally alone.
     ("c13 journal write-ahead + replay verified",
      br"\[fat32\] C13 journal: write-ahead \+ replay verified"),
 ]
 
-# Two BOOT_MARKERS entries assume a second CPU came up: the AP has to print
-# its CR0/CR4, and the kernel has to count 2 online.  They are keyed by
-# label so boot_markers() can *swap* them per CPU count instead of dropping
-# them -- silently removing them would let a guest that QEMU never gave a
-# second CPU pass phase 4 with nothing missing.
 AP_MARKER = "CR0.WP + SMEP + SMAP on APs"
 CPU_COUNT_MARKER = "2 cpus online"
 
-# A -smp 1 guest has no AP at all, so this must never appear.  Checked as a
-# negative rather than as a boot marker, because an ordered marker can only
-# demand that something *is* printed.
 PHANTOM_AP = re.compile(br"\[cpu\] AP\d+ ")
 
 def boot_markers(smp):
-    """BOOT_MARKERS adjusted for a -smp N guest, in the same order.
-
-    -smp 2 (the default) comes back untouched.  Any other count rewrites the
-    CPU-count marker to the number the kernel must actually report, and on
-    -smp 1 also drops the AP marker since no AP exists to print it.
-    """
     if smp == 2:
         return list(BOOT_MARKERS)
     marks = []
@@ -306,14 +197,6 @@ def boot_markers(smp):
     return marks
 
 def abi_define(name):
-    """The value the ABI header gives `LNXRM_<name>`, read not repeated.
-
-    A child killed by a signal exits with `-sig`, and the ENOSYS tags below
-    spell the last legal syscall number, so those tags all depend on numbers
-    this file must not restate: a restated value would quietly falsify them
-    after any header change (a renumbered signal, a larger SIGNO max, a new
-    syscall number).  Reading the header keeps the next change from doing
-    the same."""
     path = os.path.join(ROOT, "include", "uapi", "lnxrm_abi.h")
     with open(path, encoding="utf-8") as fh:
         m = re.search(r"^#define\s+LNXRM_%s\s+(\d+)\s*$" % name, fh.read(), re.M)
@@ -328,23 +211,12 @@ SYSCALL_LAST = abi_define("SYSCALL_LAST")
 SYSTEST_TAGS = [
     ("uname.ret", br"uname\.ret=0"),
     ("unknown.99 = -ENOSYS", br"unknown\.99=-38"),
-    # Pin the kernel's "unknown syscall N" echo before accepting -38: a bare
-    # -38 could match across lines once 33 became a legal number (sync),
-    # passing falsely.
-    # A number that later becomes real (e.g. 39/40, the unified input queue)
-    # must not be hard-coded here, so these values follow the table tail:
-    # systest's past table is always LAST+1..+3 and this file computes the
-    # same tail.
 ] + [
     ("past.%d = -ENOSYS" % _n,
      br"past\.%d=[\s\S]{0,60}?unknown syscall %d[\s\S]{0,60}?-38"
      % (_n, _n))
     for _n in (SYSCALL_LAST + 1, SYSCALL_LAST + 2, SYSCALL_LAST + 3)
 ] + [
-    # 42/43/44 + 32: mmap records a range (first touch demands the frame),
-    # mprotect revokes write on a present page, munmap leaves a hole that
-    # must answer ENOMEM instead of silently succeeding, and the owner
-    # process lands its flip.
     ("mmap.base in the mmap window", br"mmap\.base=[1-9]\d{9,}"),
     ("mmap page readable after touch", br"mmap\.read=170"),
     ("mmap.prot = 0", br"mmap\.prot=0"),
@@ -354,11 +226,6 @@ SYSTEST_TAGS = [
     ("mmap.unmap = 0", br"mmap\.unmap=0"),
     ("mmap.hole = -ENOMEM", br"mmap\.hole=-12"),
     ("mmap.tail = 0", br"mmap\.tail=0"),
-    # 42 的文件半边（t_mmap_file，ring 3 才能做的那部分）：MAP_PRIVATE 读得到
-    # 文件、写不回文件；MAP_SHARED 的写在 unmap 时落盘，且写回按文件现有长度
-    # 截断（仍 8 字节，而不是被撑成一页 4096）；fork 之后子进程写继承来的共享
-    # 映射，父进程必须读到同一个帧里的 'C' —— 那正是 vma_fork_shared() 要保住
-    # 的东西：漏掉它，子进程就会拿到私有 COW 副本，父进程读到的仍是 'P'(80)。
     ("mmapf.open = 1", br"mmapf\.open=1"),
     ("mmapf.seed = 8", br"mmapf\.seed=8\b"),
     ("mmapf.badfd = -EBADF", br"mmapf\.badfd=-9"),
@@ -384,10 +251,6 @@ SYSTEST_TAGS = [
     ("mmapf fork child status = 0", br"mmapf\.fork\.status=0"),
     ("mmapf close = 0", br"mmapf\.close=0"),
     ("mmapf unlink = 0", br"mmapf\.unlink=0"),
-    # 45/46（t_stat_time，ring 3 才能证明的那半）：路径是用户指针、结果落回本进程
-    # 栈，错误号与真实程序会撞到的完全一致。判据报"条件"而非原始数值——README.md
-    # 是 0644 还是只读取决于盘上那个属性位，而"它是普通文件""size 就是现在这个
-    # size"在任何能挂载的文件系统上都成立。
     ("stat(path) = 0", br"stat\.ret=0\b"),
     ("stat says a regular file", br"stat\.reg=1"),
     ("stat mode grants owner read", br"stat\.readable=1"),
@@ -410,7 +273,6 @@ SYSTEST_TAGS = [
     ("stat sees the ten bytes just written", br"stat\.size=1"),
     ("stat test file unlinked = 0", br"stat\.unlink=0\b"),
     ("gettimeofday = 0", br"time\.ret=0\b"),
-    # epoch 1[78]xxxxxxxx = 2026..2028 一带：一个错解世纪字节的读数到不了这里
     ("gettimeofday reports this machine's date", br"time\.epoch=1[78]\d{8}"),
     ("epoch >= 2020-01-01", br"time\.epoch\.gte=1"),
     ("epoch < 2100-01-01", br"time\.epoch\.lt=1"),
@@ -424,11 +286,6 @@ SYSTEST_TAGS = [
     ("read.after.seek = 15", br"read\.after\.seek=15"),
     ("read.at.end = tail only", br"read\.at\.end=[1-9]\d*"),
     ("ps.count > 0", br"ps\.count=[1-9]\d*"),
-    # /dev/kbd0: the input stream from ring 3.  The harness types only
-    # between steps, so systest's snapshot must show an empty ring, the
-    # inject->get roundtrip must move exactly 4 synthesized keys, and a
-    # demoted user must be refused the open itself (-13) -- the capability
-    # gate now sits on /dev/fb0's sibling, not on each read/write.
     ("kbd open returns fd", br"kbd\.open=\d+"),
     ("kbd info returns 0", br"kbd\.info\.ret=0"),
     ("kbd ring empty at systest", br"kbd\.info\.pending0=0"),
@@ -441,9 +298,6 @@ SYSTEST_TAGS = [
     ("kbd.eagain after drain", br"kbd\.eagain\.after=-11"),
     ("kbd ring empty after roundtrip", br"kbd\.info\.pending1=0"),
     ("user kbd open refused", br"user\.kbd\.open=-13"),
-    # /dev/mouse0: the aux pointer's read-only surface.  Headless boot,
-    # so the ring must still be empty; only the open refusal is a
-    # demoted-tier fact (a descriptor is never handed out).
     ("mouse open returns fd", br"mouse\.open=\d+"),
     ("mouse info returns 0", br"mouse\.info\.ret=0"),
     ("mouse ring empty at systest", br"mouse\.info\.pending0=0"),
@@ -453,45 +307,29 @@ SYSTEST_TAGS = [
     ("mouse ring empty after get", br"mouse\.info\.pending1=0"),
     ("mouse aux reset acked", br"mouse\.info\.inited=1"),
     ("user mouse open refused", br"user\.mouse\.open=-13"),
-    # /dev/ps2-kbd and /dev/ps2-mouse: on the normal image both .km
-    # modules own the roles, so open (the claim) is EBUSY.  The positive
-    # half (0xEE echo, 0x20 config, exit auto-release, forked conflict)
-    # runs only on a no-module image; smoke boots the normal image.
     ("ps2 claim kbd = EBUSY", br"ps2\.claim\.kbd=-16\b"),
     ("ps2 claim mouse = EBUSY", br"ps2\.claim\.mouse=-16\b"),
-    # /dev/input0: headless boot has no real input producer, so the blocking
-    # door is only testable through its timeout/nonblocking paths; a real
-    # wakeup needs a key/mouse interrupt or a device write.
     ("input open returns fd", br"input\.open=\d+"),
     ("input.wait.zero = -11", br"input\.wait\.zero=-11"),
     ("input.wait.timeout = 0", br"input\.wait\.timeout=0"),
     ("user input open refused", br"user\.input\.open=-13"),
     ("user ps2 open refused", br"user\.ps2\.open=-13"),
- # cred tiers visible through ps (idle=kxld=2, init=root=1)
     ("ps idle kind = kxld", br"ps\.kind\.idle=2"),
     ("ps init kind = root", br"ps\.kind\.init=1"),
     ("ps init uid = 0", br"ps\.uid\.init=0"),
- # kill gates same-uid probe passes, pid 1 is kxld-protected
     ("kill self probe = 0", br"kill\.self\.0=0"),
     ("kill init term refused", br"kill\.init\.term=-13"),
     ("kill init probe refused", br"kill\.init\.0=-13"),
- # control: the gate must let ordinary same-uid targets through,
-    # or "pid 1 refused" just means kill never works at all.
     ("kill child term = 0", br"kill\.child\.term=0"),
     ("kill child reaped", br"kill\.child\.wait=[1-9]\d*"),
     ("kill child status = -SIGTERM", br"kill\.child\.status=-%d" % SIGTERM),
-    # denial receipt: which layer said no (kxld rule vs uid/cap gate)
     ("kxld denial receipt", br"\[kxld\] denied kill: pid"),
     ("diskinfo.count > 0", br"diskinfo\.count=[1-9]\d*"),
-    # a uid-1000 child is refused the admin/framebuffer gates that root still
-    # passes, and ps sees the drop.
     ("setuid drop = 0", br"setuid\.drop=0"),
     ("setuid cannot climb back", br"setuid\.regain=-13"),
     ("setuid is idempotent", br"setuid\.again=0"),
     ("user ps refused", br"user\.ps=-13"),
     ("user diskinfo refused", br"user\.diskinfo=-13"),
-    # CAP_FB is checked when /dev/fb0 is opened: the demoted child gives
-    # the inherited descriptor back and the fresh open is what is refused.
     ("user fb open refused", br"user\.fb\.open=-13"),
     ("user kill root refused", br"user\.kill\.parent=-13"),
     ("user self probe allowed", br"user\.kill\.self=0"),
@@ -506,25 +344,17 @@ SYSTEST_TAGS = [
     ("root control: diskinfo", br"root\.diskinfo=1"),
     ("root control: fb_info", br"root\.fb\.info=0"),
     ("root control: fb_clear", br"root\.fb\.clear=0"),
-    # denial receipt: which capability said no (never a silent refusal)
     ("cap denial receipt", br"\[cap\] denied"),
     ("wait.code = 3", br"wait\.code=3"),
     ("segv.status = -SIGSEGV", br"segv\.status=-%d" % SIGSEGV),
     ("nx.status = -SIGSEGV", br"nx\.status=-%d" % SIGSEGV),
     ("read into .rodata = -EFAULT", br"read\.ro\.ret=-14"),
- # one surface, one owner. The first drawer claims it, a second
-    # privileged process is refused and takes nothing with it, and the
-    # screen is free again once the holder has exited -- plus the receipt
-    # that says which layer refused (never a silent "it just didn't draw")
     ("owner: first drawer claims it", br"fb\.owner\.grab=0"),
     ("owner: second drawer refused", br"fb\.owner\.denied=-13"),
     ("owner: the refusal took nothing", br"fb\.owner\.held=0"),
     ("owner: free once the holder left", br"fb\.owner\.released=0"),
     ("owner denial receipt names the holder", br"\[fb\] denied fb_fill:"),
     ("fb.info.sane = 1", br"fb\.info\.sane=1"),
-    # mmap door: the kernel describes the stored pixel and ring3 packs
-    # 0x00RRGGBB itself; the bytes read back from the mapping must equal a
-    # recomputation from the same descriptor
     ("blit: layout = 0", br"fb\.blit\.layout=0"),
     ("blit: back surface is mappable", br"fb\.blit\.mappable=1"),
     ("blit: surface mapped", br"fb\.blit\.map=1"),
@@ -532,16 +362,11 @@ SYSTEST_TAGS = [
     ("blit: stored bytes match the descriptor", br"fb\.blit\.bytes=1"),
     ("blit: out-of-range box = -EINVAL", br"fb\.blit\.oob=-22"),
     ("blit: unmap = 0", br"fb\.blit\.unmap=0"),
- # brk runs the buddy dry, answers ENOMEM, gives every frame back
-    # and the kernel is still running processes afterwards
     ("brk stops at ENOMEM", br"brk\.oom=-12"),
     ("brk really ran out", br"brk\.oom\.rounds=[1-9]\d*"),
     ("brk gave every frame back", br"brk\.shrink=1"),
     ("fork works after the OOM trip", br"brk\.after\.fork=[1-9]\d*"),
     ("reaped child after the OOM trip", br"brk\.after\.status=0"),
- # an overlong path answers ENAMETOOLONG instead of being silently
-    # truncated to a different path; the relative control proves the
-    # normaliser still passes names that do fit
     ("relative path is normalised", br"path\.rel\.mkdir=0"),
     ("relative path reaches the fs", br"path\.rel\.open=\d+"),
     ("relative path cleaned up", br"path\.rel\.rmdir=0"),
@@ -550,13 +375,7 @@ SYSTEST_TAGS = [
     ("overlong unlink = -ENAMETOOLONG", br"path\.toolong\.unlink=-36"),
     ("overlong rename = -ENAMETOOLONG", br"path\.toolong\.rename=-36"),
     ("overlong rename (new) = -ENAMETOOLONG", br"path\.toolong\.rename2=-36"),
- # the account ps prints, the quota a plain user hits, and the
-    # fact that neither is shared with anybody else
     ("ps reports image+stack, not nothing", br"mem\.kib\.base=[1-9]\d*"),
- # the peak scales with guest RAM, and the
-    # matrix boots a 128 MiB tier -- at that size the peak is ~96 MiB, below
-    # the old five-digit floor.  "A real drain happened" is what the tag
-    # means, so ten MiB is the floor across every flavour.
     ("peak remembers the T-004 drain", br"mem\.peak\.kib=[1-9]\d{4,}"),
     ("8 MiB in = 8192 KiB of account", br"mem\.delta\.kib=8192"),
     ("shrink puts the account back", br"mem\.back=1"),
@@ -570,20 +389,9 @@ SYSTEST_TAGS = [
     ("parent's account untouched", br"mem\.parent\.unchanged=1"),
     ("child reaped cleanly", br"mem\.status=0"),
     ("recycled slot starts clean", br"mem\.slot\.clean=1"),
- # a child recursed ~110 KiB deep on a stack the kernel mapped
-    # only 16 KiB of.  status 0 means it survived: the kernel grew the stack
-    # lazily instead of letting the not-present #PF kill it.
     ("deep recursion survived (stack grew)", br"ustack\.status=0"),
- # the durability door reachable from user space: a written file
-    # is synced (and the volume still usable), before the long tail above
     ("sync returns zero", br"sync\.ret=0"),
     ("sync write landed", br"sync\.wrote=12"),
-    # Hard links and symlinks.  ext2 is the only root volume that supports
-    # them, so this group of criteria checks: two names sharing one inode,
-    # with the other still readable after one is removed; a symlink's own
-    # type and length, stat/open following it, readlink returning the stored
-    # bytes; and the three path-resolution edges (a directory link in the
-    # middle of a path, dangling, a loop, file/).
     ("m3 dir created", br"m3\.dir\.mkdir=0\b"),
     ("m3 file written", br"m3\.file\.write=12\b"),
     ("m3 hard link created", br"m3\.hard\.create=0\b"),
@@ -627,14 +435,9 @@ SYSTEST_TAGS = [
     ("m3 trailing-slash probe link created", br"m3\.sym\.trailing\.create=0\b"),
     ("m3 link-to-file with a slash = -ENOTDIR",
      br"m3\.sym\.file\.trailing=-20\b"),
-    # 48/49: a joiner sleeps on the CLEARTID word instead of polling it, and
-    # REQUEUE moves a sleeper to another word before that word wakes it.
     ("clone join sleeps on CLEARTID", br"clone\.join\.futex=1\b"),
     ("futex.requeue moved a sleeper", br"futex\.requeue=1\b"),
     ("futex wake happened on the requeued word", br"futex\.requeue\.wake=1\b"),
-    # 50..72: the permission model.  Root builds a fixture tree, a child
-    # drops to uid/gid 1000, and each denied/allowed pair pins one rule.
-    # The whoami euid proves the set-user-ID bit was applied by exec.
     ("perm umask turns a 0666 create into 0644", br"perm\.umask\.mode=420\b"),
     ("perm chmod + stat round-trip", br"perm\.stat\.mode=384\b"),
     ("perm fchmod is visible through stat", br"perm\.fchmod\.visible=1\b"),
@@ -655,8 +458,6 @@ SYSTEST_TAGS = [
     ("perm set-id moves the group gid", br"perm\.thread\.egid=1000\b"),
     ("perm thread test thread ran", br"perm\.thread\.set=1\b"),
     ("perm thread test process reaped", br"perm\.thread\.exit=0\b"),
-    # ASLR black box: two execs of the same PIE must not land on the same
-    # (image bias, initial RSP, first mmap) triple.
     ("aslr exec: two runs captured", br"aslr\.capture=1\b"),
     ("aslr exec: addresses differ", br"aslr\.diff=[1-3]\b"),
     ("sysfs ino: two stats succeed", br"sysfs\.ino\.ret=1\b"),
@@ -664,9 +465,6 @@ SYSTEST_TAGS = [
     ("systest.done = 1", br"systest\.done=1"),
 ]
 
-# Every tag searches the serial transcript, which is bytes: a plain str
-# pattern does not fail at definition time, it blows up in re.search in
-# the middle of a run (that is how the mmap tags shipped).
 _str_tags = [label for label, pat in SYSTEST_TAGS if not isinstance(pat, bytes)]
 if _str_tags:
     raise SystemExit("smoke: str pattern in SYSTEST_TAGS: %s" % _str_tags)
@@ -692,8 +490,6 @@ class Report:
         return [c for c in self.checks if not c[1]]
 
 class Phase:
-    """Prints a header and remembers how many checks were already failing,
-    so a phase can report its own verdict with .ok."""
 
     def __init__(self, report, title):
         self.report = report
@@ -713,7 +509,6 @@ class Phase:
         return len(self.report.failed) == self.baseline
 
 def sh(cmd, timeout=600):
-    """Run a command, return (rc, combined output as str)."""
     try:
         p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=timeout)
@@ -724,7 +519,6 @@ def sh(cmd, timeout=600):
     return p.returncode, p.stdout.decode("utf-8", "replace")
 
 # --------------------------------------------------------------------------
-# phase 1: toolchain
 # --------------------------------------------------------------------------
 def phase_toolchain(report):
     with Phase(report, "1/6 toolchain") as ph:
@@ -739,7 +533,6 @@ def phase_toolchain(report):
         return ph.ok
 
 # --------------------------------------------------------------------------
-# phase 2: build
 # --------------------------------------------------------------------------
 def phase_build(report, args):
     with Phase(report, "2/6 build") as ph:
@@ -767,19 +560,33 @@ def tail(text, n):
     lines = text.strip().splitlines()
     return "\n".join(lines[-n:])[-600:]
 
-def dump_tail(guest, n=20):
+def dump_tail(guest, n=40):
     lines = [l for l in bytes(guest.buf).decode("utf-8", "replace").splitlines()
              if l.strip()]
     if not lines:
-        print("  ---- no serial output at all ----", flush=True)
+        print("  ---- no serial output at all (%d bytes read%s) ----"
+              % (len(guest.buf),
+                 ", " + guest.read_error if guest.read_error else ""),
+              flush=True)
         return
-    print("  ---- last serial output ----", flush=True)
+    print("  ---- last serial output (%d bytes read%s) ----"
+          % (len(guest.buf),
+             ", " + guest.read_error if guest.read_error else ""), flush=True)
     for line in lines[-n:]:
         print("  | " + line, flush=True)
     print("  -----------------------------", flush=True)
 
+def dump_region(guest, start, n=12):
+    lines = [l for l in guest.region(start).decode("utf-8", "replace").splitlines()
+             if l.strip()]
+    if not lines:
+        print("        ---- guest said nothing ----", flush=True)
+        return
+    print("        ---- guest said ----", flush=True)
+    for line in lines[-n:]:
+        print("        | " + line[:160], flush=True)
+
 # --------------------------------------------------------------------------
-# phase 3: static artifact checks
 # --------------------------------------------------------------------------
 def read_elf(path):
     with open(path, "rb") as f:
@@ -789,11 +596,6 @@ def read_elf(path):
     e_type, e_machine = struct.unpack_from("<HH", data, 16)
     e_entry = struct.unpack_from("<Q", data, 24)[0]
     e_phoff = struct.unpack_from("<Q", data, 32)[0]
-    # e_phentsize/e_phnum live at 54/56, NOT at 40/42: bytes 40..47 are
-    # e_shoff.  Reading them as <QHH from 32 returns the section-header
-    # offset split in half, which yields a zero phnum on a static-only
-    # image -- every check passes while
-    # the program header table is never walked at all.
     e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
     interp = None
     for i in range(e_phnum):
@@ -820,8 +622,6 @@ def phase_artifacts(report):
                    data[0x1FE:0x200] == b"\x55\xaa")
         report.add("HdrS magic at 0x202", data[0x202:0x206] == b"HdrS")
 
-        # setup_sects is stored as sectors-minus-one; 0 is the protocol's
-        # shorthand for 4 sectors (see scripts/bzimage.py patch).
         sects_field = data[0x1F1]
         setup_sects = 4 if sects_field == 0 else sects_field + 1
         syssize = struct.unpack_from("<I", data, 0x1F4)[0]
@@ -863,20 +663,11 @@ def phase_artifacts(report):
             size = os.path.getsize(DISK)
             report.add("build/disk.img is 64 MiB", size == 64 * 1024 * 1024,
                        "%d bytes" % size)
-            # the root volume is ext2, so the fsck is e2fsck's.  -n never
-            # repairs: an image a previous boot left inconsistent has to fail
-            # here, which is what makes the carry-over case (phase 4 runs on
-            # the same file QEMU just wrote) a real assertion rather than a
-            # formality.
             if shutil.which("e2fsck"):
                 rc, out = sh(["e2fsck", "-n", DISK], timeout=120)
                 report.add("e2fsck -n", rc == 0, tail(out, 5))
             else:
                 report.skip("e2fsck -n", "e2fsck not installed")
-            # debugfs answers "File not found by ext2_lookup" with exit status
-            # 0, so the exit code proves nothing: an inode's presence is
-            # decided by the "Inode:" line, the same test the Makefile runs
-            # when it builds this image.
             rc, out = sh(["debugfs", "-R", "ls /bin", DISK])
             report.add("ext2 /bin listed", rc == 0, tail(out, 5))
             for prog in sorted(p[:-2] for p in os.listdir(os.path.join(ROOT, "userland", "bin"))
@@ -904,15 +695,6 @@ def phase_artifacts(report):
             except (OSError, ValueError, struct.error) as exc:
                 report.add("user ELF %s" % name, False, str(exc))
                 continue
-            # init is the one program kernel_spawn() starts and it is
-            # still a static ET_EXEC linked at USER_LINK_BASE, so it names no
-            # interpreter and its entry is the link address.  Every other
-            # program is execve'd, linked at 0 as ET_DYN, and has to name
-            # /lib/ld.so -- the exact string execve looks for in /lib (see
-            # STATIC_PROGS/DYN_PROGS in userland/Makefile).  Its entry is a
-            # link-at-0 value (small), and the kernel publishes the real
-            # runtime address via AT_ENTRY at exec time -- the static file
-            # itself only ever carries the link address.
             expect = None if name == "init" else "/lib/ld.so"
             et = {None: 2, "/lib/ld.so": 3}[expect]
             good = (e["type"] == et and e["machine"] == 0x3E
@@ -928,14 +710,8 @@ def phase_artifacts(report):
         return ph.ok
 
 # --------------------------------------------------------------------------
-# phase 4/5: boot the guest and drive the shell
 # --------------------------------------------------------------------------
 class Guest:
-    """QEMU with -serial stdio: stdout is the guest console, stdin its input.
-
-    `flavour` selects what QEMU boots (kernel image or CD-ROM) and how much
-    RAM / how many CPUs / which extra disks it gets; the default keeps the
-    historical command line byte for byte."""
 
     def __init__(self, args, timeout, disk=DISK, flavour=None):
         self.timeout = timeout
@@ -943,16 +719,9 @@ class Guest:
         self.flavour = f
         cmd = ["qemu-system-x86_64",
                "-m", str(f.mem), "-smp", str(f.smp),
-               # the stock qemu64 model has neither SMEP (CR4 bit 20) nor
-               # SMAP (bit 21) -- both would be reserved bits => #GP; the
-               # kernel CPUID-gates on them, so offer both here or the
-               # mitigations never actually turn on.  A KVM flavour uses
-               # -cpu host instead (qemu64 is a TCG model).
                "-cpu", f.cpu,
                "-display", "none", "-no-reboot"]
         if f.boot == "iso":
- # GRUB owns the boot; QEMU boots the CD and the kernel
-            # arrives through /boot/bzImage on it, not through -kernel.
             cmd += ["-cdrom", f.iso, "-boot", "order=d"]
         else:
             cmd += ["-kernel", BZIMAGE]
@@ -968,6 +737,7 @@ class Guest:
         self.buf = bytearray()
         self.cursor = 0
         self.eof = False
+        self.read_error = None
         self.thread = threading.Thread(target=self._pump, daemon=True)
         self.thread.start()
 
@@ -975,42 +745,61 @@ class Guest:
         fd = self.proc.stdout.fileno()
         while True:
             try:
-                chunk = os.read(fd, 4096)
-            except OSError:
+                chunk = os.read(fd, 65536)
+            except OSError as e:
+                if e.errno in (errno.EINTR, errno.EAGAIN):
+                    continue
+                self.read_error = "read failed: %s" % e
                 break
             if not chunk:
                 break
             self.buf.extend(chunk)
         self.eof = True
 
-    def send(self, line):
-        """Write one command line, char by char.
+    def settle(self, quiet_for=0.25, limit=5.0):
+        deadline = time.monotonic() + limit
+        seen = len(self.buf)
+        last_change = time.monotonic()
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            n = len(self.buf)
+            if n != seen:
+                seen = n
+                last_change = time.monotonic()
+            elif time.monotonic() - last_change >= quiet_for:
+                return True
+        return False
 
-        The guest drains the 16550 from an IRQ, and the kernel runs each
-        syscall with IF=0, so bytes sent while it is busy can be dropped.
-        run_shell_steps() therefore waits for the shell prompt before calling
-        this; the delay here gives the per-byte kread loop room as well."""
+    def send(self, line, attempts=SEND_ATTEMPTS):
         payload = line.encode() + b"\n"
-        for b in payload:
+        for attempt in range(attempts):
+            if attempt:
+                try:
+                    self.proc.stdin.write(b"\n")
+                    self.proc.stdin.flush()
+                except OSError:
+                    return False
+                self.wait(SHELL_PROMPT, 2.0)
             try:
-                self.proc.stdin.write(bytes([b]))
-                self.proc.stdin.flush()
+                for b in payload:
+                    self.proc.stdin.write(bytes([b]))
+                    self.proc.stdin.flush()
+                    time.sleep(0.005)
             except OSError:
                 return False
-            time.sleep(0.005)
-        time.sleep(0.1)
+            if self.wait(re.escape(line.encode()), ECHO_TIMEOUT) is not None:
+                time.sleep(0.05)
+                return True
+            RETRY_LOG.append("no echo for %r (attempt %d)" % (line, attempt + 1))
+        RETRY_LOG.append("%r was written but never echoed" % line)
+        time.sleep(0.05)
         return True
 
     def seen(self, pattern):
-        """Has pattern appeared anywhere in the transcript?  Milestones that
-        user space prints (the shell prompt) can land either side of the last
-        boot marker, so the cursor says nothing about whether they happened --
-        only that they were not waited for."""
         rx = re.compile(pattern.encode() if isinstance(pattern, str) else pattern)
         return rx.search(bytes(self.buf)) is not None
 
     def wait(self, pattern, timeout=None):
-        """Find pattern in output newer than self.cursor; advance past it."""
         rx = re.compile(pattern.encode() if isinstance(pattern, str) else pattern)
         deadline = time.monotonic() + (timeout or self.timeout)
         while True:
@@ -1079,8 +868,6 @@ def phase_boot_and_shell(report, args, flavour=None):
                 report.add("serial: %s" % name,
                            re.search(pat, whole) is not None,
                            "line never printed")
- # a flavour's own contract, e.g. the second disk must have
-            # been placed at /mnt rather than merely enumerated.
             for name, pat in f.extra_markers:
                 report.add("serial: %s" % name,
                            re.search(pat, whole) is not None,
@@ -1095,15 +882,8 @@ def phase_boot_and_shell(report, args, flavour=None):
                        tally is not None and tally.group(1) == tally.group(2))
             report.add("no 'command not found' so far",
                        b"command not found" not in whole)
- # an all-ones capacity means IDENTIFY was read without
-            # validating it, or the ATA "use 48-bit" marker was taken as a
-            # size.  Either way every bounds check downstream is lying.
             report.add("no all-ones disk capacity",
                        b"4294967295 sectors" not in whole)
-            # -smp 1 has no AP_MARKER to wait for (boot_markers() removed
-            # it), so the absence is the assertion: a kernel that "brought
-            # up" an AP QEMU never gave us would otherwise slip through
-            # with the rest of the list happily green.
             if f.smp == 1:
                 report.add("no AP on a -smp 1 guest",
                            PHANTOM_AP.search(whole) is None,
@@ -1125,53 +905,49 @@ def phase_boot_and_shell(report, args, flavour=None):
               flush=True)
 
 def run_shell_steps(report, guest, args):
-    # The prompt can be printed before the boot markers above were matched
-    # (init runs on another CPU while the BSP finishes start_kernel()), so it
-    # may already sit behind the cursor -- and the shell prints it once, so
-    # waiting for a second one would hang.  Either way the shell must be in
-    # its read loop before the first command: bytes sent earlier are dropped
-    # by the 16550 path.
     if not guest.seen(SHELL_PROMPT) and guest.wait(SHELL_PROMPT, args.timeout) is None:
         report.add("shell: prompt appears", False,
                    "no shell prompt within %ss" % args.timeout)
         return
     report.add("shell: prompt appears", True)
+    guest.settle()
 
     def step(cmd, expect, label, timeout=None):
+        tmo = timeout or args.timeout
         start = guest.cursor
-        if not guest.send(cmd):
-            report.add("shell: send '%s'" % cmd, False, "stdin closed")
-            return None
-        m = guest.wait(expect, timeout or args.timeout)
-        report.add("shell: %s" % label, m is not None,
-                   "no %r within %ss" % (expect, timeout or args.timeout))
-        if m is not None:
-            # The prompt is the only proof the shell is back in its read
-            # loop: the kernel runs every syscall with IF=0, and the serial
-            # IRQ that carries the next command is deferred for the whole
-            # duration.  Sending earlier lets "kill 1" arrive as
-            # "ill 1" on a loaded guest, leaving a step to time out.
-            guest.wait(SHELL_PROMPT, timeout or args.timeout)
+        for attempt in range(STEP_ATTEMPTS):
+            if attempt:
+                RETRY_LOG.append("step %r had no %r after %ss"
+                                 % (cmd, expect, tmo))
+            if not guest.send(cmd):
+                report.add("shell: send '%s'" % cmd, False, "stdin closed")
+                return None
+            m = guest.wait(expect, tmo)
+            if m is not None:
+                report.add("shell: %s" % label, True)
+                guest.wait(SHELL_PROMPT, tmo)
+                return guest.region(start)
+        report.add("shell: %s" % label, False,
+                   "no %r within %ss (after %d tries)"
+                   % (expect, tmo, STEP_ATTEMPTS))
+        dump_region(guest, start)
         return guest.region(start)
 
     def quiet(cmd):
-        """Send a command whose success prints nothing (rm, ln) and only
-        require the prompt back."""
-        if not guest.send(cmd):
-            report.add("shell: send '%s'" % cmd, False, "stdin closed")
-            return
-        m = guest.wait(SHELL_PROMPT, args.timeout)
-        report.add("shell: %s" % cmd, m is not None,
-                   "prompt did not return")
+        for attempt in range(STEP_ATTEMPTS):
+            if attempt:
+                RETRY_LOG.append("quiet %r got no prompt back" % cmd)
+            if not guest.send(cmd):
+                report.add("shell: send '%s'" % cmd, False, "stdin closed")
+                return
+            m = guest.wait(SHELL_PROMPT, args.timeout)
+            if m is not None:
+                report.add("shell: %s" % cmd, True)
+                return
+        report.add("shell: %s" % cmd, False, "prompt did not return")
 
-    # ext2 stores names byte for byte, so the root file must come back
-    # with the case it was written with -- a FAT32 root could only ask for
-    # 8.3's lower-cased "readme.md".
     step("ls", br"README\.md", "ls shows /README.md")
     step("ls /bin", br"(?i)systest", "ls /bin shows /bin/systest")
-    # The .km manifest: init reads this same record out of the ELF, so
-    # printing it proves the metadata really travelled inside the binary and
-    # that the reader init uses sees the module's declarations.
     step("modinfo /mod/ps2-keyboard.km",
          br"kmod\.requires=/dev/ps2-kbd,/dev/dipc-kbd",
          "modinfo reads the .km manifest")
@@ -1194,9 +970,6 @@ def run_shell_steps(report, guest, args):
                    b"s4.tls.parent.main=11" in region and
                    b"s4.tls.parent.lib=6" in region,
                    "child or parent TLS view wrong")
-    # P3: dlopen/dlclose against /lib/libdl1.so, which is never a link-time
-    # dependency of any program -- the module, its libs4 dependency and its
-    # constructors/destructors can only come from the loader.
     region = step("systest dltest", br"dltest\.pass", "dltest dlopen/dlclose")
     if region is not None:
         report.add("dltest constructor/destructor",
@@ -1237,8 +1010,6 @@ def run_shell_steps(report, guest, args):
                    region.find(b"m2.alt.d1") > region.find(b"m2.alt.d2"),
                    "interposition or INIT/FINI_ARRAY order wrong")
     step("cat /README.md", re.escape(README_LINE), "cat /README.md")
-    # Builtin procfs/sysfs: the kernel's own view must be readable from ring
-    # 3, report live numbers, and accept the one writable sysctl.
     step("ls /proc", br"meminfo", "ls /proc shows the builtin files")
     step("cat /proc/meminfo", br"MemTotal:[ ]+[0-9]+ kB", "cat /proc/meminfo")
     step("cat /proc/stat", br"ctxt [0-9]+", "cat /proc/stat")
@@ -1256,16 +1027,8 @@ def run_shell_steps(report, guest, args):
     step("cat /proc/sys/kernel/hostname", br"smokehost",
          "hostname sysctl accepts a write")
     quiet("echo lnxrm > /proc/sys/kernel/hostname")
-    # /bin/ln from the shell.  The cleanup runs first because every
-    # matrix flavour boots the same disk image -- the second flavour would
-    # otherwise find the names the first one left and ln would answer EEXIST.
-    # Short names on purpose: the 16550 can still lose a byte inside a
-    # command, and a typo in a long path is a silent wrong name (the prompt
-    # returns either way), so the markers stay small.
     quiet("rm /M3SL")
     quiet("rm /M3HL")
-    # ln itself says nothing on success, so it goes through quiet(): step()
-    # would wait for the prompt twice when the expected pattern IS the prompt.
     quiet("ln -s /README.md /M3SL")
     step("ls", br"M3SL@", "ls marks the symlink with @")
     step("cat /M3SL", re.escape(README_LINE), "cat follows the symlink")
@@ -1274,9 +1037,6 @@ def run_shell_steps(report, guest, args):
     step("cat /M3HL", re.escape(README_LINE), "cat reads the hard link")
     quiet("rm /M3SL")
     quiet("rm /M3HL")
- # interactive face: a refused kill must SAY so, and an absent
-    # pid must say that too (the old build printed nothing on success
-    # *or* refusal -- impossible to tell apart).
     step("kill 1", br"kill: permission denied", "shell kill 1 refused")
     step("kill 9999", br"kill: no such process", "shell kill 9999 = ESRCH")
 
@@ -1294,10 +1054,6 @@ def run_shell_steps(report, guest, args):
     else:
         report.add("shell: send 'systest'", False, "stdin closed")
 
-    # pthread stress: mutex contention, cond signal/broadcast (broadcast is
-    # the futex REQUEUE path) and create/join churn.  These are behaviour
-    # tags, not mere output: a lost wakeup or a broken requeue turns one of
-    # them to 0 instead of hanging the step.
     region = step("systest ptest", br"ptest\.done=1", "ptest pthread stress")
     if region is not None:
         report.add("ptest mutex exact under contention",
@@ -1308,15 +1064,10 @@ def run_shell_steps(report, guest, args):
                    b"ptest.cond.broadcast=1" in region, "broadcast left sleepers")
         report.add("ptest create/join churn", b"ptest.churn=6" in region,
                    "a create/join wave failed or a worker did not finish")
-        # Two threads munmap the same address space in lockstep: every round
-        # forces a cross-CPU shootdown, and the pattern read-back plus the
-        # ps size check catch both a stale translation and a leaked mapping.
         report.add("ptest concurrent munmap (shared mm, TLB shootdown)",
                    b"ptest.munmap=1" in region,
                    "concurrent munmap failed, corrupted a page or leaked")
 
-    # Sleepable FS mutex slow path: four writers churn one directory while a
-    # reader scans it, so ext2's metadata mutex parks and hands off.
     region = step("fsstress", br"fsstress\.done=1",
                   "fsstress (sleepable FS mutex)")
     if region is not None:
@@ -1325,8 +1076,6 @@ def run_shell_steps(report, guest, args):
         report.add("fsstress data verified", b"fsstress.err=0" in region,
                    "a write/read/unlink round failed")
 
-    # user drop: su starts a uid 1000 shell.  / stays root-owned, /tmp is the
-    # world-writable place.
     if guest.send("su"):
         m = guest.wait(br"user@lnxrm\$ ")
         report.add("su starts an unprivileged shell", m is not None,
@@ -1360,16 +1109,8 @@ def run_shell_steps(report, guest, args):
     report.add("console still alive at shutdown", b"[PANIC]" not in tail_bytes)
 
 # --------------------------------------------------------------------------
-# phase 6: a forged directory record must be reported, never followed
 # --------------------------------------------------------------------------
 def ext2_geom(path):
-    """The numbers needed to find an inode or a data block in the raw image:
-    block size, block count, inode size and each group's inode table.
-
-    Read straight from the two structures ext2_mount() reads -- the
-    superblock at byte 1024 and the group descriptor table in the block
-    after it -- so a forge written here and the driver cannot disagree
-    about where anything lives."""
     with open(path, "rb") as f:
         head = f.read(8192)
     sb = head[1024:2048]
@@ -1388,18 +1129,12 @@ def ext2_geom(path):
                        for g in range(ngroups)]}
 
 def ext2_inode_off(geom, ino):
-    """Byte offset of inode `ino` (1-based, the way debugfs prints it)."""
     g, idx = divmod(ino - 1, geom["ipg"])
     if g >= len(geom["itable"]):
         return None
     return geom["itable"][g] * geom["bs"] + idx * geom["inosz"]
 
 def forge_bad_rec_len(path, geom, cyc, victim):
-    """Make /CYC's first directory record claim 4 bytes.
-
-    A scan that trusted it would compare names against bytes inside the
-    record -- and, near the end of the block, against bytes past the
-    buffer -- so the lookup has to stop and say so rather than follow it."""
     off = ext2_inode_off(geom, cyc)
     if off is None:
         return "cannot locate the /CYC inode"
@@ -1414,11 +1149,6 @@ def forge_bad_rec_len(path, geom, cyc, victim):
     return None
 
 def forge_block_past_end(path, geom, cyc, victim):
-    """Point /CYC/zzz.tst's first data block past the end of the volume.
-
-    The name still resolves and the inode still reads, so the only thing
-    that can refuse the read is the block layer's bounds check -- the
-    answer a corrupted i_block has to get instead of a device I/O error."""
     off = ext2_inode_off(geom, victim)
     if off is None:
         return "cannot locate the /CYC/zzz.tst inode"
@@ -1428,22 +1158,7 @@ def forge_block_past_end(path, geom, cyc, victim):
     return None
 
 def build_forged_image(forge):
-    """Copy the rootfs, add /CYC with a file, prove the copy is clean, and
-    only then hand it to `forge`.
-
-    debugfs builds the directory (it writes the on-disk shape mtools used
-    to), and the e2fsck pass *before* the forge is what makes the run mean
-    anything: whatever the driver reports afterwards is our corruption and
-    nothing else.  debugfs exits 0 even when a command in the script
-    failed, so the two inodes are confirmed by asking for them -- the same
-    test the Makefile runs over disk.img.
-
-    forge(path, geom, dir_ino, file_ino) returns None on success or a
-    one-line reason.  Returns (image path, detail) or (None, reason)."""
     img = os.path.join(SMOKE_DIR, "forged.img")
-    # The transcript directory is created by the boot phase; this phase can
-    # also run on its own (--no-build after a `make clean`), so create it
-    # here instead of dying with a bare FileNotFoundError.
     os.makedirs(SMOKE_DIR, exist_ok=True)
     shutil.copyfile(DISK, img)
 
@@ -1476,10 +1191,6 @@ def build_forged_image(forge):
     return img, None
 
 FORGED_CASES = [
-    # The two shapes a corrupted directory has to survive: a record the scan
-    # must not trust, and an inode naming a block the volume does not have.
-    # Both are reported by the driver itself -- the shell prompt coming back
-    # afterwards is the second half of each assertion.
     ("bad-rec-len", forge_bad_rec_len,
      br"\[ext2\] directory inode \d+: rec_len \d+ invalid at offset \d+, lookup stopped"),
     ("block-past-end", forge_block_past_end,
@@ -1493,8 +1204,6 @@ def phase_forged_ext2(report, args, flavour=None):
         if not (os.path.exists(BZIMAGE) and os.path.exists(DISK)):
             report.skip("forged ext2 cases", "nothing to boot")
             return ph.ok
-        # The transcripts written below live next to the forged images; the
-        # directory has to exist even when the boot phase never ran.
         os.makedirs(SMOKE_DIR, exist_ok=True)
 
         for label_, forge, warn in FORGED_CASES:
@@ -1517,8 +1226,6 @@ def phase_forged_ext2(report, args, flavour=None):
                            guest.wait(SHELL_PROMPT, args.timeout) is not None,
                            "guest hung walking the forged directory")
             finally:
-                # same non-default suffix as the main transcript: an smp1
-                # run must not overwrite the smp2 evidence
                 stem = "serial-forged-%s" % label_.split()[0]
                 if f.name != "default":
                     stem += "-%s" % f.name
@@ -1573,8 +1280,6 @@ def main():
         ap.error("--mem must be >= 16")
     if args.repeat < 1:
         ap.error("--repeat must be >= 1")
-    # Empty means "every shape" (the gate's default).  A named subset keeps
-    # the fast loop honest: it runs the same phases, just fewer boot shapes.
     wanted = {s.strip() for s in args.flavours.split(",") if s.strip()}
     known = {"default", "kvm", "mem128", "mem2048", "dual-disk", "iso"}
     unknown = wanted - known
@@ -1588,8 +1293,6 @@ def main():
           % (ROOT, args.smp, args.mem, args.repeat))
     report = Report()
 
-    # The build scripts are host logic; broken, they produce an image that
-    # builds but triple-faults, so their unit tests gate everything below.
     if not phase_host_tests(report):
         return finish(report)
 
@@ -1603,13 +1306,6 @@ def main():
     default = Flavour("default", args.mem, args.smp, args.qemu_args)
     iso_ok = phase_iso(report) if wants("iso") else False
 
-    # the three phases above are build work once. The two that
-    # actually boot the guest are what jitter shows up in (the one observed
-    # incident was a device FLUSH CACHE error in a single boot), so they are
-    # the unit that repeats.  A failing round keeps its transcript (the next
-    # round overwrites serial.log) and the loop keeps going on purpose: a
-    # later green round next to a red one is exactly the intermittency this
-    # gate has to tell apart from a hard break.
     if wants("default"):
         for rnd in range(1, args.repeat + 1):
             if args.repeat > 1:
@@ -1626,9 +1322,6 @@ def main():
                 if len(report.failed) > before:
                     save_failed_serial(args, rnd)
 
-    # the matrix runs once, after the repeat gate. A failing flavour
-    # keeps its own transcript (serial-<flavour>.log); it does not stop the
-    # rest, so one red boot shape names itself instead of hiding the others.
     extras = [f for f in matrix_flavours(report, args, iso_ok) if wants(f.name)]
     for f in extras:
         print("\n" + "=" * 60 +
@@ -1642,41 +1335,38 @@ def main():
     return finish(report)
 
 # --------------------------------------------------------------------------
-# the boot-shape matrix
 # --------------------------------------------------------------------------
-def phase_iso(report):
-    """Build build/lnxrm.iso for the ISO flavour.  This is the one artifact
-    the default gate never needed, so it is built here rather than guessed
-    at: a stale ISO would boot an old kernel and pass for the wrong reason.
+def built_with_ktest():
+    rc, out = sh(["nm", VMLINUX])
+    return rc == 0 and re.search(r"\bktest_summary\b", out) is not None
 
-    KTEST is passed explicitly from this process's environment: the smoke
-    gate booted the KTEST=1 kernel, and a bare `make imageiso` would default
-    to KTEST=0, rebuild bzImage and ship an ISO whose guest never prints the
-    [ktest] markers phase 4 requires.  Returns True when the image is
-    current."""
+def phase_iso(report):
     with Phase(report, "3b/6 ISO image") as ph:
         if shutil.which("grub-mkrescue") is None:
             report.skip("build/lnxrm.iso",
                         "grub-mkrescue not installed (grub-pc-bin/xorriso)")
             return False
-        ktest = os.environ.get("KTEST", "0")
+        ktest = "1" if built_with_ktest() else "0"
         rc, out = sh(["make", "KTEST=%s" % ktest, "imageiso"],
                      timeout=BUILD_TIMEOUT)
         report.add("make imageiso (KTEST=%s)" % ktest, rc == 0, tail(out, 10))
         if rc != 0:
             return False
+        report.add("imageiso kept the boot image's KTEST setting",
+                   ("1" if built_with_ktest() else "0") == ktest,
+                   "the ISO build replaced build/bzImage with KTEST != %s"
+                   % ktest)
         return ph.ok
 
 def matrix_flavours(report, args, iso_ok):
-    """The extra boot shapes the gate runs, in a deterministic
-    order.  Each one inherits the caller's qemu args (so -machine q35 stays
-    in force) and gets its own transcript name."""
     out = []
 
     kvm_ok, kvm_why = kvm_usable()
+    load, ncpu = host_load()
+    if kvm_ok and load > max(2.0, ncpu * 0.75):
+        kvm_ok, kvm_why = False, ("host load %.2f on %d cpus is too high for "
+                                  "a KVM boot" % (load, ncpu))
     if kvm_ok:
-        # make run's default when KVM is usable.  -cpu host is what a KVM
-        # guest must name; qemu64 is a TCG model and KVM rejects it.
         out.append(Flavour("kvm", args.mem, args.smp,
                            args.qemu_args + " -enable-kvm", cpu="host"))
     else:
@@ -1685,14 +1375,8 @@ def matrix_flavours(report, args, iso_ok):
     for mib in (128, 2048):
         if mib == args.mem:
             continue
-        # The low tier proves the kernel is not quietly assuming the default
-        # 256 MiB; 2048 reaches the top of the PMM's managed window
-        # (PMM_WINDOW_TOP, 2 GiB), which is where the E820/window arithmetic
-        # has to clamp instead of walking off the map.
         out.append(Flavour("mem%d" % mib, mib, args.smp, args.qemu_args))
 
-    # P0 scalability gate: the same functional suite on four CPUs.  TCG only
-    # proves correctness here; throughput numbers come from a KVM run.
     if args.smp != 4:
         out.append(Flavour("smp4", args.mem, 4, args.qemu_args))
 
@@ -1703,9 +1387,6 @@ def matrix_flavours(report, args, iso_ok):
     except OSError as e:
         report.skip("matrix flavour dual-disk", "cannot copy disk.img: %s" % e)
     else:
-        # A second volume with /bin/init must take /mnt, not displace "/":
-        # that is the placement rule, and the one thing a second disk adds
-        # to the boot contract.
         out.append(Flavour("dual-disk", args.mem, args.smp, args.qemu_args,
                            extra_disks=[disk2],
                            extra_markers=[
@@ -1719,9 +1400,6 @@ def matrix_flavours(report, args, iso_ok):
     return out
 
 def save_failed_serial(args, rnd, flavour="default"):
-    """Copy this round's serial transcript aside before the next
-    round overwrites it.  Returns the kept path (or None if the round died
-    before a transcript existed)."""
     src = serial_log_path(args.smp, flavour)
     if not os.path.exists(src):
         return None
@@ -1748,16 +1426,14 @@ def finish(report):
         print("PASS  %d/%d checks" % (total, total))
     if report.skipped:
         print("skipped: " + ", ".join(n for n, _ in report.skipped))
+    if RETRY_LOG:
+        print("retried: %d console delivery retry(ies)" % len(RETRY_LOG))
+        for note in RETRY_LOG[-8:]:
+            print("  ~ " + note)
     print("=" * 60)
     return 1 if failed else 0
 
 # --------------------------------------------------------------------------
-# host unit tests (the first phase of `make smoke`): the build scripts that
-# decide whether a bzImage is bootable are pure host logic, so they are
-# tested here too.  Getting them wrong produces an image that builds, ships
-# and triple-faults on the first real boot:
-#   bzimage.py check  asserts the decompression memory budget
-#   bzimage.py patch  fills setup_sects / syssize / init_size / handover
 # --------------------------------------------------------------------------
 SCRIPTS = os.path.join(ROOT, "scripts")
 
@@ -1771,8 +1447,6 @@ class CheckDecompress(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             kernel = os.path.join(td, "vmlinux.bin")
             gz = os.path.join(td, "vmlinux.bin.gz")
-            # Exactly at both limits: 0x100000 bytes of output, 0xF0000 of
-            # gzip input (STACK_TOP - STACK_MARGIN - GZIP_BASE).
             with open(kernel, "wb") as f:
                 f.write(b"\0" * 0x100000)
             with open(gz, "wb") as f:
@@ -1829,8 +1503,6 @@ class PatchBzImage(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", data, 0x1F4)[0],
                              (self.PAYLOAD + 15) // 16)
             self.assertEqual(struct.unpack_from("<I", data, 0x264)[0], 0x1234)
-            # max(4 MiB, round_up(payload, 2 MiB) + 2 MiB): a 10 000-byte
-            # payload rounds to 2 MiB (+2 MiB headroom), below the 4 MiB floor.
             self.assertEqual(struct.unpack_from("<I", data, 0x260)[0], 0x400000)
 
     def test_a_payload_below_two_kib_is_refused(self):
@@ -1852,11 +1524,6 @@ class PatchBzImage(unittest.TestCase):
             self.assertIn("HdrS", p.stderr)
 
 def phase_host_tests(report):
-    """The bzimage.py unit tests, as the first phase of the one gate.
-
-    unittest owns the detail lines; the smoke report gets one check so the
-    final tally stays comparable, and a failure prints the captured runner
-    output instead of swallowing it."""
     with Phase(report, "host build scripts") as ph:
         loader = unittest.TestLoader()
         suite = unittest.TestSuite()

@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-/* The builtin /proc mount (kernel/fs/procfs.c). */
 #pragma once
 #include <sys/vfs.h>
 
@@ -22,7 +21,6 @@
 extern "C" {
 #endif
 
-/* The kernel release both /proc/version and /sys/kernel/osrelease report. */
 #define LNXRM_OSRELEASE "0.1.0-lnxrm"
 
 extern struct fs_ops procfs_ops;

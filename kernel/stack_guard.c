@@ -14,13 +14,6 @@
  * limitations under the License.
  */
 
-/* Stack-protector support.  The compiler is told to use a GLOBAL guard
- * (-mstack-protector-guard=global), not the x86_64 TLS slot: ring 0's
- * IA32_FS_BASE is whatever the current user program wrote through
- * arch_prctl, so a %fs:0x28 canary would be readable and writable from
- * ring 3.  The global is re-seeded from the kernel entropy pool in
- * random_init(); the constant below only covers the few instructions
- * between _start64 and that call. */
 #include <types.h>
 #include <console.h>
 

@@ -14,22 +14,6 @@
  * limitations under the License.
  */
 
-/* Cross-CPU TLB invalidation.
- *
- * Only CPUs whose mm->active_cpus bit is set can hold TLB entries for an
- * address space: switch_to() writes CR3 on every address-space change, and
- * that write flushes non-global entries, so a CPU that moved away cannot
- * serve a stale translation.  The bit is set before the incoming CR3 is
- * installed and cleared before the outgoing one is replaced.
- *
- * One global send lock serialises only the "publish sequence + fire IPI"
- * step.  The ack wait happens after the lock is released and with
- * interrupts on: holding it across the wait would deadlock even on -smp 2,
- * because the peer spinning on that lock with IF=0 could never take the
- * IPI that would let us finish.  A later request may bump a target's
- * sequence past ours; the wait accepts "ack >= id" because that later
- * flush also removed the translations we were invalidating.
- */
 #include <sys/sched.h>
 #include <sys/percpu.h>
 #include <sys/smp.h>
@@ -60,9 +44,6 @@ static void flush_local_range(u64 va, u64 len)
         __asm__ volatile("invlpg (%0)" ::"r"(p) : "memory");
 }
 
-/* Runs on a peer CPU after IPI_VECTOR_TLB.  Its current CR3 is the only
- * address space that CPU can have cached, so reloading it is the flush; the
- * ack publishes completion to the sender. */
 void tlb_ipi_handler(void)
 {
     struct cpu_info *ci = this_cpu_data();
@@ -86,12 +67,6 @@ void tlb_shootdown_mm(struct mm_struct *mm, u64 va, u64 len)
     u32 id[MAX_CPUS];
     u32 n = 0;
 
-    /* The send lock covers ONLY publishing this request's sequence number
-     * and firing the IPI.  It must not cover the ack wait: a peer doing its
-     * own shootdown would spin on this lock with interrupts off, never take
-     * our IPI, and both CPUs would wait forever.  Releasing first also lets
-     * a later request bump the sequence past ours; the wait accepts
-     * "ack >= id" because any later flush also removed our translations. */
     u64 flags;
     spin_lock_irqsave(&tlb_send_lock, &flags);
     for (u32 i = 0; i < MAX_CPUS; i++) {
@@ -106,9 +81,6 @@ void tlb_shootdown_mm(struct mm_struct *mm, u64 va, u64 len)
     spin_unlock_irqrestore(&tlb_send_lock, flags);
     if (!n) return;
 
-    /* Wait with interrupts enabled: a peer may be shooting this CPU down at
-     * the same time, and its IPI has to be able to land here.  The original
-     * IF state (captured by irqsave) is restored afterwards. */
     __asm__ volatile("sti" ::: "memory");
     for (u32 k = 0; k < n; k++) {
         struct cpu_info *c = &cpu_table[idx[k]];
@@ -125,9 +97,6 @@ void tlb_shootdown_mm(struct mm_struct *mm, u64 va, u64 len)
 }
 
 #ifdef CONFIG_KTEST
-/* Runs after smp_init(): the boot-time ktest stages precede AP bring-up, so
- * this is the one place that can prove the remote handshake against a live
- * AP before user space starts issuing munmap(). */
 void tlb_selftest_after_smp(void)
 {
     struct cpu_info *self = this_cpu_data();

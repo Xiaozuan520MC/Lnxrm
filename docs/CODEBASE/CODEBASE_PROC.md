@@ -38,7 +38,7 @@
 - 状态机：`UNUSED → EMBRYO → RUNNABLE/RUNNING → SLEEPING/STOPPED → ZOMBIE`，回收回 `UNUSED`。
 - 每个任务有独立内核栈；栈顶是中断帧，栈底保存切换上下文 `cpu_ctx`。内核栈大小见 `include/sys/sched.h`；栈底一页不映射（guard），溢出走 `#DF` 的 IST1，报 double fault 而不是 triple fault。
 - `struct task` 只持有四个**引用计数对象**：`mm`（PML4/VMA/brk/内存账）、`files`（fd 表）、`fs`（cwd）、`sig`（进程级信号处置与 pending）。线程组共享它们，**最后一个 `*_put` 才销毁**（`kernel/sched/process.c`）；idle/内核上下文共用静态 `kernel_mm/kernel_files/kernel_fs/kernel_sig`，永不释放。
-- `/proc` 记账字段：`cmdline[128]`（exec/spawn 写入的 NUL 分隔 argv 块）、`exe[128]`、`cmdline_len`、`start_jiffies`（槽位认领时刻）、`utime_ticks/stime_ticks`（pit 按中断帧 `cs` 归账）、`nvcsw`（每次被切出 +1）、`last_cpu`（`switch_to` 在 `cpu_id` 清 -1 前记下）。`mm->min_flt/maj_flt` 由缺页路径按匿名/文件页分别累加。
+- `/proc` 记账字段：`cmdline[128]`（exec/spawn 写入的 NUL 分隔 argv 块）、`exe[128]`、`cmdline_len`、`start_jiffies`（槽位认领时刻）、`utime_ticks/stime_ticks`（pit 按中断帧 `cs` 归账）、`nvcsw`（每次被切出 +1）、`nivcsw`（其中被 tick 抢占的那部分，`/proc/<pid>/status` 里 `voluntary = nvcsw - nivcsw`）、`last_cpu`（`switch_to` 在 `cpu_id` 清 -1 前记下）。`mm->min_flt/maj_flt` 由缺页路径按匿名/文件页分别累加。
 - 僵尸的回收是惰性的：`task_alloc_slot` 只在找不到空闲槽时才做**第二遍扫描**，认领一个 `(0,0)` 且 `cpu_id == -1` 的无主僵尸。两遍不能合并：先认领的僵尸槽会在后面找到空闲槽时被永久留在 `T_EMBRYO`（实测连续 `systest ptest` 会把 64 个槽耗尽）。
 
 ## 4.4 fork：复制一个可运行的孩子
@@ -111,7 +111,7 @@ sys_execve
 - **`cpu_id` 的清除在切入侧完成**：`switch_to` 在 `swtch` 前只把 outgoing 任务发布到 `this_cpu_data()->switch_prev`，真正把 `prev->cpu_id` 置 `-1` 的是切入方调用的 `switch_finish()`（被唤醒的任务从 `swtch` 返回后，或新任务在 `glue_first` 的 `swapgs` 之前）。所以"变成僵尸"不等于"已离开 CPU"。
 - **唤醒与切出的交接**：`runqueue_add` 只接收 `cpu_id == -1` 的任务。任务从 `state = T_SLEEPING/T_STOPPED` 到 `swtch()` 之间状态已变但栈还活着，此时的唤醒（tick、信号、pipe/futex/input）只把状态改成 `T_RUNNABLE`；`switch_finish()` 发布 `cpu_id = -1` 并把该任务补入本地队列。两边靠一对全屏障互相可见（不是同一把锁），所以唤醒不会丢，也不会出现两张 CPU 同跑一张栈。
 - **回收内核栈一律 `kstack_free_off_cpu()`**：等 `cpu_id == -1` 再释放（有限自旋；超时宁可泄漏也不释放活栈）。无主 corpse 回收在选择 corpse 时同样要求 `cpu_id == -1`。
-- tick 唤醒睡眠者、扣量子；用户态返回前才真正抢占；idle 可在内核态被抢占。
+- tick 唤醒睡眠者、扣量子；**ring-3 帧与可抢占的 ring-0 帧都真切**：`preempt_count != 0` 时只记 `preempt_deferred`，真切走记 `preempt_kernel` 与该任务的 `nivcsw`（`/proc/lockstat` 汇总前两者）；idle 可在内核态被抢占。
 
 **阅读顺序**：`runqueue_add` → `pick_next` → `schedule` → `switch_to` → `sched_tick`。
 

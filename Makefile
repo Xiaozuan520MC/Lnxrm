@@ -138,10 +138,6 @@ $(MODE_MARK): | $(BUILD)
 	@rm -f $(BUILD)/.mode-*
 	@touch $@
 
-# KASLR relocation table (scripts/gen_relocs.py, .krelocs last in the image).
-# It is generated from a first link that carries an empty placeholder, then
-# linked in for real: the table goes after every relocation site, so growing
-# it cannot move one and the two links agree (scripts/gen_relocs.py check).
 $(BUILD)/krelocs_stub.S: | $(BUILD)
 	@printf 'section .krelocs\n\talign 8\n\ttimes 16 db 0\n' > $@
 

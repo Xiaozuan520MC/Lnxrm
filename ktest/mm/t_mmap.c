@@ -780,22 +780,11 @@ KTEST("mmap", KTEST_LATE, test_stack_guard);
 
 /* ================= file-backed mmap =================
  *
- * The three things only a file mapping can get wrong: WHICH bytes end up
- * in the page, whether two mappings of one file page are really ONE frame,
- * and whether a dirty shared page reaches its file before the mapping
- * goes.  Everything runs through the same doors ring 3 uses --
- * syscall_probe6() into the real dispatch table, page_fault_try_fix() for
- * the fill, vma_writeback() for the flush -- and against a file this case
- * creates and removes itself, so the volume is left exactly as found (the
- * shape t_vfs.c already uses for /ENOSPC.T).
- *
- * The frame identity check is the heart of it: MAP_PRIVATE must stay OUT
- * of the shared cache (its bytes are the process's), MAP_SHARED must put
- * exactly ONE entry in it no matter how many ranges ask for that file
- * page, and mprotect must grant write without copy-on-write -- the frame
- * has three owners by then, so pmm_refcount() > 1 and the anonymous rule
- * would hand this process a private copy that neither the other mapping
- * nor the file would ever see. */
+ * One file page is ONE cached frame system-wide: MAP_SHARED maps it writable,
+ * MAP_PRIVATE maps it read-only and copies on the first store.  A dirty shared
+ * page must reach the file before the mapping goes, and mprotect on a shared
+ * range grants write without COW.  Everything runs through the syscall doors
+ * against a file this case creates and removes. */
 static void test_mmap_file(void)
 {
     K_ASSERT(current->mm->vmas == NULL);
@@ -804,15 +793,9 @@ static void test_mmap_file(void)
     u64 fp_before = filepage_resident();
     struct intr_frame f;
 
-    /* The path must be a USER pointer: h_open() reads it with
-     * copy_user_str(), which refuses anything ring 3 could not have named
-     * -- a string literal in this file's .rodata included (that is exactly
-     * what the first run of this case ran into).  So build one the way ring
-     * 3 would: an anonymous mmap (flags 0 + fd -1, which the kernel
-     * normalises to MAP_PRIVATE -- the pre-file shape, exercised here for
-     * real), faulted in through the #PF dispatch, then the string written
-     * through the frame's high-half alias, since a kernel self-test has no
-     * user-mode store of its own. */
+    /* The path must be a USER pointer (h_open reads it with copy_user_str):
+     * build one with an anonymous mmap and write it through the high-half
+     * alias, since a kernel test has no user-mode store. */
     long path = syscall_probe6(SYS_mmap, 0, PAGE_SIZE,
                                LNXRM_PROT_READ | LNXRM_PROT_WRITE, 0, (u64)-1, 0);
     K_ASSERT(path > 0);
@@ -863,7 +846,12 @@ static void test_mmap_file(void)
     u64 pa = vmm_translate_in(current->mm->pml4, (u64)base);
     K_ASSERT(pa != 0);
     K_EXPECT_EQ(memcmp((void *)PHYS_TO_VIRT(pa), payload, sizeof(payload)), 0);
-    K_EXPECT_EQ(filepage_resident(), fp_before); /* private stays out of the cache */
+    /* The private range does not own a private frame: the fault brought the
+     * file's page into the cache and mapped it read-only, so a store is a
+     * copy-on-write break rather than a write into the cache.  One entry,
+     * and the private PTE cannot reach it writable. */
+    K_EXPECT_EQ(filepage_resident(), fp_before + 1);
+    K_EXPECT(!(vmm_user_pte(current->mm->pml4, (u64)base) & PG_W));
 
     /* ---- MAP_SHARED: one frame per file page, for the whole system ---- */
     long sh = syscall_probe6(SYS_mmap, 0, PAGE_SIZE,
@@ -874,6 +862,7 @@ static void test_mmap_file(void)
     K_EXPECT(page_fault_try_fix(&f, (u64)sh));
     u64 spa = vmm_translate_in(current->mm->pml4, (u64)sh);
     K_ASSERT(spa != 0);
+    K_EXPECT_EQ(spa, pa); /* the very frame the private range already cached */
     K_EXPECT_EQ(filepage_resident(), fp_before + 1);
     K_EXPECT_EQ(memcmp((void *)PHYS_TO_VIRT(spa), payload, sizeof(payload)), 0);
     K_EXPECT(vmm_user_pte(current->mm->pml4, (u64)sh) & PG_W);      /* writable at once */

@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-/* PCI configuration-space enumeration (port IO, bus 0..255). */
 #include <pci.h>
 #include <io.h>
 #include <console.h>
@@ -49,9 +48,6 @@ u32 pci_device_count(void)
 const struct pci_device *pci_device_at(u32 i)
 { return i < pci_dev_n ? &pci_devs[i] : NULL; }
 
-/* Copy one function's configuration space into the table.  BARs are
- * decoded the way the header says: a 64-bit memory BAR consumes the next
- * slot for its high half, an I/O BAR keeps only the address bits. */
 static void pci_record(u8 bus, u8 dev, u8 fn, u32 id, u32 classrev)
 {
     if (pci_dev_n >= PCI_MAX_DEVICES) return;
@@ -90,15 +86,6 @@ static void pci_record(u8 bus, u8 dev, u8 fn, u32 id, u32 classrev)
 
 static void probe_bus(u8 bus);
 
-/* PCI-to-PCI bridges are followed recursively (probe_fn below) with neither
- * a visited set nor a depth limit.  A root port whose secondary bus number
- * the firmware never assigned reads back 0, points straight at bus 0, and
- * the walk restarts forever -- every level silently, this whole path prints
- * nothing.  The boot stack is 16 KiB (arch/x86_64/boot/kernel.ld) with no guard page and
- * no IST, so it runs down through cpu_gdt_tab and idt in .bss and into the
- * kernel image itself; the next exception then lands on a trashed IDT and
- * the machine resets.  QEMU/VMware's flat i440FX topology never exercises
- * it, which is why it only shows up on real hardware. */
 static u8 bus_seen[256 / 8];
 #define PROBE_MAX_DEPTH 16
 static int probe_depth;
@@ -116,11 +103,6 @@ static void probe_fn(u8 bus, u8 dev, u8 fn)
         return; /* claimed */
 
     if (base_class == 6 && ((classrev >> 16) & 0xFF) == 4) {
-        /* Follow a bridge only when it declares a forward bus range.  A
-         * secondary number the firmware never assigned reads back 0 (or at
-         * or below the primary), and following that walks back into a bus
-         * already seen -- or, worse, a bus number no chipset decodes, so
-         * every read returns 0xFFFFFFFF and the scan silently stops. */
         u32 b = pci_read(bus, dev, fn, 0x18);
         u8 pri = (u8)(b >> 8), sec = (u8)(b >> 16);
         if (sec != 0 && sec > pri) probe_bus(sec);
@@ -148,10 +130,6 @@ static void probe_bus(u8 bus)
 
 void pci_scan(pci_match_fn fn, void *ctx)
 {
-    /* Boot-time sanity: there is exactly one configuration mechanism this
-     * kernel speaks (type 1 via 0xCF8/0xCFC).  If 00:00.0 does not answer,
-     * no bridge a higher bus could be reached through exists either --
-     * scanning would walk 256 buses of 0xFFFFFFFF. */
     if (pci_read(0, 0, 0, 0) == 0xFFFFFFFF) {
         kprintf("[pci] no host bridge at 00:00.0; configuration space unavailable\n");
         return;

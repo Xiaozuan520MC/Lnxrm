@@ -26,53 +26,27 @@ void kvprintf(const char *fmt, __builtin_va_list ap);
 void console_init(void);
 void console_putc(char c); /* dual: VGA + COM1 */
 
-/* Shared console serialization (print.c owns the lock). Both kprintf
- * and console_write take it irqsave; see print.c for the rationale. */
 void console_out_lock(u64 *flags);
 void console_out_unlock(u64 flags);
 
-/* Lock-free print path. Formats and emits via console_putc WITHOUT
- * taking print_lock, so it works from a context that already holds the lock
- * -- a nested kprintf would deadlock.  panic() uses this (its message goes
- * through the same path at LOG_ERR); the ktest case
- * test_unlocked_print_survives_held_lock pins the contract.  The unlocked
- * path never applies the klog console filter: it exists for emergencies,
- * which must be heard whatever the threshold is. */
 void kvprintf_unlocked(const char *fmt, __builtin_va_list ap);
 void kprintf_unlocked(const char *fmt, ...);
 
-/* True once panic() has latched (never returns to false): lets a nested
- * fault halt instead of recursing, and lets tests observe the guard. */
+/* Last resort for a wedged machine: serial plus the bottom VGA row, taken
+ * without print_lock and without the framebuffer. */
+void console_raw_line(const char *s, int len);
+int console_raw_printf(const char *fmt, ...);
+
 int in_panic(void);
 
 void panic(const char *fmt, ...) __attribute__((noreturn));
 
-/* Frame-pointer backtrace (kernel/backtrace.c): fills `frames` with
- * return addresses, newest first, and returns how many (0 = no walkable
- * chain here).  Raw kernel text addresses -- resolve against
- * `nm build/vmlinux.elf`.  Requires -fno-omit-frame-pointer (BASEFLAGS);
- * panic() prints the result as part of its post-mortem. */
 int backtrace(uptr *frames, int max);
 
-/* ---- assertion infrastructure ----
- * Three macros, one set of counters, one machine-readable verdict:
- *
- *   ASSERT(cond, fmt, ...)  a check the kernel must pass; a hit that fails
- *                           counts as a self-test failure.
- *   WARN(cond, fmt, ...)    something noticed but safe to continue past;
- *                           counts as a warning and never fails the run.
- *   BUG_ON(cond)            an invariant whose violation means the kernel
- *                           state cannot be trusted: fails, and the summary
- *                           stops the machine even under `ktest=continue`.
- *
- * Every failure prints file:line and the failing expression, so an injected
- * bug is greppable (`[selftest] FAIL`, `[ktest] FAIL`); ktest_summary()
- * reports `[selftest] N/M pass` when everything held. */
+/* ---- assertion infrastructure */
 extern unsigned selftest_pass; /* checks that passed */
 extern unsigned selftest_fail; /* checks that failed */
 extern unsigned selftest_warn; /* warnings raised */
-/* Set by the note_* functions below; the runner in ktest/ resets the case
- * flag when a case starts and ktest_summary() reads both for the verdict. */
 extern bool selftest_case_failed; /* a check failed inside the running case */
 extern bool selftest_bug_seen;    /* a BUG_ON fired: always fatal */
 
@@ -103,15 +77,10 @@ void selftest_note_bug(const char *file, int line, const char *expr);
 
 size_t vsnprintf(char *buf, size_t size, const char *fmt, __builtin_va_list ap);
 
-/* ring buffer for replaying boot messages in framebuffer console */
 int ring_get_count(void);
 char ring_get_char(int i);
 
-/* ---- ANSI (CSI) escape tokenizer (kernel/lib/.. ansi.c) ----
- * Both console backends (VGA text in print.c, framebuffer in framebuffer.c)
- * consume character streams that may contain sequences like "ESC [ 3 2 m".
- * Only the tokenizing state machine lives here; interpreting the sequence is
- * device specific. */
+/* ---- ANSI (CSI) escape tokenizer (kernel/lib/.. ansi.c) */
 
 #define ANSI_SEQ_MAX 8
 
@@ -127,14 +96,10 @@ enum {
     ANSI_DONE = 1,     /* complete sequence in s->buf */
 };
 
-/* Feed one character. On ANSI_DONE, s->buf holds the bytes after "ESC[",
- * including the terminating letter (NUL terminated). */
 int ansi_feed(struct ansi_seq *s, char c);
 
-/* ANSI colour code (30-37 foreground / 40-47 background) to palette index. */
 int ansi_color_index(int code);
 
-/* string (kernel/lib/string.c) */
 void *memset(void *d, int c, size_t n);
 void *memcpy(void *d, const void *s, size_t n);
 size_t strlen(const char *s);

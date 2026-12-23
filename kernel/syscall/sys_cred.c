@@ -14,18 +14,13 @@
  * limitations under the License.
  */
 
-/* Credential handlers (50..63) and the capability-gate receipt.  Split out
- * of syscall.c. */
 #include <sys/sched.h>
 #include <sys/cred.h>
 #include <console.h>
 #include <uapi/lnxrm_abi.h>
 #include <internal/syscall_internal.h>
 
-/* ---- capability gates ----
- * One receipt per refusal, in the shape sys_kill already prints: which
- * call said no, who asked, which capability was missing.  Silence here
- * would make "ps printed nothing" indistinguishable from "ps is broken". */
+/* ---- capability gates */
 long cap_gate(u64 cap, const char *capname, const char *what)
 {
     if (cred_capable(&current->cred, cap)) return 0;
@@ -34,11 +29,7 @@ long cap_gate(u64 cap, const char *capname, const char *what)
     return LNXRM_EACCES;
 }
 
-/* ---- setuid(uid): the drop that makes the gates above testable ----
- * Every task starts life root (kernel_spawn, then fork inheritance), so
- * without a way down there would be no process on the system any of
- * these gates could refuse.  cred_setuid() decides what the call means;
- * the kernel side only reports a refusal. */
+/* ---- setuid(uid): the drop that makes the gates above testable */
 static long sys_setuid(u32 uid)
 {
     long err = cred_setuid(&current->cred, uid);
@@ -50,10 +41,7 @@ static long sys_setuid(u32 uid)
     return 0;
 }
 
-/* ---- identity read-back and the POSIX credential transitions ----
- *
- * Thin doors: every rule lives in cred_* (kernel/cred.c), so the syscall
- * layer only moves registers and reports the answer. */
+/* ---- identity read-back and the POSIX credential transitions */
 long h_getuid(struct intr_frame *f, u64 a3) { return (long)current->cred.ruid; }
 long h_geteuid(struct intr_frame *f, u64 a3) { return (long)current->cred.uid; }
 long h_getgid(struct intr_frame *f, u64 a3) { return (long)current->cred.rgid; }
@@ -74,8 +62,6 @@ long h_setresuid(struct intr_frame *f, u64 a3)
 long h_setresgid(struct intr_frame *f, u64 a3)
 { return cred_setresgid(&current->cred, (u32)f->rdi, (u32)f->rsi, (u32)a3); }
 
-/* getgroups(61): size 0 asks for the count; a buffer too small is EINVAL
- * (never a truncated list, which would silently drop a group). */
 long h_getgroups(struct intr_frame *f, u64 a3)
 {
     int size = (int)f->rdi;
@@ -91,8 +77,6 @@ long h_getgroups(struct intr_frame *f, u64 a3)
     return (long)c->ngroups;
 }
 
-/* setgroups(62): root only, bounded by CRED_NGROUPS.  The list is copied
- * to a local first, so a bad pointer leaves the credential untouched. */
 long h_setgroups(struct intr_frame *f, u64 a3)
 {
     int size = (int)f->rdi;
@@ -108,8 +92,6 @@ long h_setgroups(struct intr_frame *f, u64 a3)
     return 0;
 }
 
-/* umask(63): set and return the previous mask.  Only the nine permission
- * bits are meaningful; the rest is masked off. */
 long h_umask(struct intr_frame *f, u64 a3)
 {
     u32 old = current->cred.umask;

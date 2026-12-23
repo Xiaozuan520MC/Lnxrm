@@ -21,6 +21,7 @@
  * cpu_init() has had its say about SMEP. */
 #include <sys/ktest.h>
 #include <sys/spinlock.h>
+#include <sys/percpu.h>
 #include <cpu.h>
 
 /* declared in kernel/main.c, used by vfs.c to validate function pointers */
@@ -61,6 +62,43 @@ static void test_spinlock_irqsave(void)
     K_EXPECT_EQ(test_lock.locked, 1);
     spin_unlock_irqrestore(&test_lock, flags);
     K_EXPECT_EQ(test_lock.locked, 0);
+}
+
+/* The counter the scheduler consults before it switches a kernel-mode
+ * context out (include/sys/percpu.h): every raw spinlock and every explicit
+ * preempt_disable() must be visible in it, and it must come back to zero.
+ * A leak here disables preemption on that CPU forever, which shows up as a
+ * hang much later, not as a wrong answer. */
+static void test_preempt_count(void)
+{
+    struct cpu_info *ci = this_cpu_data();
+    K_EXPECT(ci != NULL); /* cpu_set_gs_base() ran before the early suite */
+    if (!ci) return;
+
+    u32 base = ci->preempt_count;
+    K_EXPECT_EQ(base, 0); /* task context, nothing held */
+    K_EXPECT(preemptible());
+
+    preempt_disable();
+    K_EXPECT_EQ(ci->preempt_count, base + 1);
+    K_EXPECT(!preemptible());
+    preempt_disable(); /* nesting counts, it is not a boolean */
+    K_EXPECT_EQ(ci->preempt_count, base + 2);
+    preempt_enable();
+    preempt_enable();
+    K_EXPECT_EQ(ci->preempt_count, base);
+    K_EXPECT(preemptible());
+
+    /* a raw spinlock is a preempt-disabled region even though nobody called
+     * preempt_disable(); the tick must treat the two identically */
+    u64 flags;
+    spin_lock_irqsave(&test_lock, &flags);
+    K_EXPECT_EQ(ci->preempt_count, base + 1);
+    K_EXPECT_EQ(ci->spin_depth, 1);
+    spin_unlock_irqrestore(&test_lock, flags);
+    K_EXPECT_EQ(ci->preempt_count, base);
+    K_EXPECT_EQ(ci->spin_depth, 0);
+    K_EXPECT(preemptible());
 }
 
 static void test_tsc_advances(void)
@@ -224,6 +262,7 @@ static void test_idt_gate_table(void)
 }
 
 KTEST("lock", KTEST_EARLY, test_spinlock_irqsave);
+KTEST("lock", KTEST_EARLY, test_preempt_count);
 KTEST("cpu", KTEST_EARLY, test_tsc_advances);
 KTEST("cpu", KTEST_EARLY, test_kernel_text_range);
 KTEST("cpu", KTEST_EARLY, test_cr0_wp_on);

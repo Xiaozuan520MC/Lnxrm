@@ -14,10 +14,6 @@
  * limitations under the License.
  */
 
-/* The framebuffer text console: ANSI escape handling, the cell grid, its
- * scroll and the software cursor.  Split out of framebuffer.c; the surface
- * itself, the dirty-box present clock and the drawing primitives stay in
- * framebuffer.c and are declared in fb_internal.h. */
 #include <framebuffer.h>
 #include <console.h>
 #include <font8x16.h>
@@ -25,7 +21,6 @@
 #include <sys/spinlock.h>
 #include <internal/fb_internal.h>
 
-/* ---- framebuffer text console ---- */
 static int fbc_cols, fbc_rows;
 
 int fb_active = 0;
@@ -33,8 +28,6 @@ static int fbc_row, fbc_col;
 static u32 fbc_fg = FB_CLR_LGREY;
 static u32 fbc_bg = FB_CLR_BLACK;
 
-/* ANSI 30-37 / 40-47 code -> 0x00RRGGBB.  ansi_color_index() itself still
- * returns a 0-7 VGA index for the serial console, which speaks indices. */
 static u32 ansi_rgb(int idx)
 {
     static const u32 vga[16] = {FB_CLR_BLACK,    FB_CLR_RED,      FB_CLR_GREEN,
@@ -46,7 +39,6 @@ static u32 ansi_rgb(int idx)
     return vga[idx & 15];
 }
 
-/* ANSI escape state machine (tokenizer shared with print.c) */
 static struct ansi_seq fbc_ansi;
 
 static void fbc_cursor(int show)
@@ -127,8 +119,6 @@ static void fbc_scroll(void)
     if (fbc_rows < 2) return;
     fb_copy_fwd((volatile void *)fb_ptr, (volatile void *)((volatile u8 *)fb_ptr + row_bytes),
                 (size_t)row_bytes * (fbc_rows - 1));
-    /* the raw copy above bypasses fb_store_px(), so it marks its rows
-     * itself -- store first, mark after, like every other write */
     fb_mark_dirty(0, 0, fb_width, (u32)(fbc_rows - 1) * FB_CELL_H);
     /* clear the last text row (pixel-aware: memset would only fit 8bpp) */
     fb_fill_rect(0, (u32)(fbc_rows - 1) * FB_CELL_H, fb_width, FB_CELL_H, fbc_bg);
@@ -139,9 +129,6 @@ void fb_console_putc(char c)
 
     int r = ansi_feed(&fbc_ansi, c);
     if (r == ANSI_CONSUMED) {
-        /* hide the software cursor while an escape runs: phase 1 is the ESC
-         * byte itself, later sequence bytes keep phase != 1 so this fires
-         * exactly once per sequence */
         if (fbc_ansi.phase == 1) fbc_cursor(0);
         fb_present_due();
         return;
@@ -149,9 +136,6 @@ void fb_console_putc(char c)
     if (r == ANSI_DONE) {
         fbc_esc_process(fbc_ansi.buf, fbc_ansi.len);
         fbc_cursor(1); /* redraw at wherever the sequence left the cursor */
-        /* This is where double buffering pays for itself on the console:
-         * the whole sequence lands as one present instead of blanking the
-         * screen in front of the reader and repainting it afterwards. */
         fb_present_due();
         return;
     }
@@ -211,12 +195,8 @@ void fb_console_init(void)
     int n = ring_get_count();
     for (int i = 0; i < n; i++) fb_console_putc(ring_get_char(i));
 
-    /* Everything the console replayed is in the back surface; show it in
-     * one piece rather than trickling it out through the present clock. */
     fb_flip();
 }
-/* published for the boot self-test (ktest/t_fb.c): the escape parser's
- * clamping and the scroll path are only visible through this state */
 void fb_console_get(int *row, int *col, int *rows, int *cols)
 {
     if (row) *row = fbc_row;

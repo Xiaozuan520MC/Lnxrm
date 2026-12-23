@@ -14,18 +14,6 @@
  * limitations under the License.
  */
 
-/* lnxrm -- VBE linear framebuffer driver + graphical console.
- * Supports 8 / 15 / 16 / 24 / 32 bits per pixel.  Every colour handed to
- * the drawing primitives is a true-colour 0x00RRGGBB value; fb_rgb_px()
- * turns it into a stored pixel (packed channels, or the nearest DAC cube
- * entry on 8bpp indexed modes).
- *
- * Drawing is double buffered by default: fb_ptr (what every fb_* routine
- * writes) is an offscreen back surface in WB RAM, the visible LFB is the
- * front surface, and fb_flip() copies what was drawn since the last
- * present -- the dirty region -- onto the screen, so the screen shows a
- * whole frame or the previous one, never a half-drawn one.  See FB_DB_*
- * in framebuffer.h for the window the back surface lives in. */
 #include <framebuffer.h>
 #include <uapi/lnxrm_abi.h>
 #include <console.h>
@@ -42,21 +30,16 @@ volatile u8 *fb_ptr;   /* what every fb_* routine draws into */
 volatile u8 *fb_front; /* the visible LFB */
 static volatile u8 *fb_back;  /* the offscreen draw surface; NULL = single buffered */
 
-/* fb_put_pixel is internal to this file; the other four are exported and
- * serve both the text console and the fb_* syscalls (24-27).  They all
- * draw into the back surface -- fb_flip (syscall 32) is what shows it. */
 void fb_put_pixel(u32 x, u32 y, u32 color);
 
 u32 fb_pitch;
 u32 fb_bpp = 8;
 u32 fb_pxsz = 1; /* bytes per stored pixel */
 
-/* channel layout of the current mode (bit positions inside the pixel) */
 static u32 fb_r_pos, fb_r_size;
 static u32 fb_g_pos, fb_g_size;
 static u32 fb_b_pos, fb_b_size;
 
-/* ---- VGA DAC palette (standard 16-color) ---- */
 static const u8 palette16[16][3] = {
     {0x00, 0x00, 0x00}, /*  0 black       */
     {0x00, 0x00, 0xAA}, /*  1 blue        */
@@ -76,8 +59,6 @@ static const u8 palette16[16][3] = {
     {0xFF, 0xFF, 0xFF}, /* 15 white       */
 };
 
-/* pack an 8-bit-per-channel colour into a framebuffer pixel.
- * Exported for the boot self-test, which walks every layout. */
 u32 fb_pack(u8 r, u8 g, u8 b)
 {
     u32 px = 0;
@@ -87,7 +68,6 @@ u32 fb_pack(u8 r, u8 g, u8 b)
     return px;
 }
 
-/* nearest 6x6x6 cube level (0,55,95,135,175,215) for an 8-bit channel */
 static u32 fb_cube_level(u8 v)
 {
     static const u8 lv[6] = {0, 55, 95, 135, 175, 215};
@@ -104,9 +84,6 @@ static u32 fb_cube_level(u8 v)
     return best;
 }
 
-/* true-colour 0x00RRGGBB -> the value actually stored in a pixel.  Colour
- * modes pack the channels; 8bpp modes are paletted, so the RGB is
- * quantised onto the DAC's 6x6x6 cube entry. */
 u32 fb_rgb_px(u32 rgb)
 {
     u8 r = (u8)(rgb >> 16), g = (u8)(rgb >> 8), b = (u8)rgb;
@@ -115,20 +92,16 @@ u32 fb_rgb_px(u32 rgb)
     return fb_pack(r, g, b);
 }
 
-/* program the VGA DAC for 8bpp modes: 16 VGA colours, the 6x6x6 cube
- * (16..231) that fb_rgb_px() quantises onto, and a 24 step grey ramp */
 static void fb_setup_palette(void)
 {
     if (fb_pxsz != 1) return; /* colour modes never touch the DAC */
 
-    /* program the first 16 entries via VGA DAC */
     outb(0x3C8, 0);
     for (int i = 0; i < 16; i++) {
         outb(0x3C9, palette16[i][0] >> 2);
         outb(0x3C9, palette16[i][1] >> 2);
         outb(0x3C9, palette16[i][2] >> 2);
     }
-    /* 6x6x6 colour cube: indices 16..231 */
     outb(0x3C8, 16);
     for (int r = 0; r < 6; r++)
         for (int g = 0; g < 6; g++)
@@ -137,7 +110,6 @@ static void fb_setup_palette(void)
                 outb(0x3C9, (g ? (g * 40 + 55) : 0) >> 2);
                 outb(0x3C9, (b ? (b * 40 + 55) : 0) >> 2);
             }
-    /* 24 greys: indices 232..255 */
     outb(0x3C8, 232);
     for (int i = 0; i < 24; i++) {
         u8 v = (u8)(8 + i * 10);
@@ -147,15 +119,10 @@ static void fb_setup_palette(void)
     }
 }
 
-/* ---- public API ---- */
 
-/* Bochs/VBE DISPI I/O ports: only meaningful on Bochs/QEMU/VirtualBox, never
- * on real hardware (the BIOS already programmed the mode in setup.asm, or
- * the boot loader did it in GRUB's case). */
 #define DISPI_INDEX 0x1CE
 #define DISPI_DATA  0x1CF
 
-/* runtime framebuffer dimensions (set by fb_init from the boot loader) */
 u32 fb_width = 640;
 u32 fb_height = 480;
 
@@ -171,9 +138,6 @@ static void dispi_write(u16 idx, u16 val)
     outw(DISPI_DATA, val);
 }
 
-/* Make sure the Bochs-compatible display sits in the mode the boot loader
- * described.  Returns the active scan line length in bytes (0 when the
- * DISPI device is absent, i.e. on real hardware). */
 static u32 vbe_sync_mode(void)
 {
     u16 id = dispi_read(0); /* Bochs=0xB0C5, VirtualBox=0xB0C8 */
@@ -188,7 +152,6 @@ static u32 vbe_sync_mode(void)
     if (en & 0x03 && w == fb_width && h == fb_height && bpp == fb_bpp)
         return (u32)(virt ? virt : w) * (u32)bpp / 8;
 
-    /* The BIOS/GRUB left the display in some other mode: reprogram it. */
     dispi_write(4, 0);         /* disable VBE */
     dispi_write(1, fb_width);  /* X resolution */
     dispi_write(2, fb_height); /* Y resolution */
@@ -200,27 +163,11 @@ static u32 vbe_sync_mode(void)
 
 
 
-/* Move the visible text area up by one text row.
- *
- * That is (fbc_rows-1) * pitch * FB_CELL_H bytes -- 8.1 MiB at 1920x1080x32 --
- * on *every* line that reaches the bottom of the screen, so the unit of the
- * copy matters: kernel/lib/string.c's memcpy is a byte-at-a-time loop (millions of
- * loads against an aperture that cannot be cached), and at UC each store is
- * additionally its own PCIe write (see fb_lfb_pte_flags()), hence the 64-bit
- * walk below (Linux's cfb_copyarea() exists for the same reason, at 32 bits).
- *
- * One forward copy over the whole region is correct on the overlap: src =
- * dst + row_bytes with dst < src, so the byte that would overwrite src[i] (at
- * dst[i + row_bytes]) has not been reached when src[i] is read.  A backward
- * copy would smear row content downward. */
 void fb_copy_fwd(volatile void *dst, const volatile void *src, size_t n)
 {
     volatile u8 *d = dst;
     const volatile u8 *s = src;
 
-    /* Wide moves only when both ends share an alignment; they normally do
-     * (src - dst is a multiple of 8 for any sane pitch), but a padded pitch
-     * could break it and a mismatched pair would be UB in C. */
     if (((uptr)d & 7) == ((uptr)s & 7)) {
         while (n && ((uptr)d & 7)) {
             *d++ = *s++;
@@ -232,11 +179,6 @@ void fb_copy_fwd(volatile void *dst, const volatile void *src, size_t n)
             *d64++ = *s64++;
             n -= 8;
         }
-        /* The byte pointers must follow the wide loop, not the prologue:
-         * d64/s64 moved on while d/s stood still, and the tail below would
-         * then re-copy already-copied bytes from the wrong offset and leave
-         * the last (n % 8) bytes of the row -- the box's right edge --
-         * stale. */
         d = (volatile u8 *)(void *)d64;
         s = (const volatile u8 *)(const void *)s64;
     }
@@ -244,25 +186,7 @@ void fb_copy_fwd(volatile void *dst, const volatile void *src, size_t n)
             *d++ = *s++;
 }
 
-/* ---- double buffering ----
- *
- * Everything below draws into fb_ptr, the back surface when one was mapped
- * (fb_back_init()).  The console marks its dirty region and lets the batch
- * boundary present it; a drawing program has frames and calls fb_flip().
- *
- * Dirty tracking is a region, not a flag: fb_mark_dirty(x,y,w,h) unions the
- * box each write covered, and a present copies exactly that box.  Two rules
- * keep a mark from being lost to a present on the other CPU:
- *  - mark AFTER the store, under fb_box_lock, so a present may skip a write
- *    not yet marked but can never consume a mark for a write that has not
- *    happened;
- *  - the present consumes the box under fb_box_lock and copies pixels under
- *    console_out_lock, which every back-surface writer holds for its write.
- *
- * Presenters: the BSP tick (at most one copy per FB_PRESENT_TICKS, never
- * from the printing context); the console batch boundary before the first
- * tick; fb_present_due() as a backstop for output that never crosses the
- * console lock.  Paths that halt before the timer starts flip themselves. */
+/* ---- double buffering */
 #define FB_PRESENT_TICKS  2    /* HZ=100 -> a dirty box shows within 20 ms */
 #define FB_PRESENT_CHARS 1024  /* unlocked-output backstop, see above */
 
@@ -270,20 +194,9 @@ static volatile u8 fb_dirty;    /* a present is owed: the box below is live */
 static u64 fb_last_present;     /* jiffies of the last present */
 static u32 fb_chars_since;      /* chars printed since it (pre-timer clock) */
 
-/* The dirty box: pixels written since the last present, in pixels, x1/y1
- * exclusive.  Guarded by fb_box_lock together with fb_dirty; only the
- * present consumes it (snapshot + empty), marks only grow it. */
 static u32 fb_dx0, fb_dy0, fb_dx1, fb_dy1;
 static spinlock_t fb_box_lock = SPINLOCK_INIT;
 
-/* Record the box a write just covered; fb_present_due() does the rest.
- * Over-marking is harmless -- an extra row copies bytes that already
- * match -- so the box grows in u64 and is clamped to the visible area,
- * and only a write with no visible pixel in it (fully off-screen) marks
- * nothing.  Single buffered there is nothing to track: every write
- * already showed.  A mark while nothing is pending starts a fresh box:
- * the zeros left behind by a consume are not a live box to union into
- * (unioning would anchor every later box at the origin). */
 void fb_mark_dirty(u32 x, u32 y, u32 w, u32 h)
 {
     if (!fb_back) return;
@@ -308,20 +221,6 @@ void fb_mark_dirty(u32 x, u32 y, u32 w, u32 h)
     spin_unlock_irqrestore(&fb_box_lock, fl);
 }
 
-/* Publish what was drawn: snapshot the dirty box, consume it, then copy
- * exactly that box from the back surface into the visible LFB, row by row.
- * A half-drawn frame is never copied, because the copy only happens here and
- * only covers what was marked (front and back agree outside the box:
- * fb_console_init() synced them at boot and every write marks its box since).
- * No-op when single buffered (fb_ptr is the LFB then and every draw already
- * showed) or when nothing is dirty.
- *
- * The copy runs with console_out_lock HELD: every back-surface writer takes
- * that lock for its whole write, so the surface cannot change under the copy
- * (a scroll racing the present would stack two frames on screen).  Callers
- * that do not already hold it take it here; the console batch paths
- * (fb_console_flush, fb_present_due) already do and call the _held form
- * directly -- console_out_lock is not reentrant. */
 static void fb_present_held(void)
 {
     if (!fb_back || !fb_front) return;
@@ -345,10 +244,6 @@ static void fb_present_held(void)
         fb_copy_fwd((volatile void *)(fb_front + (u64)y * fb_pitch + (u64)x0 * fb_pxsz),
                     (const volatile void *)(fb_back + (u64)y * fb_pitch + (u64)x0 * fb_pxsz),
                     row_bytes);
-    /* WC stores drain into write-combining buffers and can sit there after
-     * the last one retires; without a fence this function could return --
-     * and its caller read the LFB back (ktest's fb_read_front_px) -- while
-     * the tail of the frame is still in flight. */
     __asm__ volatile("mfence" ::: "memory");
     fb_chars_since = 0;
     fb_last_present = jiffies;
@@ -360,16 +255,9 @@ void fb_flip(void)
     u64 fl;
     console_out_lock(&fl);
     fb_present_held();
-    /* Unlock still runs fb_console_flush(), but the box is consumed and
-     * marks need this very lock, so the gate reads empty: no recursion. */
     console_out_unlock(fl);
 }
 
-/* Present without taking console_out_lock.  panic() only: its caller may
- * already hold the lock (a BUG inside the console path -- taking it again
- * would spin forever with interrupts off, the self-deadlock), and if
- * some other CPU holds it the frame may tear -- on a machine that is dying
- * anyway, a torn last frame beats none. */
 void fb_flip_unlocked(void)
 {
     if (!fb_back || !fb_front) return;
@@ -378,12 +266,7 @@ void fb_flip_unlocked(void)
 
 int fb_double_buffered(void) { return fb_back != NULL; }
 
-/* ---- the mmap door on /dev/fb0 ---------------------------------------- *
- *
- * The back surface is built from single buddy frames (fb_back_init), so
- * there is no base physical address to hand out; this table is the page
- * list the demand pager asks for.  Only meaningful while fb_back is set:
- * single-buffered mode answers 0 from fb_back_bytes() and mmap() refuses. */
+/* ---- the mmap door on /dev/fb0 */
 static u64 fb_back_pa_tab[FB_DB_MAX_BYTES / 4096];
 static u32 fb_back_npages;
 
@@ -398,13 +281,8 @@ u64 fb_back_page_pa(u64 off)
     return fb_back_pa_tab[i];
 }
 
-/* The mmap door's dirty notification: the caller wrote the pixels itself,
- * so only it knows the box; mark it and let the present copy it. */
 void fb_mark_dirty_rect(u32 x, u32 y, u32 w, u32 h) { fb_mark_dirty(x, y, w, h); }
 
-/* Everything ring3 needs to turn 0x00RRGGBB into stored pixels itself.  The
- * kernel keeps no opinion here: it reports the mode it is in, and the channel
- * fields are exactly what fb_pack() uses for its own drawing. */
 void fb_layout_describe(struct lnxrm_fb_layout *out)
 {
     memset(out, 0, sizeof(*out));
@@ -423,32 +301,14 @@ void fb_layout_describe(struct lnxrm_fb_layout *out)
     out->flags = fb_back ? LNXRM_FB_LAYOUT_MAPPABLE : 0;
 }
 
-/* The gate on every console-initiated present: the printer owns the
- * screen only while jiffies is still 0 (before the first tick no tick is
- * coming and the boot log must advance as it prints).  From the first
- * tick on the gate stays shut -- fb_tick_flush() owns presenting then,
- * and a copy must not land in whatever context printed the byte (an ISR,
- * another CPU, an IRQ-off section).  A gate that reopened for any tick in
- * which a present had landed would let a burst of output present once per
- * batch (console_write chunks of 64 bytes), each copy a full-frame budget. */
 static bool fb_present_wanted(void)
 { return fb_back && fb_dirty && jiffies == 0; }
 
-/* End of a console write batch -- console_out_unlock() calls this with
- * console_out_lock held, so kvprintf and each 64-byte console_write chunk
- * end with it.  Before the first tick this is the present clock: one
- * printed message = one frame, and a message waiting out a silent stretch
- * (a disk read) is already on screen instead of stuck behind the next
- * character.  No-op once ticks own presenting (see fb_present_wanted). */
 void fb_console_flush(void)
 {
     if (fb_present_wanted()) fb_present_held();
 }
 
-/* Backstop for output that does not cross the console lock (panic and the
- * init replay flip themselves).  Called after every character; the counter
- * resets on each present, and a batch is always shorter than the count,
- * so in the locked paths fb_console_flush() presents and resets first. */
 void fb_present_due(void)
 {
     if (!fb_present_wanted()) return;
@@ -456,13 +316,6 @@ void fb_present_due(void)
     fb_present_held();
 }
 
-/* The BSP timer handler: show what was drawn, at most one copy every
- * FB_PRESENT_TICKS ticks however much was written in between -- a burst of
- * kprintfs becomes one present, not one per line.  It is a load and a
- * branch when nothing drew, which is most ticks.  console_out_lock is
- * taken for the copy: BSP-only (only the BSP advances jiffies), and the
- * BSP can never deadlock on it -- a CPU holding it runs with interrupts
- * off, so this handler cannot be the holder. */
 void fb_tick_flush(void)
 {
     if (!fb_back || !fb_dirty) return;
@@ -484,31 +337,12 @@ void fb_tick_flush(void)
 #define MSR_IA32_MTRR_DEFTYPE 0x000002FF
 #define MSR_IA32_MTRR_BASE    0x00000200 /* +2i base (type in bits 2:0), +2i+1 mask */
 #define MTRR_PHYSMASK         0x000FFFFFFFFFF000ULL
-/* Memory-type encoding, SDM Table 11-10: UC=00h, WC=01h, WT=04h, WP=05h,
- * WB=06h, UC-=07h (02h/03h reserved).  MTRRs never encode UC-, PAT does --
- * the two share this table. */
 #define PAT_TYPE_WC 0x01
 
 static const char *const memtype_name[8] = {"UC", "WC", "rsvd", "rsvd", "WT", "WP", "WB", "UC-"};
 
-/* How many variable MTRR ranges this kernel is willing to mirror onto the
- * APs.  Shipping CPUs carry 8-10 (QEMU: 8); past MTRR_MAX_VAR the snapshot
- * in fb_memtype_program() could not reproduce the BSP's state faithfully,
- * so nothing gets reprogrammed at all -- a uniformly firmware-typed LFB
- * beats a half-synced one. */
 #define MTRR_MAX_VAR 16
 
-/* The BSP's MTRR state as fb_memtype_program() left it, for every AP to
- * adopt.  MTRRs are per logical processor: an AP comes up on its own reset
- * state, which the platform may or may not have kept in step with the
- * BSP's (QEMU gives its APs the BSP's DEFTYPE -- observed -- but ranges
- * firmware touched only on the BSP need not be there at all).  Left
- * unsynced, the BSP would type the LFB UC under firmware's range while an
- * AP, with PAT alone, types it WC: one PTE, two types, lost pixels --
- * exactly the mixing this section exists to prevent.  Fixed MTRRs are not
- * mirrored: they reach only below 1 MiB (fb_mtrr_covering), where the only
- * resident is the AP trampoline, which fetches instructions under any type
- * and has already run by the time an AP gets here. */
 static struct {
     bool valid; /* a snapshot exists; APs adopt it */
     u64 deftype;
@@ -517,28 +351,6 @@ static struct {
 } s_mtrr_bsp;
 static bool s_bsp_seen; /* the first caller -- the BSP -- has been and gone */
 
-/* Give THIS logical processor a WC slot in IA32_PAT, if firmware left
- * none.  The reset layout has WC at PAT[2], but firmware may have
- * rewritten the MSR (QEMU resets it to 0x0007040600070406 -- UC- where
- * Intel puts WC), and without a WC slot the LFB can only be mapped UC:
- * every present then costs one uncached PCIe write per store, which is
- * the difference between a 1-2 ms frame and a 10-20 ms one.
- *
- * PAT[7] (index = PG_PAT|PG_PCD|PG_PWT) is the slot to claim:
- *  - nothing in this kernel selects it: every early page table entry is
- *    0x83 (PAT bits clear -> slot 0), the APIC windows use PAT[2]
- *    (PG_PCD alone, apic.c), the AHCI ABAR and the UC fallback use
- *    PAT[3] (PG_PCD|PG_PWT), and only this file ever sets PG_PAT;
- *  - it is UC on both reset layouts, so no firmware mapping that still
- *    survives can be relying on it being something else.
- *
- * The MSR is per logical processor, so every core runs this: the BSP in
- * fb_init() before the LFB PTE picks its slot (fb_lfb_pte_flags reads
- * the MSR right after), every AP at the top of ap_main() before it can
- * touch the screen.  Programming only the BSP would leave one CPU
- * storing WC and another UC to the same PTE -- the mixing this section
- * exists to prevent.  The MTRR half of the combination is
- * fb_memtype_program()'s business; this function only ever owns IA32_PAT. */
 static void fb_pat_wc_program(void)
 {
     if (!bootinfo.fb.ok || !bootinfo.fb.phys_addr) return;
@@ -549,12 +361,6 @@ static void fb_pat_wc_program(void)
     wrmsr(MSR_IA32_PAT, pat);
 }
 
-/* MTRR type of a variable range covering every byte of [pa, pa+len), or -1
- * if none does; *r_idx gets that range's index when one does.  Fixed ranges
- * reach only below 1 MiB, so they cannot cover an aperture and are not
- * consulted.  Read-only, deliberately: retyping a range the firmware owns
- * also retypes everything else inside it -- an aperture's neighbours are
- * usually register blocks that must stay UC. */
 static int fb_mtrr_covering(u64 pa, u64 len, u32 *r_idx)
 {
     u64 cap = rdmsr(MSR_IA32_MTRR_CAP);
@@ -570,29 +376,6 @@ static int fb_mtrr_covering(u64 pa, u64 len, u32 *r_idx)
     return -1;
 }
 
-/* Ask for a WC variable range over the aperture -- but only when every
- * step of it is provably safe:
- *
- *  - MTRRs on, WC supported, and no range covering the aperture: what the
- *    aperture gets is whatever the default type says, so a range of ours
- *    retypes nothing firmware had asked for;
- *  - the default type is UC or WP (with WB/WT/WC the PAT slot already
- *    comes through, so no range is needed);
- *  - the aperture rounds up to a pow2 block it is aligned to, no larger
- *    than FB_MAX_BYTES: VBE hands out the BAR's base address, and a PCI
- *    BAR is pow2-sized and at least as large as the aperture it holds, so
- *    the block stays inside the BAR and cannot reach a neighbour;
- *  - that block intersects no enabled firmware range (a partial overlap
- *    would mean shrinking or splitting theirs -- not ours to do), and one
- *    variable range is free.
- *
- * QEMU fails the first condition on purpose: firmware marks the whole
- * upper 1 GiB UC (mtrr[0] = 0xc0000000 / 1 GiB / UC), the LFB sits inside
- * it, and a 1 GiB pow2 block is not something we may carve up -- so this
- * returns quietly and fb_lfb_pte_flags() reports the UC for what it is.
- * Machines whose firmware left the aperture to a UC default but covered it
- * with no range get their WC this way.  Written only by the BSP, before
- * SMP starts: one CPU, no concurrent reader of these MSRs. */
 static void fb_mtrr_aperture_wc(u64 pa, u64 len)
 {
     u64 cap = rdmsr(MSR_IA32_MTRR_CAP);
@@ -636,8 +419,6 @@ static void fb_mtrr_aperture_wc(u64 pa, u64 len)
                 memtype_name[dflt]);
         return;
     }
-    /* Base first, then the mask with its V bit: the range is inactive
-     * (mask 0 -> default type) until the second write lands it. */
     wrmsr(MSR_IA32_MTRR_BASE + 2 * slot, (pa & MTRR_PHYSMASK) | PAT_TYPE_WC);
     wrmsr(MSR_IA32_MTRR_BASE + 2 * slot + 1,
           ((~(size - 1)) & MTRR_PHYSMASK) | (1ULL << 11)); /* V: valid */
@@ -646,23 +427,6 @@ static void fb_mtrr_aperture_wc(u64 pa, u64 len)
             memtype_name[dflt]);
 }
 
-/* Program this core's LFB memory type, and keep every CPU in step:
- *
- *  - IA32_PAT gets a WC slot (per logical processor, so each core runs
- *    this -- see fb_pat_wc_program());
- *  - the first caller -- always the BSP, from fb_init() via
- *    fb_lfb_pte_flags(), long before SMP starts -- may add a WC range
- *    over the aperture (fb_mtrr_aperture_wc) and then snapshots the MTRRs
- *    for whoever comes after;
- *  - every later caller (an AP, at the top of ap_main() before it can
- *    touch the screen) replays that snapshot, so all CPUs resolve the
- *    LFB's PTE to the same type: an AP's own reset ranges may lack what
- *    firmware wrote on the BSP, and without the replay one CPU would
- *    store UC (the BSP, under firmware's range) and another WC (an AP,
- *    PAT alone) to the same PTE.
- *
- * Nothing here invents a memory type: DEFTYPE is only ever written back
- * as the BSP had it, and the fixed MTRRs are left alone (see s_mtrr_bsp). */
 void fb_memtype_program(void)
 {
     if (!bootinfo.fb.ok || !bootinfo.fb.phys_addr) return;
@@ -672,11 +436,6 @@ void fb_memtype_program(void)
     if (s_bsp_seen) { /* AP */
         if (!s_mtrr_bsp.valid) return; /* the BSP reprogrammed nothing */
         fb_pat_wc_program();
-        /* Variable ranges off first, this core's reset state dropped,
-         * the BSP's ranges replayed, and DEFTYPE last -- exactly as the
-         * BSP has it.  Nothing here runs with interrupts on (APs reach
-         * ap_main() from the trampoline and have not sti'd yet), and this
-         * core touches no memory during the window but its own stack. */
         wrmsr(MSR_IA32_MTRR_DEFTYPE, s_mtrr_bsp.deftype & ~(1ULL << 11));
         for (u32 i = 0; i < n; i++)
             wrmsr(MSR_IA32_MTRR_BASE + 2 * i + 1, 0);
@@ -690,10 +449,6 @@ void fb_memtype_program(void)
     s_bsp_seen = true;
 
     if (n > MTRR_MAX_VAR) {
-        /* Printed here, not on the APs: they call at the top of ap_main(),
-         * before idt_init() has run on that core, which is no place to
-         * print from.  PAT is left alone too, so every CPU stays on the
-         * firmware type. */
         kprintf("[fb] %u MTRR ranges > %u - LFB stays on the firmware type\n",
                 n, (unsigned)MTRR_MAX_VAR);
         return;
@@ -709,20 +464,6 @@ void fb_memtype_program(void)
     s_mtrr_bsp.valid = true;
 }
 
-/* PTE cache bits for the LFB, plus a line saying what came of it.
- *
- * A flat UC (PG_PCD|PG_PWT = PAT[3]) would be justified only by "WC would
- * mean reprogramming IA32_PAT", and it does not have to: a PTE reaches all
- * eight PAT slots (index = PG_PAT*4 + PG_PCD*2 + PG_PWT), and
- * fb_memtype_program() runs first, on this CPU, so the read below is
- * guaranteed to find a WC slot (PAT[7] on firmware that rewrote the MSR,
- * PAT[2] on the Intel reset layout) -- and so that every other CPU agrees
- * about the MTRR half of the combination.
- *
- * The combination decides, and the MTRR half may still be firmware's: a
- * UC range over the aperture beats any PAT slot (architecture, not a
- * preference), so the line below reports what actually came out of it
- * instead of promising WC. */
 static u64 fb_lfb_pte_flags(u64 pa, u64 len)
 {
     fb_memtype_program(); /* WC slot + MTRR sync, before either is read */
@@ -734,9 +475,6 @@ static u64 fb_lfb_pte_flags(u64 pa, u64 len)
             break;
         }
     if (idx < 0) {
-        /* Unreachable while fb_pat_wc_program() precedes the read (it
-         * writes PAT[7] when nothing holds WC); kept as the honest
-         * fallback for a future caller that skips it. */
         kprintf("[fb] IA32_PAT=%016llx holds no WC slot\n", (unsigned long long)pat);
         kprintf("[fb] LFB cache: -> UC (IA32_PAT would have to be rewritten)\n");
         return PG_PCD | PG_PWT;
@@ -752,10 +490,6 @@ static u64 fb_lfb_pte_flags(u64 pa, u64 len)
         if (!covered) type = (int)(def & 0xFF); /* nothing covers: default type */
         if (type > 7) type = 0;                 /* reserved encoding: assume UC */
     }
-    /* PAT=WC against that type: WC/WT/WB let it through, everything else
-     * wins over it -- UC and WP per mm.h's table, and the reserved type
-     * codes get the same safe reading (MTRRs never encode UC- themselves,
-     * but a firmware range may carry a reserved field). */
     int uc = (type >= 0) && type != 1 && type != 4 && type != 6;
     const char *verdict = uc ? "UC (firmware MTRR, scrolling stays slow)"
                              : "WC (write-combining)";
@@ -777,24 +511,11 @@ static u64 fb_lfb_pte_flags(u64 pa, u64 len)
     return flags;
 }
 
-/* Map an offscreen back surface for the running mode and start drawing
- * into it (fb_ptr).  Leaves single buffering in place -- with a saying-so
- * on the console -- when the mode does not fit the window or RAM is short;
- * fb_flip() and fb_present_due() are no-ops then, and every other path is
- * unchanged because they all go through fb_ptr either way.
- *
- * The surface is built from single 4 KiB buddy frames mapped contiguously:
- * the buddy's largest block is 4 MiB (MAX_ORDER 10) but a 1080p surface is
- * ~7.9 MiB, and page-at-a-time mapping also survives any fragmentation. */
 static void fb_back_init(void)
 {
     u64 size = (u64)fb_pitch * fb_height;
     fb_back_npages = 0; /* not mappable until the whole surface exists */
     if (!size || size > FB_DB_MAX_BYTES) {
-        /* !size cannot happen (fb_init() rejected zero-pitch and
-         * zero-height modes first) -- but fb_ptr would become an
-         * unmapped address if it ever did, and every draw from there is
-         * a fault, so the guard earns its keep. */
         kprintf("[fb] surface %lu B outside the %lu B window - single buffered\n",
                 (unsigned long)size, (unsigned long)FB_DB_MAX_BYTES);
         return;
@@ -803,19 +524,10 @@ static void fb_back_init(void)
     for (u64 off = 0; off < need; off += PAGE_SIZE) {
         u64 pa = pmm_alloc();
         if (!pa) {
-            /* Failing this early means RAM is essentially gone already.
-             * The frames mapped so far stay where they are (nothing writes
-             * through them -- fb_back stays NULL, so fb_ptr remains the
-             * LFB): unwinding a boot-time allocation that is at most a few
-             * MiB is not worth a rollback path here. */
             kprintf("[fb] back surface wants %lu KiB - RAM too low, single buffered\n",
                     (unsigned long)(need >> 10));
             return;
         }
-        /* WB, the same memory type as the frames' own high-half alias.
-         * Two cacheable mappings of one frame are coherent on x86, and
-         * drawing into WB RAM is the point: the slow aperture gets one
-         * wide copy per flip instead of one uncached store per pixel. */
         vmm_map_kernel_page(FB_DB_VMA + off, pa, PG_P | PG_W);
         fb_back_pa_tab[off / PAGE_SIZE] = pa;
     }
@@ -844,7 +556,6 @@ void fb_init(void)
     fb_bpp = fb->bpp;
     fb_pxsz = (fb->bpp + 7) / 8;
 
-    /* channel layout, with sensible defaults when the loader left it empty */
     fb_r_pos = fb->r_pos;
     fb_r_size = fb->r_size;
     fb_g_pos = fb->g_pos;
@@ -881,8 +592,6 @@ void fb_init(void)
         return;
     }
 
-    /* Bochs/QEMU only: make sure the hardware sits in this mode.  Real
-     * hardware has no DISPI device and keeps whatever the BIOS set. */
     u32 dispi_pitch = vbe_sync_mode();
     if (dispi_pitch && dispi_pitch >= fb_width * fb_pxsz && dispi_pitch != fb->pitch) {
         kprintf("[fb] pitch adjusted to %u by DISPI\n", dispi_pitch);
@@ -890,9 +599,6 @@ void fb_init(void)
     }
     fb_pitch = fb->pitch;
 
-    /* Map the framebuffer into kernel VA using 4 KiB pages, as
-     * write-combining if the PAT and the firmware's MTRRs allow it (see
-     * fb_lfb_pte_flags() -- it prints what it settled on). */
     u64 pa = fb->phys_addr;
     u64 size = (u64)fb_pitch * fb_height;
     u64 pte = fb_lfb_pte_flags(pa, size);
@@ -905,17 +611,14 @@ void fb_init(void)
     kprintf("[fb] mapped at %p (phys=0x%lx), %ux%u %u bpp, pitch=%u\n", (void *)fb_ptr, pa,
             fb_width, fb_height, fb_bpp, fb_pitch);
 
-    /* palette: DAC programming for 8bpp, packed pixels otherwise */
     fb_setup_palette();
 
     /* Start drawing offscreen; a no-op that logs why when it cannot. */
     fb_back_init();
 
-    /* Switch console to framebuffer output */
     fb_console_init();
 }
 
-/* store one pixel at dst, honouring the pixel width of the mode */
 static inline void fb_store(volatile u8 *dst, u32 px)
 {
     if (fb_pxsz == 4)
@@ -926,9 +629,6 @@ static inline void fb_store(volatile u8 *dst, u32 px)
         for (u32 i = 0; i < fb_pxsz; i++) dst[i] = (u8)(px >> (8 * i));
 }
 
-/* one pixel, pre-converted by fb_rgb_px(), clipped to the visible area.
- * A bare store: the caller marks what it wrote (see fb_mark_dirty -- the
- * store must land before its mark). */
 static inline void fb_store_px(u32 x, u32 y, u32 px)
 {
     if (x >= fb_width || y >= fb_height || !fb_ptr) return;
@@ -941,7 +641,6 @@ void fb_put_pixel(u32 x, u32 y, u32 color)
     fb_mark_dirty(x, y, 1, 1); /* no-op when clipped off-screen */
 }
 
-/* ---- self-test hooks (include/framebuffer.h) ---- */
 
 void fb_layout_get(struct fb_layout *l)
 {
@@ -965,8 +664,6 @@ void fb_layout_set(const struct fb_layout *l)
     fb_pxsz = l->pxsz;
 }
 
-/* one raw stored pixel out of `base` (the back surface or the LFB); both
- * surfaces have the same geometry, so only the base differs */
 static bool fb_px_read(volatile u8 *base, u32 x, u32 y, u32 *out)
 {
     if (!base || x >= fb_width || y >= fb_height) return false;
@@ -986,9 +683,6 @@ bool fb_read_px(u32 x, u32 y, u32 *out) { return fb_px_read(fb_ptr, x, y, out); 
 
 bool fb_read_front_px(u32 x, u32 y, u32 *out) { return fb_px_read(fb_front, x, y, out); }
 
-/* ktest only (see framebuffer.h): one raw store into the back surface
- * *without* marking it.  A present copies exactly the marked region, and
- * that is only observable through a write that does not mark. */
 void fb_poke_back_px(u32 x, u32 y, u32 raw)
 {
     if (!fb_back || x >= fb_width || y >= fb_height) return;
@@ -1041,7 +735,6 @@ void fb_draw_char(u32 x, u32 y, char ch, u32 fg, u32 bg)
         for (int col = 0; col < 8; col++)
             fb_store_px(x + (u32)col, y + (u32)row, (bits & (0x80 >> col)) ? fgpx : bgpx);
     }
-    /* one mark for the whole glyph box (writes clipped per pixel above) */
     fb_mark_dirty(x, y, FB_CELL_W, FB_CELL_H);
 }
 
@@ -1054,20 +747,7 @@ void fb_puts(u32 x, u32 y, const char *s, u32 fg, u32 bg)
     }
 }
 
-/* ---- ownership: one surface, one owner ----
- * A single pid: the holder, or 0 for "free".
- *
- * fb_claim is the only path that writes it, and it has to be atomic:
- * two processes drawing from different CPUs both see a free surface,
- * and a plain check-then-set would hand both of them "yes" while
- * storing whichever store landed last -- both would then believe it.
- * The CAS re-evaluates against whatever won the race, so the loser is
- * refused instead of believing it owns the screen (at most two passes:
- * either we win, or the owner changed to a pid that is not ours).
- *
- * fb_disown is CAS for the mirror-image reason: a holder exiting on one
- * CPU must not clear an owner that some other process just claimed on
- * the other, and a non-holder exiting must clear nothing at all. */
+/* ---- ownership: one surface, one owner */
 static u32 fb_owner;
 
 u32 fb_owner_get(void) { return fb_owner; }
@@ -1080,7 +760,6 @@ bool fb_claim(u32 pid)
         if (__atomic_compare_exchange_n(&fb_owner, &seen, pid, false,
                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
             return true;
-        /* `seen` now carries whatever beat us -- judge against that. */
     }
 }
 

@@ -14,19 +14,11 @@
  * limitations under the License.
  */
 
-/* ext2 namespace and file layer: path resolution, directory-entry editing,
- * the twelve fs_ops callbacks, and the mount that validates a volume.
- * Mutating callbacks take the inode stripes (and, inside allocation, the
- * group mutexes) they need and end in ext2_finish() (persists the
- * free-space counters); pure reads take no lock.  Directory entry rec_len
- * split/merge follows Linux ext2/dir.c so e2fsck accepts it. */
 #include <fs/ext2.h>
 #include <sys/rtc.h> /* wall_clock(): the timestamps a fresh inode gets */
 #include <sys/sched.h> /* current->cred: owner of a freshly created inode */
 #include <internal/ext2_internal.h>
 
-/* The ext2 volume that owns "/", or NULL -- see ext2.h for why it exists.
- * vfs.c assigns it when an ext2 mount takes the root slot. */
 void *ext2_priv;
 
 /* ======================= locking ======================= */
@@ -34,11 +26,6 @@ void *ext2_priv;
 static int stripe_of(const struct ext2_mount *fs, u32 ino)
 { return (int)((ino * 2654435761u) & (EXT2_INO_STRIPES - 1)); }
 
-/* Lock one more inode stripe, skipping it when this operation already holds
- * that stripe (a non-recursive mutex would panic).  All multi-inode
- * operations run under ns_lock, and every hot path holds at most one
- * stripe, so acquiring stripes as the inode numbers become known cannot
- * form a cycle. */
 void ext2_lock_inode_add(struct ext2_mount *fs, u32 ino, struct ext2_lock_set *set)
 {
     struct mutex *m = &fs->ino_locks[stripe_of(fs, ino)];
@@ -61,10 +48,6 @@ void ext2_unlock_inodes(struct ext2_lock_set *set)
     set->n = 0;
 }
 
-/* Step a group's free counters and the volume mirror.  The caller holds the
- * group's bitmap mutex, which is what keeps the descriptor counts and the
- * bitmap in step; gd_lock makes the counter update and the writeback
- * snapshot atomic against each other. */
 void ext2_gd_account(struct ext2_mount *fs, u32 g, int dblk, int dino, int ddir)
 {
     if (g >= fs->groups) return;
@@ -81,7 +64,6 @@ void ext2_gd_account(struct ext2_mount *fs, u32 g, int dblk, int dino, int ddir)
     spin_unlock_irqrestore(&fs->gd_lock, flags);
 }
 
-/* ======================= small helpers ======================= */
 
 u32 now_secs(void)
 {
@@ -89,9 +71,6 @@ u32 now_secs(void)
     return wall_clock(&sec, &usec) == 0 ? (u32)sec : 0;
 }
 
-/* Directory entry's file_type byte -> the DT_* number vfs hands out.  The
- * mount refuses a volume without FILETYPE, so a 0 here is a foreign write
- * and reads as a plain file rather than as "unknown". */
 u8 dt_of_ft(u8 ft)
 {
     if (ft == EXT2_FT_DIR) return 4;
@@ -108,21 +87,12 @@ u8 ft_of_mode(u16 mode)
     return EXT2_FT_REG;
 }
 
-/* Persist whatever is pending.  ext2 writes straight to the device (the
- * write-back cache belongs to FAT32 only), so a failing transfer has already
- * been reported by ext2_write_data_block(): the callback's own answer stands. */
 int ext2_finish(struct ext2_mount *fs, int rc)
 {
     if (fs->space_dirty) ext2_sync_space(fs);
     return rc;
 }
 
-/* Give an inode back with no blocks left behind it.  ext2_inode_free()
- * clears the bitmap but does not know about the file's data, so anything
- * that unwinds a half-built object calls this first.  `in` is the caller's
- * latest copy of the record, which may be AHEAD of what is on disk (a mkdir
- * that failed before its second write) -- those are exactly the blocks whose
- * ownership would be lost if the disk's own copy were the only one read. */
 void ext2_inode_discard(struct ext2_mount *fs, u32 ino,
                                const struct ext2_inode *in)
 {
@@ -142,7 +112,6 @@ void ext2_inode_discard(struct ext2_mount *fs, u32 ino,
     ext2_inode_free(fs, ino);
 }
 
-/* ======================= vnode plumbing ======================= */
 
 int ext2_fill_vnode(struct ext2_mount *fs, u32 ino, struct vnode *out)
 {
@@ -160,12 +129,7 @@ int ext2_fill_vnode(struct ext2_mount *fs, u32 ino, struct vnode *out)
     out->size = n->is_dir ? 0 : in.i_size;
     out->ino = ino;
     out->nlink = in.i_links_count;
-    /* st_mode's permission bits come from the file's own mode: a 0444 file
-     * on an ext2 volume really is read-only. */
     out->ro = (in.i_mode & 0222) == 0;
-    /* Ownership and mode pass through unchanged: ext2 is the one
-     * filesystem here that stores them, and the VFS permission check
-     * reads exactly these fields. */
     out->uid = in.i_uid;
     out->gid = in.i_gid;
     out->mode = in.i_mode;
@@ -175,7 +139,6 @@ int ext2_fill_vnode(struct ext2_mount *fs, u32 ino, struct vnode *out)
     return 0;
 }
 
-/* ======================= mount ======================= */
 
 void *ext2_mount(struct blkdev *dev)
 {
@@ -231,8 +194,6 @@ void *ext2_mount(struct blkdev *dev)
     }
     if (!fs->first_ino) fs->first_ino = 11;
 
-    /* Never read past the device: a lying superblock would otherwise send
-     * every lookup at sectors the disk does not have. */
     u64 dev_bytes = (u64)dev->num_sectors * dev->sector_size;
     if ((u64)fs->blocks_count * fs->block_size > dev_bytes) {
         kprintf("[ext2] refusing volume: %u blocks of %u B exceed the device\n",
@@ -249,18 +210,12 @@ void *ext2_mount(struct blkdev *dev)
         return NULL;
     }
 
-    /* The descriptor table sits in the block right after the superblock:
-     * block 1 on a 4 KiB volume, block 2 on a 1 KiB one (super at block 1). */
     u32 gd_bytes = fs->groups * sizeof(struct ext2_group_desc);
     u32 gd_blocks = (gd_bytes + fs->block_size - 1) / fs->block_size;
     fs->gd = (struct ext2_group_desc *)kmalloc(gd_blocks * fs->block_size);
     if (!fs->gd) { kfree(fs); return NULL; }
     memset(fs->gd, 0, gd_blocks * fs->block_size);
 
-    /* The concurrency furniture: one stripe mutex per inode-hash bucket,
-     * one bitmap mutex per group, one counter/flush mutex.  A mount that
-     * cannot afford them is refused rather than silently falling back to a
-     * serialized filesystem. */
     fs->ino_locks = (struct mutex *)kmalloc(sizeof(struct mutex) * EXT2_INO_STRIPES);
     fs->itable_locks = (struct mutex *)kmalloc(sizeof(struct mutex) * EXT2_ITABLE_STRIPES);
     fs->grp_locks = (struct mutex *)kmalloc(sizeof(struct mutex) * fs->groups);

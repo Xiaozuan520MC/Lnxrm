@@ -14,22 +14,6 @@
  * limitations under the License.
  */
 
-/* The Linux keycode numbers this kernel reports: the INPUT_EV_KEYCODE
- * payload (unified input queue, 39-41) is one of these, never a raw
- * scancode and never an ASCII character.
- *
- * WHY LINUX NUMBERS
- *   A compositor or a text-mode program ported from Linux switches on
- *   KEY_UP/KEY_LEFTCTRL/KEY_F1 without a translation table, exactly like
- *   the errno numbers already match.  The values are the kernel's
- *   <linux/input-event-codes.h>; only the subset the PS/2 Set-1 decoder
- *   can produce is named here.
- *
- * WHY THIS IS NOT THE SCANCODE TABLE
- *   Set-1 codes travel on the wire; these numbers travel in the event
- *   queue.  include/uapi/ps2-keyboard.h owns the mapping between them, so
- *   a second keyboard type would only need its own mapping, not a new
- *   event ABI. */
 #pragma once
 
 #ifdef __cplusplus

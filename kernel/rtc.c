@@ -14,11 +14,6 @@
  * limitations under the License.
  */
 
-/* CMOS real-time clock (MC146818 layout): the one wall-clock source.
- * rtc_utc_now() reads the registers (UIP wait, BCD decode, century byte)
- * and can fail; wall_clock() samples it once together with the TSC and
- * answers later calls arithmetically, so it never steps backwards and
- * cannot touch a port.  UTC only -- gettimeofday()'s timezone is zeros. */
 #include <types.h>
 #include <io.h>
 #include <string.h>
@@ -28,7 +23,6 @@
 #define CMOS_INDEX 0x70
 #define CMOS_DATA  0x71
 
-/* Register map (MC146818 layout, what QEMU and every PC implement). */
 #define RTC_REG_A 0x0A
 #define RTC_REG_B 0x0B
 #define RTC_SEC   0x00
@@ -39,16 +33,10 @@
 #define RTC_YEAR  0x09
 #define RTC_CENT  0x32 /* century, when the CMOS provides one */
 
-/* Bit fields. */
 #define RTC_UIP (1u << 7) /* reg A: an update is in progress */
 #define RTC_DM  (1u << 2) /* reg B: 1 = binary, 0 = BCD */
 #define RTC_MIL (1u << 7) /* reg B: 1 = 24-hour, 0 = 12-hour + AM/PM */
 
-/* How long rtc_utc_now() waits for UIP to clear before giving up.  Each
- * iteration is one port read (microseconds), so this budget is tens of
- * milliseconds -- an eternity for a flag QEMU normally keeps clear, and
- * short enough that broken hardware answers `ok = false` instead of
- * wedging the first gettimeofday forever. */
 #define UIP_WAIT_LOOPS 100000
 
 static u8 cmos_read(u8 reg)
@@ -59,11 +47,6 @@ static u8 cmos_read(u8 reg)
 
 static int bcd2bin(u8 v) { return (v >> 4) * 10 + (v & 0x0F); }
 
-/* Days since 1970-01-01 for a civil date.  This is Howard Hinnant's
- * days_from_civil: era-based rather than trial-divided, so it stays exact
- * on both sides of a leap-year century (2000 was leap, 1900 was not) with
- * no special case for either.  Exposed because the self-test checks it
- * against dates it can derive by counting. */
 i64 rtc_days_from_civil(int y, int m, int d)
 {
     y -= m <= 2;
@@ -79,11 +62,6 @@ bool rtc_utc_now(struct rtc_utc *out)
     if (!out) return false;
     memset(out, 0, sizeof(*out));
 
-    /* Wait out an in-progress update: reading the registers mid-update
-     * can hand back a mixed old/new set (new seconds with the old
-     * minutes), which is exactly the once-in-a-blue-moon time a clock
-     * reports 06:59:59 as 07:59:00.  The budget turns a stuck UIP flag
-     * into `ok = false` rather than an unbounded spin. */
     bool settled = false;
     for (int i = 0; i < UIP_WAIT_LOOPS; i++) {
         if (!(cmos_read(RTC_REG_A) & RTC_UIP)) {
@@ -106,8 +84,6 @@ bool rtc_utc_now(struct rtc_utc *out)
 
     int sec = binary ? s : bcd2bin(s);
     int min = binary ? mi : bcd2bin(mi);
-    /* 12-hour mode parks PM in bit 7 of the hour byte (a BCD digit never
-     * uses it), and 12 o'clock is 0 in 24-hour terms. */
     bool pm = (h & 0x80) != 0;
     int hour = binary ? (h & 0x7F) : bcd2bin((u8)(h & 0x7F));
     if (!h24) {
@@ -118,19 +94,12 @@ bool rtc_utc_now(struct rtc_utc *out)
     int mon = binary ? mo : bcd2bin(mo);
     int y = binary ? y2 : bcd2bin(y2);
 
-    /* Century: the dedicated byte when the CMOS has one (QEMU writes the
-     * host's century there), otherwise the pre-2000 convention a clock
-     * without one still follows -- two-digit years in [70,99] mean the
-     * 1900s, everything else the 2000s. */
     int cent = binary ? cmos_read(RTC_CENT) : bcd2bin(cmos_read(RTC_CENT));
     if (cent >= 19 && cent <= 22)
         y += cent * 100;
     else
         y += (y >= 70) ? 1900 : 2000;
 
-    /* Ranges: a reading outside them is mis-decoded hardware, not a date
-     * any caller should be handed (and rtc_days_from_civil would happily
-     * turn it into a plausible-looking wrong epoch). */
     if (sec > 59 || min > 59 || hour > 23 || day < 1 || day > 31 ||
         mon < 1 || mon > 12 || y < 1980 || y > 2099)
         return false;
@@ -147,8 +116,6 @@ bool rtc_utc_now(struct rtc_utc *out)
 
 /* ---- the sampled clock ---------------------------------------------- */
 
-/* 0 = never sampled, 1 = a CPU is sampling right now, 2 = a base exists,
- * 3 = the RTC has never answered and never will. */
 static volatile u32 clock_state;
 static i64 base_epoch_usec;
 static u64 base_tsc;
@@ -156,9 +123,6 @@ static u64 base_jiffies;
 static i64 last_epoch_usec; /* monotonic floor, so no answer ever repeats
                              * an earlier one going backwards */
 
-/* Publish `v` as the new floor if it is larger.  Two CPUs calling
- * gettimeofday at once must not both read a stale floor and each report
- * itself the latest: the CAS loop makes the max win exactly once. */
 static void floor_raise(i64 v)
 {
     i64 cur = __atomic_load_n(&last_epoch_usec, __ATOMIC_RELAXED);
@@ -166,7 +130,6 @@ static void floor_raise(i64 v)
         if (__atomic_compare_exchange_n(&last_epoch_usec, &cur, v, false,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             return;
-        /* `cur` was reloaded by the failed compare; try again with it. */
     }
 }
 
@@ -175,9 +138,6 @@ int wall_clock(i64 *sec, i64 *usec)
     u32 st = __atomic_load_n(&clock_state, __ATOMIC_ACQUIRE);
 
     if (st == 0) {
-        /* One CPU wins this and samples; the others spin until it is done.
-         * A spin-then-recheck is enough: the loser's next load sees 2 or 3
-         * and never enters here again (the state never goes back to 0). */
         u32 expect = 0;
         if (__atomic_compare_exchange_n(&clock_state, &expect, 1, false,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
@@ -201,10 +161,6 @@ int wall_clock(i64 *sec, i64 *usec)
     }
     if (st != 2) return -LNXRM_EIO; /* no usable RTC reading, ever */
 
-    /* Advance the sample.  TSC first (microsecond-class resolution); the
-     * calibrated rate is 0 only before lapic_timer_calibrate() has run, in
-     * which case jiffies -- the same clock nanosleep waits on -- carries
-     * the seconds at HZ resolution until the TSC is known. */
     i64 delta_usec;
     u64 per_ms = tsc_per_ms();
     if (per_ms) {
@@ -227,7 +183,6 @@ int wall_clock(i64 *sec, i64 *usec)
     return 0;
 }
 
-/* civil_from_days: the inverse of rtc_days_from_civil (same era form). */
 void rtc_format(i64 epoch_sec, char *buf, size_t bufsz)
 {
     if (!buf || bufsz == 0) return;
@@ -247,8 +202,6 @@ void rtc_format(i64 epoch_sec, char *buf, size_t bufsz)
     i64 tod = epoch_sec % 86400;
     if (tod < 0) tod += 86400;
 
-    /* Manual formatting: this runs on the log path and on the self-test,
-     * where a dependency on kprintf's formatter would buy nothing. */
     char tmp[24];
     int n = 0;
     tmp[n++] = (char)('0' + (int)(y / 1000) % 10);

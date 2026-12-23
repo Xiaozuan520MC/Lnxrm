@@ -13,24 +13,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-/* lnxrm minimal gzip inflate for boot-time decompression.
- *
- * Supports:
- *   - gzip header (magic 1f 8b, CM=8, FLG fields skipped)
- *   - DEFLATE block types 00 (stored), 01 (fixed Huffman), 10 (dynamic Huffman)
- *   - 32 KiB sliding window with LZ77 back-references
- *   - gzip trailer (CRC32 + ISIZE)
- *
- * Does NOT support: block type 11 (reserved), multi-member gzip, FEXTRA/FNAME
- * comments beyond what the header skip needs.  This is sufficient for the
- * output of `gzip -n` on a single file.
- */
 
 #include "inflate.h"
 #include <types.h>
 
-/* freestanding: no libc.  Hand-rolled copies avoid clang built-in
- * expansion (which would need libgcc) in the boot stub. */
 static void inflate_memset(void *s, int c, size_t n)
 {
     u8 *p = (u8 *)s;
@@ -46,7 +32,6 @@ static void inflate_memcpy(void *dest, const void *src, size_t n)
         d[i] = s[i];
 }
 
-/* ---- CRC32 (ISO 3309, reflected polynomial 0xEDB88320) ---- */
 static u32 crc32_table[256];
 
 static void crc32_init(void)
@@ -67,7 +52,6 @@ static u32 crc32_update(u32 crc, const u8 *buf, size_t len)
     return crc ^ 0xFFFFFFFFu;
 }
 
-/* ---- bit reader ---- */
 struct bitreader {
     const u8 *in;
     size_t in_pos;
@@ -99,7 +83,6 @@ static u32 bit_read(struct bitreader *br, int n)
     return val;
 }
 
-/* ---- canonical Huffman tables ---- */
 #define MAX_BITS 15
 #define MAX_CODES 288
 
@@ -137,7 +120,6 @@ static int huffman_build(struct huffman *h, const u8 *lengths, int num)
 }
 
 
-/* Decode one symbol. Returns symbol value, or -1 on error. */
 static int huffman_decode(struct bitreader *br, struct huffman *h)
 {
     u32 code = 0;
@@ -159,7 +141,6 @@ static int huffman_decode(struct bitreader *br, struct huffman *h)
     }
 }
 
-/* ---- fixed Huffman tables (RFC 1951) ---- */
 static struct huffman fixed_litlen;
 static struct huffman fixed_dist;
 static int fixed_tables_ready = 0;
@@ -180,7 +161,6 @@ static void fixed_tables_init(void)
     fixed_tables_ready = 1;
 }
 
-/* ---- LZ77 length/distance base and extra-bit tables (RFC 1951) ---- */
 static const u16 length_base[29] = {
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
     35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
@@ -206,7 +186,6 @@ static const u8 dist_extra[30] = {
 static u8 window[WINDOW_SIZE];
 static u32 window_pos;
 
-/* ---- output window ---- */
 static int window_put(u8 byte)
 {
     window[window_pos & WINDOW_MASK] = byte;
@@ -233,7 +212,6 @@ static int inflate_block(struct bitreader *br, u8 *out, size_t *out_pos,
 
     switch (type) {
     case 0: { /* stored */
-        /* skip to byte boundary */
         br->bitcnt &= ~7;
         br->bitbuf = 0;
         u32 len = br->in[br->in_pos++] | (br->in[br->in_pos++] << 8);
@@ -299,10 +277,6 @@ static int inflate_block(struct bitreader *br, u8 *out, size_t *out_pos,
                 idx++;
             } else if (sym == 16) {
                 u32 rep = bit_read(br, 2) + 3;
-                /* RFC 1951 3.2.7: repeat the last code length, whether it was
-                 * a literal/length code or a distance code.  When idx == hlit
-                 * (first distance code), the previous code is the last
-                 * litlen code (litlen_lengths[hlit-1]), not dist_lengths[-1]. */
                 u8 prev = (idx == 0) ? 0 :
                     (idx <= hlit) ? litlen_lengths[idx - 1] : dist_lengths[idx - hlit - 1];
                 for (u32 i = 0; i < rep; i++) {
@@ -367,7 +341,6 @@ static int inflate_huffman_block(struct bitreader *br, u8 *out, size_t *out_pos,
             return -1;
 
         if (sym < 256) {
-            /* literal */
             if (*out_pos >= out_size)
                 return -1;
             window_put((u8)sym);
@@ -377,7 +350,6 @@ static int inflate_huffman_block(struct bitreader *br, u8 *out, size_t *out_pos,
             /* end of block */
             return 0;
         } else {
-            /* length/distance pair */
             int len_index = sym - 257;
             if (len_index < 0 || len_index >= 29)
                 return -1;
@@ -405,11 +377,9 @@ static int inflate_huffman_block(struct bitreader *br, u8 *out, size_t *out_pos,
     }
 }
 
-/* ---- gzip header ---- */
 static int gzip_header(struct bitreader *br, const u8 *in, size_t in_len,
                        size_t *in_pos)
 {
-    /* Magic + method + flags */
     if (*in_pos + 10 > in_len)
         return -1;
     if (in[*in_pos] != 0x1f || in[*in_pos + 1] != 0x8b)
@@ -419,7 +389,6 @@ static int gzip_header(struct bitreader *br, const u8 *in, size_t in_len,
     u8 flg = in[*in_pos + 3];
     *in_pos += 10; /* skip magic(2) method(1) flags(1) mtime(4) xfl(1) os(1) */
 
-    /* Optional fields */
     if (flg & 0x02) { /* FEXTRA */
         if (*in_pos + 2 > in_len)
             return -1;
@@ -444,13 +413,8 @@ static int gzip_header(struct bitreader *br, const u8 *in, size_t in_len,
     return 0;
 }
 
-/* ---- public inflate ---- */
 int inflate(const void *src, size_t src_len, void *dst, size_t *dst_len)
 {
-    /* No static "initialized" flag: on the bare-metal target inflate.elf is
-     * copied as a raw binary (.bss is NOT zeroed), so every entry must
-     * (re)initialize the static tables.  These writes are idempotent and
-     * cheap, so this is correct for both single and repeated calls. */
     crc32_init();
     fixed_tables_init();
     window_pos = 0;
@@ -469,12 +433,10 @@ int inflate(const void *src, size_t src_len, void *dst, size_t *dst_len)
     br.bitbuf = 0;
     br.bitcnt = 0;
 
-    /* skip gzip header (byte-based, not bit-based) */
     size_t hdr_end = 0;
     if (gzip_header(&br, in, src_len, &hdr_end) < 0)
         return -1;
 
-    /* realign bit reader to the start of compressed data */
     br.in_pos = hdr_end;
     br.bitbuf = 0;
     br.bitcnt = 0;
@@ -487,13 +449,11 @@ int inflate(const void *src, size_t src_len, void *dst, size_t *dst_len)
         last = rc;
     }
 
-    /* byte-align */
     br.bitcnt &= ~7;
     br.bitbuf = 0;
     br.in_pos += br.bitcnt / 8;
     br.bitcnt = 0;
 
-    /* gzip trailer: CRC32 (4) + ISIZE (4) */
     if (br.in_pos + 8 > src_len)
         return -1;
     u32 crc_expected = in[br.in_pos] | (in[br.in_pos + 1] << 8) |
@@ -511,31 +471,15 @@ int inflate(const void *src, size_t src_len, void *dst, size_t *dst_len)
     return 0;
 }
 
-/* ---- entry point called from decompress_head.S (linked at 0x200000) ----
- *
- * System V AMD64 ABI:
- *   rdi = src   (compressed gzip data, copied to 0x300000)
- *   rsi = dst   (output destination, 0x100000)
- *   rdx = src_len (compressed size)
- *   rcx = entry (physical address of the kernel's 64-bit entry, _start64)
- *-------------------------------------------------------------------------*/
+/* ---- entry point called from decompress_head.S (linked at 0x200000) */
 void inflate_main(void *src, void *dst, size_t src_len, void *entry)
 {
-    /* NOTE: no .bss zeroing here.  inflate() re-initializes all static
-     * tables on every call (crc32_table, fixed Huffman tables), and
-     * window_pos starts at 0 so LZ77 back-references only read previously
-     * written window entries.  The binary copy at 0x200000 therefore runs
-     * correctly without any BSS initialization. */
 
     size_t out_size = 0x400000; /* 4 MiB output window at 0x100000 */
     if (inflate(src, src_len, dst, &out_size) < 0) {
-        /* Decompression failed: halt. */
         for (;;) __asm__ volatile("cli; hlt");
     }
 
-    /* Jump to the decompressed kernel's 64-bit entry (_start64).  Do NOT
-     * jump to dst (0x100000): that is _start32, 32-bit code which faults
-     * under the long-mode CS. */
     __asm__ volatile("jmp *%0" :: "r" (entry));
     for (;;) __asm__ volatile("cli; hlt");
 }

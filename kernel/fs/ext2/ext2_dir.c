@@ -14,19 +14,11 @@
  * limitations under the License.
  */
 
-/* ext2 names and directory entries: path resolution, dir-record editing,
- * create/mkdir/unlink/rmdir/rename/link/symlink.  Split out of ext2.c; the
- * shared helpers (now_secs, fill_vnode, finish, ...) live in ext2.c and are
- * declared in ext2_internal.h. */
 #include <fs/ext2.h>
 #include <sys/rtc.h>
 #include <sys/sched.h>
 #include <internal/ext2_internal.h>
 
-/* Step a directory's i_links_count by `delta`.  Every subdirectory is one
- * link on its parent -- the child's ".." -- and e2fsck derives a directory's
- * expected count from the tree, so an mkdir/rmdir/rename that did not move
- * it would leave the volume disagreeing with itself. */
 int ext2_dir_link(struct ext2_mount *fs, u32 dir_ino, int delta)
 {
     struct ext2_inode in;
@@ -43,8 +35,6 @@ int ext2_dir_link(struct ext2_mount *fs, u32 dir_ino, int delta)
     return ext2_write_inode(fs, dir_ino, &in);
 }
 
-/* Point a directory's ".." record at `parent` -- the one field that has to
- * follow a directory when rename() carries it to another parent. */
 int ext2_dir_set_dotdot(struct ext2_mount *fs, u32 dir_ino, u32 parent)
 {
     struct ext2_inode in;
@@ -89,11 +79,7 @@ int ext2_dir_set_dotdot(struct ext2_mount *fs, u32 dir_ino, u32 parent)
     return answer;
 }
 
-/* ======================= reading a directory ======================= */
 
-/* Find `name` inside directory `dir_ino`.
- * 0 = found (in *out_ino / *out_ft / *out_off), LNXRM_ENOENT = not there,
- * negative = the directory itself would not answer.  `out_*` may be NULL. */
 int ext2_dir_find(struct ext2_mount *fs, u32 dir_ino, const char *name,
                          u32 nlen, u32 *out_ino, u8 *out_ft, u64 *out_off)
 {
@@ -123,9 +109,6 @@ int ext2_dir_find(struct ext2_mount *fs, u32 dir_ino, const char *name,
             u32 nlen_e = buf[off + 6];
             memcpy(&dino, buf + off, 4);
             memcpy(&rec, buf + off + 4, 2);
-            /* The record has to be big enough for the name it claims, or the
-             * comparison below would read past the record -- and, near the
-             * end of the block, past the buffer. */
             if (rec < 8 || (rec & 3) || (u32)off + rec > bs ||
                 EXT2_DIR_REC_LEN(nlen_e) > rec) {
                 kprintf("[ext2] directory inode %u: rec_len %u invalid at offset %u, lookup stopped\n",
@@ -148,10 +131,6 @@ done:
     return answer;
 }
 
-/* One readdir step.  `*cookie` is a byte offset into the directory, so a
- * later call resumes exactly where this one stopped; "." and ".." are not
- * reported (fat32_dir.c skips them too, and ls has no use for them).
- * Returns 1 = filled, 0 = the directory ended, negative = it died. */
 int ext2_getdent_impl(void *mnt, void *node, u64 *cookie,
                              struct dirent_out *d)
 {
@@ -197,10 +176,6 @@ int ext2_getdent_impl(void *mnt, void *node, u64 *cookie,
         memcpy(&dino, buf + boff, 4);
         memcpy(&rec, buf + boff + 4, 2);
 
-        /* A record that cannot describe itself stops the scan.  Saying so
-         * and returning "end of directory" is deliberate: advancing by a
-         * rec_len of 0 would spin forever, and an error would make readdir
-         * fail after already handing out every good entry above. */
         if (rec < 8 || (rec & 3) || (u32)boff + rec > bs ||
             rec < EXT2_DIR_REC_LEN(nlen_e)) {
             kprintf("[ext2] directory inode %u: rec_len %u invalid at offset %llu, scan stopped\n",
@@ -232,13 +207,7 @@ out:
     return rc;
 }
 
-/* ======================= editing a directory ======================= */
 
-/* Claim room for `name` in directory `dir_ino`, creating a new directory
- * block when the ones already there are full.  Mirrors ext2_add_link():
- * a free slot is taken whole, an occupied one is split when its slack
- * covers the new record, and a fresh block starts with one record whose
- * rec_len is the whole block. */
 int ext2_dir_add(struct ext2_mount *fs, u32 dir_ino, const char *name,
                         u32 nlen, u32 child_ino, u8 ft)
 {
@@ -259,17 +228,12 @@ int ext2_dir_add(struct ext2_mount *fs, u32 dir_ino, const char *name,
     int answer = LNXRM_ENOSPC; /* cleared only by a completed claim */
     u32 lblk = 0;
 
-    /* Bounded by nblk: a block at or past i_size is always fresh and always
-     * has room, so the loop can never need a second one of those. */
     for (; lblk <= nblk; lblk++) {
         u32 pblk = 0;
         bool grown = (lblk >= nblk);
         bool fresh = false; /* the block was just taken: no entries yet */
 
         if (grown) {
-            /* Past the end of the directory: take a block and start it with
-             * one free record spanning it, which is what ext2_add_link()
-             * does when it walks off i_size. */
             rc = ext2_bmap_alloc(fs, &in, lblk, &pblk);
             if (rc) { answer = rc; goto done; }
             fresh = true;
@@ -277,9 +241,6 @@ int ext2_dir_add(struct ext2_mount *fs, u32 dir_ino, const char *name,
             rc = ext2_bmap(fs, &in, lblk, &pblk);
             if (rc) { answer = rc; goto done; }
             if (!pblk) {
-                /* A hole the directory's i_size already spans.  The block is
-                 * not optional: pblk would otherwise stay 0, and block 0 is
-                 * where the superblock lives. */
                 rc = ext2_bmap_alloc(fs, &in, lblk, &pblk);
                 if (rc) { answer = rc; goto done; }
                 fresh = true;
@@ -289,8 +250,6 @@ int ext2_dir_add(struct ext2_mount *fs, u32 dir_ino, const char *name,
             }
         }
         if (fresh) {
-            /* A brand-new block starts as one free record spanning all of it:
-             * rec_len at offset 4, inode left 0. */
             memset(buf, 0, bs);
             u16 whole = (u16)bs;
             memcpy(buf + 4, &whole, 2);
@@ -303,9 +262,6 @@ int ext2_dir_add(struct ext2_mount *fs, u32 dir_ino, const char *name,
             u32 old_nl = buf[off + 6];
             memcpy(&dino, buf + off, 4);
             memcpy(&rec, buf + off + 4, 2);
-            /* Enough room for the header, 4-byte aligned, inside the block,
-             * and at least as long as the name already in it claims: the last
-             * of those is what keeps the comparison below inside the record. */
             if (rec < 8 || (rec & 3) || (u32)off + rec > bs ||
                 EXT2_DIR_REC_LEN(old_nl) > rec) {
                 kprintf("[ext2] directory inode %u: rec_len %u invalid at offset %u, add refused\n",
@@ -323,8 +279,6 @@ int ext2_dir_add(struct ext2_mount *fs, u32 dir_ino, const char *name,
                 u32 pos = off;
                 u16 newrec = rec;
                 if (dino) {
-                    /* Split: the old entry keeps exactly what it needs and
-                     * the newcomer takes the rest of the record. */
                     u16 keep = (u16)need;
                     memcpy(buf + off + 4, &keep, 2);
                     pos = off + need;
@@ -340,8 +294,6 @@ int ext2_dir_add(struct ext2_mount *fs, u32 dir_ino, const char *name,
                 rc = ext2_write_data_block(fs, pblk, buf);
                 if (rc) { answer = rc; goto done; }
                 if (grown) {
-                    /* The directory just grew by one block; i_size is a
-                     * whole number of blocks and e2fsck checks it. */
                     in.i_size = (u64)(lblk + 1) * bs;
                     rc = ext2_write_inode(fs, dir_ino, &in);
                     if (rc) { answer = rc; goto done; }
@@ -351,16 +303,9 @@ int ext2_dir_add(struct ext2_mount *fs, u32 dir_ino, const char *name,
             }
             off += rec;
         }
-        /* A block with no room moves on to the next one; a fresh one never
-         * gets here, its first record spans the whole block and claims. */
     }
 
 done:
-    /* Whatever the loop claimed has to be named by the record before this
-     * returns, even on the way out with an error: a block the bitmap owns
-     * that no inode points at is exactly what e2fsck reports.  Growing i_size
-     * is part of that -- a claimed block past the end of the directory is
-     * still a block the directory now owns. */
     if (answer < 0 && in.i_blocks != blocks0) {
         if (in.i_size < (u64)(lblk + 1) * bs) in.i_size = (u64)(lblk + 1) * bs;
         ext2_write_inode(fs, dir_ino, &in);
@@ -369,9 +314,6 @@ done:
     return answer;
 }
 
-/* Unlink the record at byte offset `off`: its rec_len is folded into the
- * previous record of the same block (ext2_delete_entry()'s merge), which is
- * what keeps the chain landing exactly on the block's last byte. */
 int ext2_dir_del_at(struct ext2_mount *fs, u32 dir_ino, u64 off)
 {
     u32 bs = fs->block_size;
@@ -392,8 +334,6 @@ int ext2_dir_del_at(struct ext2_mount *fs, u32 dir_ino, u64 off)
     if (rc) { kfree(buf); return rc; }
 
     u16 rec;
-    /* Bounds first: the header bytes are only read once boff+8 is known to
-     * be inside the block. */
     if (boff + 8 > bs) {
         kprintf("[ext2] directory inode %u: offset %u past the block, delete refused\n",
                 dir_ino, boff);
@@ -434,7 +374,6 @@ int ext2_dir_del_at(struct ext2_mount *fs, u32 dir_ino, u64 off)
     return rc;
 }
 
-/* Point an EXISTING record at another inode (rename's replace half). */
 int ext2_dir_set_at(struct ext2_mount *fs, u32 dir_ino, u64 off,
                            u32 child_ino, u8 ft)
 {
@@ -454,8 +393,6 @@ int ext2_dir_set_at(struct ext2_mount *fs, u32 dir_ino, u64 off,
     if (!buf) return LNXRM_ENOMEM;
     rc = ext2_read_data_block(fs, pblk, buf);
     if (!rc) {
-        /* Bounds first: the record header is read only once it is known to
-         * be inside the block, the same order the other walkers use. */
         if (boff + 8 > bs) {
             rc = LNXRM_EIO;
         } else {
@@ -478,9 +415,6 @@ int ext2_dir_set_at(struct ext2_mount *fs, u32 dir_ino, u64 off,
     return rc;
 }
 
-/* rmdir's emptiness test: only "." and ".." may remain.  A directory that
- * will not scan counts as not empty, because freeing it would be the worse
- * mistake (ext2_empty_dir() answers the same way on a read error). */
 int ext2_dir_is_empty(struct ext2_mount *fs, u32 dir_ino)
 {
     struct ext2_inode in;
@@ -525,17 +459,10 @@ int ext2_dir_is_empty(struct ext2_mount *fs, u32 dir_ino)
     return answer;
 }
 
-/* Lay out a new directory's first block: "." then "..", exactly as
- * ext2_make_empty() does -- 12 bytes for the first record, the rest of the
- * block for the second.  `in` is the not-yet-written inode; bmap_alloc()
- * charges the block into its i_blocks, and i_size becomes one block. */
 int ext2_dir_make_empty(struct ext2_mount *fs, u32 dir_ino,
                                u32 parent_ino, struct ext2_inode *in)
 {
     u32 bs = fs->block_size;
-    /* The buffer is taken first: once the block below is claimed, every
-     * remaining step has to be able to run, or the bitmap owns a block no
-     * record will ever mention. */
     u8 *buf = (u8 *)kmalloc(bs);
     if (!buf) return LNXRM_ENOMEM;
 
@@ -562,8 +489,6 @@ int ext2_dir_make_empty(struct ext2_mount *fs, u32 dir_ino,
     rc = ext2_write_data_block(fs, pblk, buf);
     kfree(buf);
     if (rc) {
-        /* Undo the claim: this block is in no record yet, so nothing else
-         * is ever going to give it back. */
         ext2_block_free(fs, pblk);
         in->i_block[0] = 0;
         in->i_blocks -= fs->sectors_per_block;
@@ -573,11 +498,6 @@ int ext2_dir_make_empty(struct ext2_mount *fs, u32 dir_ino,
     return 0;
 }
 
-/* Copy a symlink's target into `buf`, at most `cap` bytes, and report its
- * real length in *out_len.  ext2 has two on-disk shapes: a short target
- * lives in the inode's own i_block[] (i_blocks == 0), a longer one in a
- * data block.  A "fast" record claiming more than 60 bytes is corrupt --
- * a slow link always accounts its block -- so that is EIO, not a read. */
 int ext2_symlink_target(struct ext2_mount *fs, const struct ext2_inode *in,
                                char *buf, size_t cap, u32 *out_len)
 {
@@ -619,12 +539,7 @@ int ext2_symlink_target(struct ext2_mount *fs, const struct ext2_inode *in,
 }
 
 
-/* ======================= fs_ops callbacks ======================= */
 
-/* read door: no ext2_fs_lock see the header comment. A lookup is a
- * chain of block reads and one kmalloc; nothing here is state another CPU
- * owns, so holding the mutation lock across it would only make a slow disk
- * stall the whole machine. */
 int ext2_lookup(void *mnt, const char *path, struct vnode *out)
 {
     struct ext2_mount *fs = mnt;
@@ -634,8 +549,6 @@ int ext2_lookup(void *mnt, const char *path, struct vnode *out)
     return ext2_fill_vnode(fs, ino, out);
 }
 
-/* lstat/readlink's door: every component but the last follows a link; the
- * last one is the object being asked about. */
 int ext2_lookup_nofollow(void *mnt, const char *path, struct vnode *out)
 {
     struct ext2_mount *fs = mnt;
@@ -645,18 +558,11 @@ int ext2_lookup_nofollow(void *mnt, const char *path, struct vnode *out)
     return ext2_fill_vnode(fs, ino, out);
 }
 
-/* read door: the directory walk reads blocks; the cursor is the caller's
- * own `cookie`, so no lock. */
 int ext2_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_out *d)
 {
     return ext2_getdent_impl(mnt, dirnode, cookie, d);
 }
 
-/* readlink(45)'s door.  The node came from lookup_nofollow, so it names the
- * link itself; the copy is truncated to `bufsz` (readlink has no
- * terminator and no "too small" error) while the return value stays the
- * full target length, which is what lets a caller detect truncation.
- * read door: inode + blocks only, no ext2_fs_lock. */
 int ext2_readlink(void *mnt, void *node, char *buf, size_t bufsz)
 {
     struct ext2_mount *fs = mnt;

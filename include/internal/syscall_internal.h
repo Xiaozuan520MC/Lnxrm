@@ -14,10 +14,6 @@
  * limitations under the License.
  */
 
-/* Dispatcher-facing entries that live outside kernel/syscall.c.  The table
- * in syscall.c names one handler per row; the handlers for the mm, kill,
- * system-information and reboot families sit in their subsystem files, so
- * their prototypes are shared here (and nowhere else). */
 #pragma once
 #include <sys/sched.h>
 
@@ -37,7 +33,6 @@ long h_reboot(struct intr_frame *f, u64 a3);
 long h_shutdown(struct intr_frame *f, u64 a3);
 
 
-/* ---- handlers defined in the per-family files ---- */
 long h_access(struct intr_frame *f, u64 a3);
 long h_arch_prctl(struct intr_frame *f, u64 a3);
 long h_chdir(struct intr_frame *f, u64 a3);
@@ -74,6 +69,9 @@ long h_mount(struct intr_frame *f, u64 a3);
 long h_nanosleep(struct intr_frame *f, u64 a3);
 long h_open(struct intr_frame *f, u64 a3);
 long h_openat(struct intr_frame *f, u64 a3);
+
+/* number -> "read" / "mmap" / "?" (diagnostics only) */
+const char *syscall_name(u64 nr);
 long h_pipe(struct intr_frame *f, u64 a3);
 long h_read(struct intr_frame *f, u64 a3);
 long h_readlink(struct intr_frame *f, u64 a3);
@@ -102,7 +100,6 @@ long h_unlink(struct intr_frame *f, u64 a3);
 long h_wait4(struct intr_frame *f, u64 a3);
 long h_write(struct intr_frame *f, u64 a3);
 
-/* ---- helpers the family files share with the dispatcher ---- */
 long cap_gate(u64 cap, const char *capname, const char *what);
 long path_syscall(u64 upath, long (*fn)(const char *));
 long path2_syscall(u64 upath, u64 upath2,

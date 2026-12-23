@@ -46,7 +46,7 @@ kernel/        内核主体
   smp_percpu.c            per-CPU 数据、GS base、AP 拉起与 IPI
   backtrace.c/cred.c/rtc.c/kassert.c
   sched/                  task/fork/clone/execve/exit、进程资源与线程、RR 调度、ELF 装载、信号、futex
-  mm/                     pmm（buddy）、kheap、vmm、vma、pagefault、filepage、reclaim、oom
+  mm/                     pmm（buddy）、kheap、vmm、vma、pagefault、pagecache、rmap、reclaim、oom
   fs/                     vfs、pipe、shm、blk_cache、mbr、devfs
     ext2/                 ext2 挂载/目录/文件/块层/inode（单层）
     fat32/                FAT32 挂载/目录/文件/元数据/journal

@@ -24,27 +24,15 @@
 #include <fs/disk.h> /* the panic door flushes staged sectors */
 #include <framebuffer.h> /* console_out_unlock ends each batch with fb_console_flush() */
 
-/* Serialize all console output (kprintf AND console_write) across CPUs.
- * Exported via console_out_lock/unlock: console_write in vfs.c shares it,
- * and both sides are irqsave because interrupt handlers print too (a
- * guard taken with interrupts on deadlocks when the same CPU re-enters
- * kprintf from an IRQ). IRQs are re-enabled only between console_write
- * chunks so the irq-off window stays bounded. */
 static spinlock_t print_lock = SPINLOCK_INIT;
 
 void console_out_lock(u64 *flags) { spin_lock_irqsave(&print_lock, flags); }
 void console_out_unlock(u64 flags)
 {
-    /* Batch boundary: every locked console write (kvprintf, each 64-byte
-     * console_write chunk) ends here, and before the first timer tick this
-     * is the only present clock -- one printed message, one frame.  After
-     * the first tick fb_console_flush()'s gate hands presenting back to
-     * fb_tick_flush, so the copy stays in the timer handler. */
     fb_console_flush();
     spin_unlock_irqrestore(&print_lock, flags);
 }
 
-/* VGA text console at the high alias; COM1 via kernel/drivers/uart.c. */
 extern void lnxrm_uart_init(void);
 extern void lnxrm_uart_putc(char c);
 extern int lnxrm_uart_trygetc(void);
@@ -54,8 +42,6 @@ extern int lnxrm_uart_trygetc(void);
 volatile u16 *vga = (volatile u16 *)VGA_VMA;
 int vrow, vcol;
 
-/* ring buffer that captures every character sent to the console,
- * so fb_console_init can replay messages that scrolled off VGA. */
 #define RING_SIZE 4096
 static char ring_buf[RING_SIZE];
 static int ring_head, ring_count;
@@ -72,7 +58,6 @@ static void ring_putc(char c)
     }
 }
 
-/* called by fb_console_init to replay buffered output */
 int ring_get_count(void)
 { return ring_count; }
 char ring_get_char(int i)
@@ -111,12 +96,7 @@ static void vga_scroll(void)
     for (int c = 0; c < VGA_COLS; c++) vga[(VGA_ROWS - 1) * VGA_COLS + c] = 0x0700;
 }
 
-/* ---- ANSI escape sequence tokenizer --------------------------------------
- * Lives here rather than in a file of its own because print.c is the console
- * core: it owns the shared console lock (console_out_lock) and this state
- * machine, and the two backends -- the VGA text console below and the
- * framebuffer console in framebuffer.c -- are its consumers.  A thirty-line
- * shared helper did not justify a translation unit of its own. */
+/* ---- ANSI escape sequence tokenizer */
 int ansi_feed(struct ansi_seq *s, char c)
 {
     if (s->phase == 0) {
@@ -146,7 +126,6 @@ int ansi_color_index(int code)
     return map[code - 30];
 }
 
-/* ANSI escape sequence state machine (tokenizer shared with framebuffer.c) */
 static struct ansi_seq vga_ansi;
 static u8 cur_attr = 0x07; /* current VGA attribute (default: light grey on black) */
 
@@ -155,14 +134,12 @@ static void esc_process(const char *buf, int len)
     /* buf contains the params after ESC[ */
     char last = buf[len - 1];
     if (last == 'J') {
-        /* ESC[2J = clear screen */
         if (len >= 2 && buf[0] == '2') {
             for (int r = 0; r < VGA_ROWS; r++)
                 for (int c = 0; c < VGA_COLS; c++) vga[r * VGA_COLS + c] = 0x0700;
             vrow = vcol = 0;
         }
     } else if (last == 'H') {
-        /* ESC[H or ESC[row;colH = cursor position (1-based) */
         int row = 1, col = 1;
         int num = 0, have_num = 0, semi = 0;
         for (int i = 0; i < len - 1; i++) {
@@ -191,7 +168,6 @@ static void esc_process(const char *buf, int len)
         if (vcol < 0) vcol = 0;
         if (vcol >= VGA_COLS) vcol = VGA_COLS - 1;
     } else if (last == 'm') {
-        /* ESC[...m = Set Graphics Rendition (colors) */
         if (len == 1) { /* ESC[m == ESC[0m: empty parameter list = reset */
             cur_attr = 0x07;
             return;
@@ -230,7 +206,6 @@ void console_putc(char c)
     /* Always forward to fb console so ANSI escapes reach it */
     fb_console_putc(c);
 
-    /* Feed ANSI escape sequences into the VGA state machine */
     int r = ansi_feed(&vga_ansi, c);
     if (r == ANSI_DONE) {
         esc_process(vga_ansi.buf, vga_ansi.len);
@@ -239,7 +214,6 @@ void console_putc(char c)
     }
     if (r == ANSI_CONSUMED) return;
 
-    /* Normal character handling */
     if (vcol >= VGA_COLS) {
         vcol = 0;
         if (++vrow >= VGA_ROWS) {
@@ -282,7 +256,6 @@ void console_putc(char c)
     vga_update_cursor();
 }
 
-/* ---- minimal printf ---- */
 static const char digits[] = "0123456789abcdef";
 
 static void emit(char **buf, size_t *left, char c)
@@ -403,22 +376,11 @@ size_t vsnprintf(char *buf, size_t size, const char *fmt, __builtin_va_list ap)
     return p - buf;
 }
 
-/* Emit a NUL-terminated literal with no formatting and no lock.  Used by
- * panic() for the fixed "[PANIC] " / color-reset wraps around the message. */
 static void putstr_unlocked(const char *s)
 {
     while (*s) console_putc(*s++);
 }
 
-/* Format `fmt` and push it to the console WITHOUT taking print_lock,
- * tagging the message `lvl` for the klog ring.  vsnprintf does the
- * formatting and console_putc is itself lock-free, so the only thing
- * skipped here is the serialization -- and also the klog console filter:
- * the unlocked path exists for emergencies panic's message, the
- * probe), which must reach the console whatever loglevel says.  Taking
- * print_lock here would spin forever with interrupts off whenever the
- * caller already holds it (e.g. a BUG inside the console path itself) --
- * the exact self-deadlock describes. */
 static void kvprintf_unlocked_lvl(int lvl, const char *fmt, __builtin_va_list ap)
 {
     static char kbuf[1024];
@@ -432,6 +394,33 @@ void kvprintf_unlocked(const char *fmt, __builtin_va_list ap)
     kvprintf_unlocked_lvl(LOG_INFO, fmt, ap);
 }
 
+/* Called while the machine is already suspect: no print_lock, no framebuffer,
+ * no scrolling -- serial plus the bottom text row, so it is visible even when
+ * a console lock is the thing that is stuck. */
+void console_raw_line(const char *s, int len)
+{
+    if (len > VGA_COLS) len = VGA_COLS;
+    for (int i = 0; i < len; i++) {
+        lnxrm_uart_putc(s[i]);
+        vga[24 * VGA_COLS + i] = (u16)((0x0C << 8) | (u8)s[i]);
+    }
+    for (int i = len; i < VGA_COLS; i++)
+        vga[24 * VGA_COLS + i] = (u16)((0x0C << 8) | ' ');
+    lnxrm_uart_putc('\n');
+}
+
+int console_raw_printf(const char *fmt, ...)
+{
+    char b[128];
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    int n = (int)vsnprintf(b, sizeof(b), fmt, ap);
+    __builtin_va_end(ap);
+    if (n < 0) return n;
+    console_raw_line(b, n);
+    return n;
+}
+
 void kprintf_unlocked(const char *fmt, ...)
 {
     __builtin_va_list ap;
@@ -440,12 +429,6 @@ void kprintf_unlocked(const char *fmt, ...)
     __builtin_va_end(ap);
 }
 
-/* The kprintf backend, with a level: format under print_lock (the shared
- * kbuf needs it), hand the message to the ring, then emit only if the
- * level clears the console filter -- the ring gets it either way.  The
- * record goes in before the emit on purpose: its window is a plain
- * memcpy, so a wedged UART down in console_putc can never be observed
- * holding klog_lock. */
 static void kvprintf_lvl(int lvl, const char *fmt, __builtin_va_list ap)
 {
     static char kbuf[1024];
@@ -460,9 +443,6 @@ static void kvprintf_lvl(int lvl, const char *fmt, __builtin_va_list ap)
 
 void kvprintf(const char *fmt, __builtin_va_list ap) { kvprintf_lvl(LOG_INFO, fmt, ap); }
 
-/* Level-tagged printf (include/sys/klog.h).  Lives here rather than in
- * klog.c because it needs print_lock and the format buffer -- klog.c owns
- * the ring, print.c owns the console path. */
 void klogf(int lvl, const char *fmt, ...)
 {
     __builtin_va_list ap;
@@ -479,9 +459,6 @@ void kprintf(const char *fmt, ...)
     __builtin_va_end(ap);
 }
 
-/* Reentrancy latch: once panic() has begun it never returns, so a second
- * entry (a fault raised inside the panic path) must not recurse -- it halts
- * the machine immediately.  Exported so tests can observe the guard. */
 static volatile int s_panicking;
 int in_panic(void) { return s_panicking; }
 
@@ -496,40 +473,23 @@ __attribute__((noreturn)) void panic(const char *fmt, ...)
     }
     s_panicking = 1;
 
-    /* Unlocked, bold-red path: works even if the caller holds print_lock.
-     * Output may interleave with another CPU's print, but the machine is
-     * dying anyway -- halting beats a clean transcript.  Logged at LOG_ERR:
-     * the ring's last record before the halt is the panic itself. */
     putstr_unlocked("\033[1;31m[PANIC] "); /* bold red */
     __builtin_va_start(ap, fmt);
     kvprintf_unlocked_lvl(LOG_ERR, fmt, ap);
     __builtin_va_end(ap);
     putstr_unlocked("\033[0m\n"); /* reset color */
 
-    /* Post-mortem: the ring tail first -- it is pre-crash history
-     * and must be read before anything below appends to the ring -- then
- * the frame-pointer walk. Both stay on the lock-free path
-     * this may run with print_lock held), and the backtrace lines are
-     * recorded only after the dump, so they cannot pollute the tail. */
     klog_dump(16);
     uptr bt[16];
     int n = backtrace(bt, 16);
     kprintf_unlocked("[panic] backtrace: %d frame(s), resolve with `nm build/vmlinux.elf`\n", n);
+    extern u64 kaslr_slide; /* kernel/main.c: how far the image was moved */
+    kprintf_unlocked("[panic] slide=%#lx base=%p\n",
+                     (unsigned long)kaslr_slide,
+                     (void *)(0xffffffff80100000UL + kaslr_slide));
     for (int i = 0; i < n; i++) kprintf_unlocked("[panic]   #%d %p\n", i, bt[i]);
-
-    /* The panic text sits in the back surface like any other console
-     * output, and no tick will ever present it: interrupts are off and
-     * the machine halts below.  The last word on screen is the one thing
-     * here that must not depend on the present clock -- and it must not
-     * take console_out_lock either: this path is deliberately usable
-     * when the caller already holds it. */
     fb_flip_unlocked();
 
-    /* best effort -- what the caller was promised goes to the device
-     * even as the machine dies.  The try-flush never waits anywhere, so a
-     * panic that happens to own a lock still reaches `hlt` below (to
-     * attempt waits on a dying machine would trade lost bytes for lost
-     * halts). */
     blk_cache_sync_all_try();
 
     __asm__ volatile("hlt; jmp .");

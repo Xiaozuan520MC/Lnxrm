@@ -14,13 +14,6 @@
  * limitations under the License.
  */
 
-/* Round-robin preemptive scheduler with per-CPU FIFO run queues.
- * A RUNNABLE task sits on exactly one queue and task->rq_cpu names it
- * (-1 == not queued); enqueue appends at the tail, pick takes from the
- * head.  Each queue has its OWN lock (cpu_info.rq_lock), so a wake or a
- * pick on one CPU does not serialize against the other CPUs; a task moves
- * between queues only under both locks, always taken in CPU-id order.  A
- * CPU's idle task is never on any queue. */
 #include <sys/sched.h>
 #include <sys/percpu.h>
 #include <console.h>
@@ -31,33 +24,16 @@
 #include <sys/smp.h>
 #include <fs/disk.h>
 #include <internal/sched_internal.h>
+#include <internal/syscall_internal.h> /* syscall_name: the heartbeat's names */
 
 
 
 
-/* ---- per-CPU run queue protocol ----------------------------------------
- *  - cpu_info.rq_lock protects one queue's links and its nr_running.  It is
- *    a leaf lock: nothing that can sleep (I/O, schedule(), another rq_lock)
- *    ever happens while it is held, and any wakeup is done after dropping
- *    it, so the lock never spans a device transfer.
- *  - task->rq_cpu is the ownership token (-1 == on no queue).  It is only
- *    changed to a CPU id while that CPU's queue lock is held, so concurrent
- *    enqueue and remove cannot both believe they won.
- *  - task->cpu_id is the other half of the truth: != -1 means the task is
- *    still executing (or is picked and about to), and only its own
- *    switch_finish() may hand it to a queue.  Balancing skips such tasks,
- *    which is what keeps a requeued current from being run twice.
- *  - Moving a task between two queues takes both locks in ascending CPU-id
- *    order (rq_lock_pair); that is the only nesting these locks allow.
- *  - nr_running is updated under the owning lock and read unlocked elsewhere
- *    (advisory placement decisions), so it is touched with __atomic ops. */
+/* ---- per-CPU run queue protocol */
 
-/* /proc/stat's ctxt column: one increment per real context switch. */
 u64 sched_ctxt;
-/* /proc/stat's processes column: one per pid handed out. */
 u64 sched_forks;
 
-/* In SMP mode, `current` is a function reading from per-CPU data. */
 #ifndef CONFIG_SMP
 struct task *current;
 #else
@@ -68,14 +44,10 @@ struct task *get_current(void)
 
 static void switch_to(struct task *next);
 
-/* Defined below; called from arch/x86_64/boot/entry64.S glue_first as well, so it must
- * stay global and its name is part of the asm/C seam. */
+static bool __schedule(void);
+
 void switch_finish(void);
 
-/* Pop the head of this CPU's queue and claim it.  The task leaves the queue
- * under the queue's own lock, and cpu_id is published while that lock is
- * still held: a waker arriving between here and switch_to() reads "still
- * owned" and defers to switch_finish() instead of queueing it twice. */
 static struct task *pick_next(void)
 {
     struct cpu_info *cpu = this_cpu_data();
@@ -99,7 +71,6 @@ static struct task *pick_next(void)
 static u32 runq_len(struct cpu_info *c)
 { return __atomic_load_n(&c->nr_running, __ATOMIC_RELAXED); }
 
-/* Does `t` allow running on `c`?  cpus_allowed == 0 means "any CPU". */
 static bool cpu_allowed(const struct task *t, const struct cpu_info *c)
 {
     if (!t->cpus_allowed) return true;
@@ -107,15 +78,6 @@ static bool cpu_allowed(const struct task *t, const struct cpu_info *c)
     return (t->cpus_allowed >> c->id) & 1;
 }
 
-/* Choose the CPU that should receive `t`:
- *   1. This CPU if it is idle — the caller is awake here already, so the
- *      task runs with zero IPI/HLT-wakeup cost.
- *   2. Else any idle AP — spreads work off the BSP and keeps the BSP's
- *      queue empty for device IRQs.
- *   3. Else all CPUs are busy: the shortest queue, so a CPU that keeps
- *      forking cannot pile everything on itself while another drains.
- * Reads of c->idle/_current are advisory: a stale "idle" just costs one
- * pointless IPI, and a stale "busy" falls through to the next candidate. */
 static struct cpu_info *preferred_cpu(const struct task *t)
 {
     struct cpu_info *self = this_cpu_data();
@@ -145,9 +107,6 @@ static struct cpu_info *preferred_cpu(const struct task *t)
     return best;
 }
 
-/* Two run queues, locked in CPU-id order.  Balance-only; the guard also
- * carries the two saved interrupt states (the inner irqsave runs with IF
- * already off, so restoring only the outer one re-enables interrupts). */
 struct rq_pair {
     struct cpu_info *lo, *hi;
     u64 flo, fhi;
@@ -169,10 +128,6 @@ static void rq_unlock_pair(struct rq_pair *g)
     spin_unlock_irqrestore(&g->lo->rq_lock, g->flo);
 }
 
-/* Enqueue `t` at the TAIL of `cpu`'s queue. Caller holds cpu->rq_lock.
- * tail insertion is what makes the queue round-robin a fresh wake
- * (or a requeued current) waits behind what is already there instead of
- * barging in at the head, where continuous contention could starve it. */
 static void enqueue_on(struct cpu_info *cpu, struct task *t)
 {
     struct task *sentinel = &cpu->runq_head;
@@ -183,8 +138,6 @@ static void enqueue_on(struct cpu_info *cpu, struct task *t)
     __atomic_fetch_add(&cpu->nr_running, 1, __ATOMIC_RELAXED);
 }
 
-/* Claim `t` for cpu's queue and link it.  FALSE when it is already queued
- * somewhere (the CAS is the ownership decision).  Caller holds the lock. */
 static bool enqueue_claim(struct cpu_info *cpu, struct task *t)
 {
     if (!__sync_bool_compare_and_swap(&t->rq_cpu, -1, (int)cpu->id)) return false;
@@ -205,28 +158,9 @@ static bool unlink_from(struct cpu_info *c, struct task *t)
     return true;
 }
 
-/* Add task to a run queue using the placement policy (self / idle CPU /
- * shortest queue). ONLY for tasks that are not executing anywhere
- * (sleepers being woken, fresh work): a running task's context is only
- * saved by its own swtch(), so parking it on a remote queue lets that
- * CPU schedule() it before this CPU has switched away — double run.
- * The outgoing current is requeued with runqueue_add_local() instead.
- *
- * A waker can still hit the window between a task's "state = T_SLEEPING"
- * and its swtch(): the state already says parked, but the CPU is still
- * executing on that kernel stack.  cpu_id names that CPU until the
- * incoming side publishes -1 in switch_finish(), so such an enqueue is
- * deferred there (the task stays T_RUNNABLE and switch_finish queues it
- * once the stack is really parked).
- *
- * The fence is what closes that handshake without a shared lock: the
- * caller's state store must be visible to switch_finish's check, and its
- * cpu_id clear must be visible here.  Without it both sides can read the
- * stale value (the store-buffer shape) and the wake is lost. */
 void runqueue_add(struct task *t)
 {
     __sync_synchronize();
-    /* still owned by a CPU: switch_finish() will queue it */
     if (__atomic_load_n(&t->cpu_id, __ATOMIC_ACQUIRE) != (u32)-1) return;
 
     struct cpu_info *cpu = preferred_cpu(t);
@@ -237,20 +171,12 @@ void runqueue_add(struct task *t)
     if (!queued) return;
 
     if (cpu == this_cpu_data()) {
-        /* Local enqueue: flag it so a returning-to-user (or idle) context
-         * reschedules immediately instead of waiting up to a full tick. */
         this_cpu_data()->need_resched = true;
     } else if (cpu->started) {
-        /* Wake a remote idle out of HLT; reschedule_ipi_handler sets
-         * need_resched so the interrupted context preempts on return. */
         apic_send_ipi(cpu->apic_id, IPI_VECTOR_RESCHEDULE, 0, 1);
     }
 }
 
-/* Requeue the outgoing current on THIS CPU's queue. Staying local is
- * both safe (we finish switch_to before anyone else can pick it up)
- * and cheap (no IPI); cross-CPU balancing happens on wakeups and in the
- * tick, and both skip a task whose cpu_id still names this CPU. */
 void runqueue_add_local(struct task *t)
 {
     struct cpu_info *cpu = this_cpu_data();
@@ -260,10 +186,6 @@ void runqueue_add_local(struct task *t)
     spin_unlock_irqrestore(&cpu->rq_lock, flags);
 }
 
-/* Remove task from whichever run queue owns it (task->rq_cpu).
- * Safe no-op if the task is not currently queued (running tasks live
- * off-queue; rq_cpu == -1).  The retry covers a balance move that changed
- * the owner between the read and the lock. */
 void runqueue_remove(struct task *t)
 {
     for (;;) {
@@ -289,24 +211,158 @@ void tss_set_rsp0(u64 rsp);
 
 void sched_maybe_preempt(struct intr_frame *f)
 {
-    if (!this_cpu_data()->need_resched || !current) return;
-    if (current->state != T_RUNNING) return;
-    /* User tasks only preempt on ring-3 return; the idle task (pid 0)
-     * may also be preempted from its sti;hlt loop (kernel mode) so a
-     * cross-CPU runqueue_add can land work without waiting for the
-     * next explicit schedule() at the bottom of the idle loop. */
-    if ((f->cs & 3) == 3 || current->pid == 0) {
-        this_cpu_data()->need_resched = false;
-        schedule();
+    struct cpu_info *ci = this_cpu_data();
+    if (!ci->need_resched || !current) return;
+    struct task *me = current;
+    if (me->state != T_RUNNING) return;
+
+    if ((f->cs & 3) != 3 && me->pid != 0) {
+        if (!preemptible()) {
+            ci->preempt_deferred++;
+            return;
+        }
+        ci->need_resched = false;
+        if (!__schedule()) return; /* nobody else was runnable */
+        this_cpu_data()->preempt_kernel++;
+        me->nivcsw++;
+        return;
     }
+
+    ci->need_resched = false;
+    if (!__schedule()) return;
+    if (me->pid != 0) me->nivcsw++;
+}
+
+/* Boot watchdog: say on the screen the first time ring 3 is reached -- a
+ * boot that never gets there then has a last line that means something. */
+static bool user_seen;
+
+static void user_seen_check(void)
+{
+    extern bool diag;
+    if (!diag || user_seen || !current || current->pid == 0 || !current->tf) return;
+    if ((current->tf->cs & 3) != 3) return;
+    user_seen = true;
+    kprintf("[sched] user mode reached: pid=%u %s rip=%#lx\n", current->pid,
+            current->name, current->tf->rip);
+}
+
+/* A CPU that stops taking timer interrupts is what a wedge leaves behind.
+ * Scan every 2 s from whichever CPU gets here, and report through the raw
+ * path (serial + bottom text row, no locks) so a stuck console cannot hide it. */
+extern volatile u32 boot_stage;
+extern volatile const char *sysfs_busy;
+
+static void stall_check(void)
+{
+    static u64 prev[MAX_CPUS];
+    static u32 reporting;
+    static u64 last_tsc;
+    struct cpu_info *ci = this_cpu_data();
+    if (!ci || ci->id >= MAX_CPUS) return;
+
+    u64 tpm = tsc_per_ms();
+    if (!tpm) return;
+    u64 now = rdtsc();
+    if (last_tsc && now - last_tsc < 1800 * tpm) return; /* one scan per ~2 s */
+    if (__atomic_exchange_n(&reporting, 1u, __ATOMIC_ACQ_REL)) return;
+    last_tsc = now;
+
+    u32 stuck = 0;
+    for (u32 i = 0; i < MAX_CPUS; i++) {
+        struct cpu_info *c = &cpu_table[i];
+        if (!c->started) continue;
+        u64 t = c->ticks[0] + c->ticks[1] + c->ticks[2];
+        if (!t || t != prev[i]) { prev[i] = t; continue; }
+        stuck |= 1u << i; /* not a single tick in the last window */
+    }
+    if (stuck) {
+        console_raw_printf("[stall] j=%lu stage=%u stuck=%#x busy=%s",
+                           (unsigned long)jiffies, (unsigned)boot_stage, stuck,
+                           sysfs_busy ? (const char *)sysfs_busy : "-");
+        for (u32 i = 0; i < MAX_CPUS; i++) {
+            if (!(stuck & (1u << i))) continue;
+            struct cpu_info *c = &cpu_table[i];
+            struct task *t = c->_current;
+            u64 tk = c->ticks[0] + c->ticks[1] + c->ticks[2];
+            console_raw_printf("[stall] c%u t=%lu d=%u w=%#lx me=%u/%d sys=%u", i,
+                               (unsigned long)tk, (unsigned)c->spin_depth,
+                               (unsigned long)c->wait_lock, t ? t->pid : 0,
+                               t ? (int)t->state : -1, t ? t->last_sys : 0);
+        }
+    }
+    __atomic_store_n(&reporting, 0u, __ATOMIC_RELEASE);
+}
+
+/* Every 5 s: per-CPU tick count and current pid, then who is asleep and in
+ * which syscall.  This is the only line that says "still alive" when no
+ * program is talking to the console. */
+#define HB_MAX 200
+static size_t hb_str(char *b, size_t n, const char *s)
+{
+    while (*s && n < HB_MAX - 1) b[n++] = *s++;
+    b[n] = 0;
+    return n;
+}
+
+static size_t hb_num(char *b, size_t n, u64 v)
+{
+    char t[24];
+    int i = 0;
+    do { t[i++] = (char)('0' + v % 10); v /= 10; } while (v && i < 23);
+    while (i > 0 && n < HB_MAX - 1) b[n++] = t[--i];
+    b[n] = 0;
+    return n;
+}
+
+static void heartbeat(void)
+{
+    extern bool diag;
+    static u64 last_tsc;
+    static u32 busy;
+    if (!diag) return;
+    u64 tpm = tsc_per_ms();
+    u64 now = rdtsc();
+    if (!tpm || (last_tsc && now - last_tsc < 5000 * tpm)) return;
+    if (__atomic_exchange_n(&busy, 1u, __ATOMIC_ACQ_REL)) return;
+    last_tsc = now;
+
+    char b[HB_MAX];
+    size_t n = hb_str(b, 0, "[hb] j=");
+    n = hb_num(b, n, jiffies);
+    for (u32 i = 0; i < MAX_CPUS; i++) {
+        struct cpu_info *c = &cpu_table[i];
+        if (!c->started) continue;
+        struct task *t = c->_current;
+        n = hb_str(b, n, " c");
+        n = hb_num(b, n, i);
+        n = hb_str(b, n, "=");
+        n = hb_num(b, n, c->ticks[0] + c->ticks[1] + c->ticks[2]);
+        n = hb_str(b, n, "/");
+        n = hb_num(b, n, t ? t->pid : 0);
+    }
+    n = hb_str(b, n, " sleep:");
+    int cnt = 0;
+    for (int i = 1; i < NR_TASKS && cnt < 6; i++) {
+        struct task *t = &task_table[i];
+        if (!t->pid || !t->mm || t->state != T_SLEEPING) continue;
+        n = hb_str(b, n, " ");
+        n = hb_num(b, n, t->pid);
+        n = hb_str(b, n, "/");
+        n = hb_str(b, n, syscall_name(t->last_sys));
+        cnt++;
+    }
+    if (!cnt) n = hb_str(b, n, " none");
+    kprintf("%s\n", b);
+    __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
 }
 
 void sched_tick(void)
 {
-    /* Wake sleepers FIRST — must run even when idle is current, or a
-     * nanosleep that switched to idle never gets picked up again
-     * (PIT only fires on the BSP, so an early return on idle must not
-     * skip this loop). */
+    user_seen_check();
+    stall_check();
+    heartbeat();
+
     for (int i = 1; i < NR_TASKS; i++) {
         struct task *t = &task_table[i];
         if (t->state == T_SLEEPING && jiffies >= t->sleep_until) {
@@ -318,15 +374,9 @@ void sched_tick(void)
 
     if (!current || current->pid == 0) return; /* no quantum to burn on idle */
 
-    /* The tick is the push point: if this CPU is queueing more work than it
-     * can run while a peer sits in HLT, hand one task over. */
     sched_balance();
 }
 
-/* Move ONE queued task from this CPU to an idle peer.  Only tasks that are
- * provably parked (cpu_id == -1) may move: the outgoing current sits on
- * this queue until switch_finish() publishes it off-CPU, and running it
- * early on another CPU would be a double run. */
 void sched_balance(void)
 {
     struct cpu_info *self = this_cpu_data();
@@ -361,10 +411,6 @@ void sched_balance(void)
     if (moved) apic_send_ipi(dst->apic_id, IPI_VECTOR_RESCHEDULE, 0, 1);
 }
 
-/* Idle-side pull: steal ONE parked task from the busiest peer.  Called by
- * the idle loops just before schedule(), so an idle CPU does not sit in HLT
- * while another queue backs up (push alone depends on the busy CPU's tick,
- * which may be masked or descheduled). */
 void sched_pull_one(void)
 {
     struct cpu_info *self = this_cpu_data();
@@ -400,27 +446,11 @@ void sched_pull_one(void)
     rq_unlock_pair(&g);
 }
 
-/* Wake ONE parked task: the exact dance send_signal / sched_tick perform
- * inline (T_SLEEPING -> T_RUNNABLE + runqueue_add), extracted so input_wait
- * can reuse it.  The transition itself is lock-free like those callers:
- * runqueue_add() takes the target queue's lock internally, so wrapping
- * THIS in a second queue-lock acquire would self-deadlock the waker
- * (observed as an infinite spin in spin_lock_irqsave from the input-wait
- * wake).  Double-wake is not a hazard: both wakers read T_SLEEPING, both
- * write T_RUNNABLE, and runqueue_add() claims rq_cpu with a CAS, making
- * the second call a no-op.  Defensive: NULL or a task not in T_SLEEPING
- * answers false and touches nothing, so producer code and test fakes can
- * call it without a guard of their own.
- *
- * Caller must NOT hold evq_lock: runqueue_add takes a run queue lock
- * below, and those must never nest inside evq_lock. */
 bool sched_wake_task(struct task *t)
 {
     if (!t || t->state != T_SLEEPING) return false;
     t->state = T_RUNNABLE;
     runqueue_add(t);
-    /* Nudge this CPU's scheduler if it is idle (no IPI here: cross-CPU
-     * wakeups are picked up by the target's tick, same as nanosleep). */
     if (this_cpu_data()->idle && this_cpu_data()->_current == this_cpu_data()->idle)
         this_cpu_data()->need_resched = true;
     return true;
@@ -429,27 +459,23 @@ bool sched_wake_task(struct task *t)
 void schedule(void)
 {
     if (!current) panic("schedule without current");
-    /* lockdep-lite: scheduling while holding a raw spinlock is the one
-     * deadlock no timeout can recover from (the lock's owner would have to
-     * run to release it).  Catch it at the seam instead. */
     struct cpu_info *ci0 = this_cpu_data();
-    if (ci0 && ci0->spin_depth)
-        panic("schedule with %u spinlock(s) held", (unsigned)ci0->spin_depth);
-    bool cli_state = false;
+    if (ci0 && ci0->preempt_count)
+        panic("schedule with %u preempt-disabled region(s) (%u spinlock(s))",
+              (unsigned)ci0->preempt_count, (unsigned)ci0->spin_depth);
+    (void)__schedule();
+}
+
+static bool __schedule(void)
+{
+    bool switched = false;
     u64 fl;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(fl));
-    cli_state = !!(fl & 0x200);
+    bool cli_state = !!(fl & 0x200);
 
     struct task *next = pick_next();
 
     if (!next) {
-        /* This CPU's queue is empty.
-         *  - If current can still run (RUNNABLE/RUNNING user), just
-         *    refresh its quantum and return (we are the only choice).
-         *  - If current cannot run (SLEEPING/STOPPED/ZOMBIE — the
-         *    caller already set state and expects us to leave), fall
-         *    through to idle; a busy-loop here would spin
-         *    forever with IF=0 (the nanosleep hang / exit deadlock). */
         if (current->state == T_RUNNING || current->state == T_RUNNABLE) {
             if (current->pid != 0) current->quantum = 6;
             goto out;
@@ -457,34 +483,24 @@ void schedule(void)
         /* current cannot run: switch to this CPU's idle task. */
         next = this_cpu_data()->idle;
         if (!next || next == current) {
-            /* No idle available (should not happen once sched_init /
-             * ap_main are correct). Last resort: requeue a runnable
-             * current, otherwise just leave. */
             if (current->state == T_RUNNABLE && current->pid != 0) { current->state = T_RUNNING; }
             goto out;
         }
-        /* Do NOT requeue a non-running current here — handle below. */
     } else if (next == current) {
         if (current->state == T_RUNNING && current->pid != 0) current->quantum = 6;
-        /* pick_next() already detached the stale entry this CPU was
-         * holding for itself; nothing is left to unqueue. */
         goto out;
     }
 
-    /* Requeue current only if it is a non-idle task that can still run.
-     * Idle is never enqueued; SLEEPING/STOPPED/ZOMBIE stay off-queue so
-     * a later wake (send_signal / sched_tick) can runqueue_add them.
-     * Local requeue is mandatory here: current's context only becomes
-     * valid for another CPU after this function's switch_to — parking it
-     * on a remote queue would let that CPU pick it too early (double run). */
     if (current->state == T_RUNNING && current->pid != 0) {
         current->state = T_RUNNABLE;
         runqueue_add_local(current);
     }
+    switched = true;
     switch_to(next); /* pick_next() already took it off this CPU's queue */
 
 out:
     if (cli_state) __asm__ volatile("sti");
+    return switched;
 }
 
 
@@ -494,24 +510,8 @@ static void switch_to(struct task *next)
     next->state = T_RUNNING;
     next->quantum = 6;
     next->cpu_id = this_cpu_data()->id;
-    /* NOT "prev->cpu_id = -1" here.  prev is still executing this function
-     * (it is about to enter swtch()), so publishing "off CPU" this early
-     * lets a reaper on another CPU free prev's kernel stack while swtch()'s
-     * ret -- and, for a dying task, sys_exit's tail -- is still running on
-     * it: a #DF with rsp inside a recycled stack.  The clear happens on the
-     * INCOMING side, in switch_finish(), once this CPU is provably no
-     * longer on prev's stack (Linux's finish_task_switch). */
 
     tss_set_rsp0((u64)next->kstack_top);
-    /* Load the next address space by comparing against the LIVE CR3, never
-     * against prev->mm->pml4.  "CR3 == current->mm->pml4" is an invariant this
-     * kernel cannot actually guarantee -- sys_execve() loads the new root
-     * before it publishes current->mm->pml4 -- and comparing against prev->mm->pml4
-     * lets a desync survive every later switch between tasks whose pml4
-     * happen to compare equal, so the task runs ring-3 code against somebody
-     * else's page tables (#PF on an instruction fetch, while the report walks
-     * current->mm->pml4 and cheerfully prints "present").  Reading CR3 costs
-     * one instruction and makes every switch self-healing. */
     if (prev != next) {
         __atomic_fetch_add(&sched_ctxt, 1, __ATOMIC_RELAXED);
         if (prev) {
@@ -520,11 +520,6 @@ static void switch_to(struct task *next)
         }
         u64 cr3_now;
         __asm__ volatile("mov %%cr3, %0" : "=r"(cr3_now));
-        /* Publish address-space activity around the CR3 change: a CPU
-         * leaving mm cannot hold its translations once CR3 is written, and
-         * a CPU entering it has none yet.  The set happens before the
-         * install, so a shootdown that fires in between only causes a
-         * redundant flush after the switch -- never a missed one. */
         struct cpu_info *ci = this_cpu_data();
         if (prev && prev->mm)
             __atomic_fetch_and(&prev->mm->active_cpus, ~(1ULL << ci->id),
@@ -536,49 +531,17 @@ static void switch_to(struct task *next)
     }
 
     this_cpu_data()->_current = next;
-    /* The ring-3 segment bases.  IA32_FS_BASE and
-     * IA32_KERNEL_GS_BASE are per-CPU but the values they hold are per-task,
-     * so the swap belongs on this seam -- and both halves belong on the
-     * INCOMING side of swtch(), not split across it.  A task resumed from
-     * swtch() would find whichever pair whoever switched to it left there,
-     * and a brand-new one going through glue_first has never returned from a
-     * swtch at all, so a post-swtch restore would never run for it: the only
-     * ordering that covers both is "save outgoing, install incoming, then
-     * switch".  Nothing can observe the swap in between -- we are in ring 0
-     * the whole time, ring 0 never runs SWAPGS, and the interrupt stubs
-     * branch on their frame's cs rather than on "is GS stale". */
     if (prev) {
         prev->user_fs = rdmsr(MSR_IA32_FS_BASE);
         prev->user_gs = rdmsr(MSR_IA32_KERNEL_GS_BASE);
     }
     wrmsr(MSR_IA32_FS_BASE, next->user_fs);
     wrmsr(MSR_IA32_KERNEL_GS_BASE, next->user_gs);
-    /* Publish the outgoing task to the incoming side BEFORE the switch.
-     * Whoever we land in -- this function on the way back from swtch(), or
-     * glue_first for a brand-new task -- calls switch_finish() and clears
-     * prev's cpu_id.  A NULL prev (first-ever switch out of a context with
-     * no task) is simply left there; switch_finish ignores it. */
     this_cpu_data()->switch_prev = prev;
     swtch((u64 *)&prev->ctx, &next->ctx.sp);
-    /* Resumed: the task WE switched to is running elsewhere now (or has
-     * already moved on), so its switch_finish() has cleared our slot.  Ours
-     * to do is the mirror image for the task that switched to us. */
     switch_finish();
 }
 
-/* Incoming half of a context switch.  Runs on the CPU that has just landed
- * in a new task, with that task's kernel stack live and the outgoing one
- * untouched since its swtch() saved the context.  Marking the outgoing task
- * "off CPU" here -- not in switch_to() -- is what makes cpu_id == -1 a
- * truthful "no CPU is executing on this stack" for kstack_free_off_cpu().
- * A fresh task reaches this from glue_first (before swapgs, so GS still
- * names the per-CPU block); a resumed one from switch_to's tail.
- *
- * This is also where a wake that raced the switch is completed: a waker
- * that saw the outgoing task T_SLEEPING while it still owned its CPU set
- * the state to T_RUNNABLE but runqueue_add() refused to queue it.  The
- * pair of fences around the cpu_id clear (here and in runqueue_add) makes
- * exactly one side queue the task. */
 void switch_finish(void)
 {
     struct cpu_info *cpu = this_cpu_data();
@@ -587,19 +550,9 @@ void switch_finish(void)
     if (!from) return;
     cpu->switch_prev = NULL;
 
-    /* Everything from's swtch() saved must be visible before cpu_id says
-     * it may be reused or freed; the store is release for the same reason.
-     * This is also the other half of the wake handshake in runqueue_add():
-     * the fence + cpu_id clear paired with the waker's fence makes "waker
-     * saw an owned CPU" imply "this side sees the T_RUNNABLE it set". */
     __sync_synchronize();
     __atomic_store_n(&from->cpu_id, (u32)-1, __ATOMIC_RELEASE);
 
-    /* A wake that raced the switch left the task RUNNABLE but unqueued
-     * (runqueue_add refused: cpu_id still named this CPU).  Queue it here,
-     * where the stack is provably parked; the CAS loses harmlessly if the
-     * waker already won.
-     */
     if (from->state != T_RUNNABLE || from->rq_cpu != -1) return;
 
     u64 flags;

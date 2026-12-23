@@ -749,6 +749,24 @@ glue_first:
     add rsp, 16
     iretq
 
+; First-entry glue for a KERNEL thread (kernel/sched/kthread.c).  Same
+; incoming half as glue_first -- switch_finish() must run on this stack
+; before the outgoing task's stack may be reused -- but the task has no
+; ring-3 half at all: no interrupt frame, no iretq, and no swapgs, because
+; the CPU never left ring 0 for it and IA32_GS_BASE is already the per-CPU
+; block.  kthread_entry() runs the thread's function and exits; it never
+; returns, so the hlt is only a guard against a future edit breaking that.
+global glue_first_kernel
+extern kthread_entry
+glue_first_kernel:
+    mov rbx, rsp
+    and rsp, -16
+    call switch_finish
+    mov rsp, rbx
+    call kthread_entry
+    hlt
+
+
 ; void load_cr3(uint64_t)
 global load_cr3
 load_cr3:

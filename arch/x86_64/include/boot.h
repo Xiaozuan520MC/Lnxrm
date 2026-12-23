@@ -21,17 +21,12 @@
 extern "C" {
 #endif
 
-/* Linux boot_params (zero page) subset we consume. */
 struct e820_entry {
     u64 addr;
     u64 size;
     u32 type;
 } __attribute__((packed));
 
-/* boot_params.efi_info (protocol >= 2.08, offset 0x1c0).  GRUB fills this
- * even when it enters through the 64-bit boot protocol, which passes no EFI
- * system table pointer in a register: it is how the kernel recovers the
- * system table (and thus the ACPI configuration tables) under EFI. */
 struct boot_efi_info {
     u32 signature;      /* 0x1c0: 0x34364C45 = "EL64" (GRUB, x86_64) */
     u32 systab;         /* 0x1c4: EFI_SYSTEM_TABLE *, low 32 bits */
@@ -56,8 +51,6 @@ struct boot_params {
 
 #define E820_RAM 1
 
-/* VBE mode descriptor that arch/x86_64/boot/setup.asm leaves at physical 0x8C00.
- * Layout MUST match the VBE_* equates in arch/x86_64/boot/setup.asm. */
 struct vbe_lfb_info {
     u32 phys_addr;      /* VBE PhysBasePtr                        (0x8C00) */
     u32 pitch;          /* BytesPerScanLine                       (0x8C04) */
@@ -75,9 +68,6 @@ struct vbe_lfb_info {
     u16 mode;           /* VBE mode number                        (0x8C15) */
 } __attribute__((packed));
 
-/* boot_params.screen_info subset: the LFB the boot loader programmed.
- * GRUB fills this in for the `linux` command when gfxpayload selects a
- * graphics mode (setup.asm never runs on that path).  Offsets are ABI. */
 
 struct screen_lfb {
     u8 _pad0[0x0f];
@@ -103,19 +93,11 @@ struct screen_lfb {
     u32 ext_lfb_base;   /* 0x3a, high 32 bits of the LFB address */
 } __attribute__((packed));
 
-/* Valid only when set in screen_info.capabilities: ext_lfb_base then holds
- * the high half of a 64-bit LFB address.  Without the bit those bytes are
- * not a promise about anything (GRUB only writes them on EFI + x86_64). */
 #define VIDEO_CAPABILITY_64BIT_BASE (1u << 1)
 
-/* screen_info.orig_video_isVGA values this kernel trusts: VESA VBE 2.0+
- * linear framebuffer (BIOS) and EFI GOP (GRUB's EFI loader).  Anything
- * else -- a text mode in particular -- leaves the LFB geometry meaningless.
- * Values are Linux's (include/uapi/linux/screen_info.h). */
 #define VIDEO_TYPE_VLFB 0x23
 #define VIDEO_TYPE_EFI  0x70
 
-/* Kernel-side description of the linear framebuffer. */
 struct fb_info {
     u64 phys_addr;
     u32 width;
@@ -159,7 +141,6 @@ _Static_assert(offsetof(struct screen_lfb, ext_lfb_base) == 0x3a, "screen_info l
 _Static_assert(sizeof(struct vbe_lfb_info) == 0x17, "setup.asm block layout");
 #endif
 
-/* start_kernel: C entry, called from entry64.S */
 void start_kernel(void);
 
 #ifdef __cplusplus

@@ -14,11 +14,6 @@
  * limitations under the License.
  */
 
-/* Minimal ACPI: locate the RSDP, walk RSDT/XSDT to the MADT, and expose the
- * two facts the kernel needs -- which local APIC IDs exist and where the
- * IOAPIC sits.  Tables may reside above the identity window, so every table
- * read goes through the one-page bounce window at ACPI_SCRATCH_VA.  Any
- * failure is never fatal: the caller keeps its AP probe fallback. */
 #include <acpi.h>
 #include <sys/klog.h>
 #include <console.h>
@@ -26,7 +21,6 @@
 #include <mm/mm.h> /* vmm_map_kernel_page, PG_P/PG_W */
 #include <boot.h>  /* bootinfo.params_pa / efi_systab */
 
-/* ---- ACPI tables (ACPI spec; x86 is little-endian) ---- */
 
 struct rsdp {
     char sig[8];       /* "RSD PTR " */
@@ -36,7 +30,6 @@ struct rsdp {
     u32  rsdt;         /* physical address of the RSDT — offset 16, the
                         * rev-0 struct is exactly 20 bytes and has NO
                         * padding between revision and this field */
-    /* rev >= 2: */
     u32  length;       /* total struct length (offset 20) */
     u64  xsdt;         /* physical address of the XSDT (offset 24) */
     u8   ext_checksum; /* of `length` bytes (offset 32) */
@@ -61,17 +54,12 @@ static u32 s_ap_ids[MAX_CPUS]; /* enabled local APIC IDs, deduplicated */
 static u32 s_ap_count;         /* 0 = no usable MADT found */
 static u32 s_ioapic_base;      /* first IOAPIC MMIO address from the MADT */
 
-/* PM1a_CNT I/O port from the FADT ("FACP" table), or 0 when unknown.
- * Writing SLP_TYP=5 (S5) | SLP_EN here asks the platform to power off --
- * QEMU honours it and exits cleanly instead of resetting. */
 static u32 s_pm1a_cnt;
 static u32 s_smi_cmd;    /* FADT SMI_CMD, 0 when firmware needs no enable */
 static u8  s_acpi_enable; /* value to write to SMI_CMD to set SCI_EN */
 static u8  s_slp_typ = 5; /* S5 SLP_TYP from DSDT \_S5 (5 = common default) */
 static bool s_slp_typ_dsdt; /* true when s_slp_typ came from \_S5 */
 
-/* DSDT copy: \_S5 lives here.  64 KiB covers every DSDT seen in practice;
- * a larger one only loses the lookup and keeps the default. */
 #define ACPI_MAX_DSDT 0x10000
 static u8 s_dsdt[ACPI_MAX_DSDT];
 
@@ -100,14 +88,7 @@ static u64 rd64(const u8 *p)
     return (u64)rd32(p) | ((u64)rd32(p + 4) << 32);
 }
 
-/* ---- RSDP ---- */
 
-/* BDA word 0x40E: the EBDA base as a segment.  Read with a literal-address
- * mov because any C-level integer->pointer dereference of low memory makes
- * GCC -Warray-bounds claim a zero-length object lives there — it re-raises
- * the warning even through a noinline parameter (IPA clones the function
- * specialized to the constant).  The assembler text is opaque to that
- * analysis.  This runs once, early, through the low-memory identity map. */
 static u16 bda_word(void)
 {
     u32 v; /* 32-bit dest: movzwl requires a full register */
@@ -131,11 +112,7 @@ static const struct rsdp *scan_rsdp(u64 start, u64 end)
 
 static void acpi_copy(u64 pa, void *dst0, u32 len); /* below */
 
-/* ---- RSDP from EFI ---------------------------------------------------- */
 
-/* EFI configuration-table GUIDs as their 16 in-memory bytes: EFI_GUID has
- * little-endian Data1/Data2/Data3 fields, so the textual
- * 8868e871-e4f1-11d3-bc22-0080c73c8881 appears as 71 e8 68 88 ... . */
 static const u8 guid_acpi20[16] = {
     0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11,
     0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81,
@@ -145,14 +122,11 @@ static const u8 guid_acpi10[16] = {
     0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,
 };
 
-/* EFI_SYSTEM_TABLE offsets (x86_64). */
 #define EFI_ST_NR_TABLES 0x68
 #define EFI_ST_CFG_TABLE 0x70
 #define EFI_CFG_ENTRY_SIZE 24   /* EFI_CONFIGURATION_TABLE */
 #define EFI_CFG_VENDOR_TABLE 16 /* offset of VendorTable inside the entry */
 
-/* Copied RSDP: EFI firmware may park it above the identity map, and the
- * extended checksum needs up to `length` bytes. */
 static u8 s_rsdp_buf[0x1000];
 
 static bool guid_is(const u8 *g, const u8 *want)
@@ -162,8 +136,6 @@ static bool guid_is(const u8 *g, const u8 *want)
     return true;
 }
 
-/* Validate the RSDP at physical `pa`, copying it (and its rev-2 tail) into
- * s_rsdp_buf.  Returns a pointer into that buffer, or NULL. */
 static const struct rsdp *rsdp_at(u64 pa)
 {
     if (!pa) return NULL;
@@ -181,9 +153,6 @@ static const struct rsdp *rsdp_at(u64 pa)
     return r;
 }
 
-/* Walk the EFI system table's configuration table for an ACPI RSDP.  The
- * table array is firmware memory and may be anywhere, so both the entries
- * and the system table header are read through the bounce window. */
 static u64 efi_acpi_rsdp(u64 systab)
 {
     if (!systab) return 0;
@@ -204,12 +173,6 @@ static u64 efi_acpi_rsdp(u64 systab)
 
 static const struct rsdp *find_rsdp(void)
 {
-    /* EFI first: ACPI tables are firmware-described and may sit anywhere in
-     * RAM.  boot_params.acpi_rsdp_addr is protocol 2.15 (GRUB 2.14 does not
-     * fill it, but handover-capable loaders may); the EFI system table comes
-     * from the handover entry or from boot_params.efi_info. */
-    /* The pointer was copied into boot_info before pmm_init(): by now the
-     * loader's boot_params page is ordinary RAM and may have been reused. */
     if (bootinfo.acpi_rsdp) {
         const struct rsdp *r = rsdp_at(bootinfo.acpi_rsdp);
         if (r) return r;
@@ -219,9 +182,6 @@ static const struct rsdp *find_rsdp(void)
         if (r) return r;
     }
 
-    /* BDA word 0x40E holds the EBDA base as a segment; scan its first KiB,
-     * then the classic BIOS ROM area.  Both live below 1 MiB (QEMU SeaBIOS
-     * and legacy BIOS/GRUB paths). */
     u32 ebda = (u32)bda_word() << 4;
     const struct rsdp *r = NULL;
     if (ebda && ebda < 0xA0000UL)
@@ -231,11 +191,7 @@ static const struct rsdp *find_rsdp(void)
     return r;
 }
 
-/* ---- table reads through the bounce window ---------------------------- */
 
-/* Firmware-chosen physical addresses cannot be dereferenced (see the file
- * header): copy through ACPI_SCRATCH_VA instead, one page at a time.
- * vmm_map_kernel_page() invlpgs, so re-pointing the window is safe. */
 static void acpi_copy(u64 pa, void *dst0, u32 len)
 {
     u8 *dst = dst0;
@@ -252,18 +208,12 @@ static void acpi_copy(u64 pa, void *dst0, u32 len)
     }
 }
 
-/* Copy caps: a directory holds ~1 KiB on any sane firmware and a MADT a
- * few hundred bytes per core.  MAX_CPUS caps what parse_madt() keeps, so
- * a table beyond these caps only ever costs the probe fallback. */
 #define ACPI_MAX_DIR  0x2000 /* RSDT/XSDT copy cap */
 #define ACPI_MAX_MADT 0x4000 /* MADT copy cap */
 
 static u8 s_dir[ACPI_MAX_DIR];   /* the RSDT or XSDT, as copied */
 static u8 s_madt[ACPI_MAX_MADT]; /* the MADT, as copied */
 
-/* Copy the table at `pa` into `dst` (capacity `cap`) and validate it:
- * signature, sane length, checksum
- * over exactly that many bytes.  Returns the validated length, or 0. */
 static u32 read_table(u64 pa, const char *want, u8 *dst, u32 cap)
 {
     if (!pa) return 0;
@@ -278,17 +228,8 @@ static u32 read_table(u64 pa, const char *want, u8 *dst, u32 cap)
     return t->length;
 }
 
-/* Walk XSDT (preferred, 64-bit entries) or RSDT for the MADT.  On success
- * the MADT is fully copied into s_madt (parse_madt() and everything it
- * hands out point into that buffer) and its physical address is returned
- * for the boot log.  The directory is copied once into s_dir and walked
- * from there, so an MADT that fails validation can be skipped and the
- * walk resumed. */
 static u64 find_madt(const struct rsdp *r)
 {
-    /* Rev-2+ firmware also carries the XSDT.  Use it when the RSDP's own
-     * extended checksum holds up, else fall back to the RSDT; a broken
-     * field in one path must not lose the other. */
     if (r->revision >= 2 && r->xsdt && r->length >= sizeof(struct rsdp) &&
         r->length <= 0x1000 && sum_ok(r, r->length)) {
         if (read_table(r->xsdt, "XSDT", s_dir, sizeof(s_dir))) {
@@ -313,7 +254,6 @@ static u64 find_madt(const struct rsdp *r)
     return 0;
 }
 
-/* ---- MADT ---- */
 
 static bool ap_id_seen(u32 id)
 {
@@ -328,44 +268,27 @@ static void parse_madt(const struct sdt_hdr *madt)
     u32 total = madt->length;
     if (total < MADT_BODY_MIN) return;
 
-    /* p+36: LAPIC MMIO address, p+40: flags.  The address itself is
-     * ignored on purpose: the SDM makes MSR_IA32_APIC_BASE authoritative,
-     * and apic_init() reads it from there. */
 
     for (u32 off = MADT_BODY_MIN; off + 2 <= total; ) {
         u8 type = p[off], len = p[off + 1];
         if (len < 2 || off + len > total) break; /* malformed: stop here */
 
         if (type == 0 && len >= 8) {
-            /* Processor Local APIC: id u8 @3, flags u32 @4 */
             u32 id = p[off + 3], flags = rd32(p + off + 4);
-            /* bit0 = enabled; bit1 = "online capable" (ACPI 6.3 uses it for
-             * processors the firmware hasn't enabled yet but hands to the
-             * OS) — take either, like Linux's MADT_APIC_SAPIC_ENABLED check
-             * over both bits. */
             if ((flags & 3) && !ap_id_seen(id) && s_ap_count < MAX_CPUS)
                 s_ap_ids[s_ap_count++] = id;
         } else if (type == 9 && len >= 16) {
-            /* Processor Local x2APIC: id u32 @4, flags u32 @8 */
             u32 id = rd32(p + off + 4), flags = rd32(p + off + 8);
             if ((flags & 3) && !ap_id_seen(id) && s_ap_count < MAX_CPUS)
                 s_ap_ids[s_ap_count++] = id;
         } else if (type == 1 && len >= 12 && !s_ioapic_base) {
-            /* IOAPIC: address u32 @4 — first one wins (the kernel routes
-             * all IRQs through a single IOAPIC anyway). */
             s_ioapic_base = rd32(p + off + 4);
         }
         off += len;
     }
 }
 
-/* ---- FADT ("FACP"): Fixed ACPI Description Table ----------------------- */
 
-/* Only the fields we need: header + PM1a_CNT_BLK.  The legacy field is a
- * 32-bit I/O port at 0x40; rev >= 2 adds the X_PM1a_CNT_BLK GAS at 0xac
- * (space_id at 0xac, address at 0xb0).  The old offsets here (0x34/0x64)
- * were wrong by the whole v1 block: 0x34 is ACPI_ENABLE and 0x64 is
- * FLUSH_SIZE, so power-off read a garbage port and silently halted. */
 struct fadt {
     struct sdt_hdr h;                  /* 0x00..0x23 */
     u8  _skip_24_27[4];                /* 0x24 FIRMWARE_CTRL */
@@ -387,7 +310,6 @@ struct fadt {
     u64 gas_address;                   /* 0xb0 */
 } __attribute__((packed));
 
-/* Walk XSDT/RSDT for the FADT and return its physical address, or 0. */
 static u64 find_fadt(const struct rsdp *r)
 {
     if (r->revision >= 2 && r->xsdt && r->length >= sizeof(struct rsdp) &&
@@ -414,16 +336,11 @@ static u64 find_fadt(const struct rsdp *r)
     return 0;
 }
 
-/* Parse the copied FADT into s_pm1a_cnt.  Prefers the rev 2+ GAS address
- * when its space is SystemIO (1), else falls back to the rev 1 port. */
 static void parse_fadt(void)
 {
     const struct fadt *f = (const struct fadt *)s_madt;
     u32 len = f->h.length;
 
-    /* s_madt is reused for the MADT, so never read past the FADT's own
-     * length: a short rev-1 table would otherwise inherit MADT bytes as
-     * "GAS" fields and yield a garbage PM1a_CNT port. */
     s_pm1a_cnt = 0;
     if (len >= 0xb8 && f->gas_space_id == 1 && f->gas_address)
         s_pm1a_cnt = (u32)f->gas_address;      /* X_PM1a_CNT_BLK GAS */
@@ -437,7 +354,6 @@ static void parse_fadt(void)
           f->h.revision, s_pm1a_cnt, s_smi_cmd, s_acpi_enable);
 }
 
-/* Copy and validate the DSDT at `pa`; returns its length or 0. */
 static u32 read_dsdt(u64 pa)
 {
     if (!pa) return 0;
@@ -454,9 +370,6 @@ static u32 read_dsdt(u64 pa)
     return t->length;
 }
 
-/* Extract the first integer of DSDT \_S5 -- the SLP_TYP value for S5.
- * AML shape: NameOp [RootChar] "_S5" PackageOp PkgLength NumElements
- * <first element>, where the element is Zero/One/Byte/Word/DWord. */
 static u8 dsdt_s5_slp_typ(u32 len)
 {
     for (u32 i = 0; i + 8 < len; i++) {
@@ -471,7 +384,6 @@ static u8 dsdt_s5_slp_typ(u32 len)
         s_slp_typ_dsdt = true;
         j++;
         if (j >= len) continue;
-        /* PkgLength: low 6 bits plus (lead >> 6) extra bytes. */
         j += 1 + (s_dsdt[j] >> 6);
         if (j >= len) continue;
         j++; /* NumElements */
@@ -521,8 +433,6 @@ void acpi_init(void)
         kprintf("[acpi] RSDP %p rev %u, no MADT — AP enumeration will probe\n",
                 (void *)r, r->revision);
     }
-    /* FADT is optional: when missing or unparseable, s_pm1a_cnt stays 0
-     * and poweroff falls back to a hard halt. */
     u64 fadt_pa = find_fadt(r);
     if (fadt_pa) {
         parse_fadt();
@@ -538,15 +448,11 @@ u32 acpi_pm1a_cnt(void)
     return s_pm1a_cnt;
 }
 
-/* S5 SLP_TYP value from the DSDT \_S5 package (defaults to 5). */
 u8 acpi_slp_typ(void)
 {
     return s_slp_typ;
 }
 
-/* Put the PM block into ACPI mode (SCI_EN, PM1a_CNT bit 0) when the FADT
- * says which SMI_CMD value does it.  Firmware that boots with SCI_EN
- * already set is left alone; QEMU starts with it clear. */
 void acpi_enable_pm(void)
 {
     if (!s_pm1a_cnt || !s_smi_cmd || !s_acpi_enable)

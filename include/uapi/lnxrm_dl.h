@@ -14,13 +14,6 @@
  * limitations under the License.
  */
 
-/* The dlopen/dlclose ABI between libulib and ld.so.
- *
- * ld.so carries no PT_DYNAMIC and cannot relocate itself, so it cannot
- * export a normal symbol.  libulib instead defines one global vtable; the
- * loader fills it before returning to the program, and the public
- * dlopen/dlsym/dlclose/dlerror wrappers in libulib dispatch through it.
- */
 #pragma once
 #include <types.h>
 
@@ -28,8 +21,6 @@
 extern "C" {
 #endif
 
-/* Linux's RTLD_* values; RTLD_LAZY/NOW are accepted but binding is always
- * eager in this loader, and RTLD_NOLOAD/DEEPBIND are not implemented. */
 #define LNXRM_RTLD_LAZY     0x0001
 #define LNXRM_RTLD_NOW      0x0002
 #define LNXRM_RTLD_NOLOAD   0x0004

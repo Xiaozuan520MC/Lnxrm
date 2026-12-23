@@ -14,13 +14,6 @@
  * limitations under the License.
  */
 
-/* procfs: the kernel's own view of itself.  Every file is generated on
- * read (seq_file), never stored; a lookup builds a small node that names
- * what the path means, and the sequence fills the buffer from the live
- * kernel tables.  Deliberately out of scope: kallsyms/kcore/sysrq/kmsg
- * (no symbol table, no raw memory, no log device) and loadavg (a real
- * sliding average needs the sampler; a runqueue-length instant would be a
- * fabricated number). */
 #include <sys/vfs.h>
 #include <sys/sched.h>
 #include <sys/dev.h>
@@ -32,6 +25,7 @@
 #include <fs/disk.h>
 #include <mm/mm.h>
 #include <mm/vma.h>
+#include <mm/pagecache.h>
 #include <console.h>
 #include <boot.h>
 #include <cpu.h> /* jiffies, HZ */
@@ -70,13 +64,10 @@ struct proc_node {
     u16 pad;
     u32 pid;
     u32 fd;
-    /* maps hands out one VMA per record; the snapshot (and the mapped
-     * file's path) is copied under the mm lock, then printed without it. */
     struct vma snap;
     char snap_path[128];
 };
 
-/* ---------------- node helpers ---------------- */
 
 static u32 parse_u32(const char *s, bool *ok)
 {
@@ -104,8 +95,6 @@ static void fmt_u32(char *b, u32 v)
     b[j] = 0;
 }
 
-/* Copy one path component into `seg`; answers the rest with slashes
- * skipped ("" at the end). */
 static const char *seg_next(const char *p, char *seg, size_t n)
 {
     size_t i = 0;
@@ -290,7 +279,6 @@ static void proc_vn(struct vnode *vn, const struct proc_node *n)
     vn->ro = (vn->mode & 0222) == 0;
 }
 
-/* ---------------- lookup / readdir ---------------- */
 
 static int proc_lookup(void *mnt, const char *path, struct vnode *vn)
 {
@@ -446,13 +434,10 @@ static int proc_getdent(void *mnt, void *dirnode, u64 *cookie, struct dirent_out
     return 0;
 }
 
-/* ---------------- sequences ---------------- */
 
 static i64 proc_btime;
 static bool proc_btime_ok;
 
-/* Boot time is sampled once: the clock and the tick counter advance at
- * once, so every later read must report the same instant. */
 static i64 btime_value(void)
 {
     if (!proc_btime_ok) {
@@ -524,15 +509,21 @@ static int show_meminfo(struct seq_file *m)
 {
     u64 total = pmm_total_bytes();
     u64 freeb = pmm_free_bytes();
+    u64 avail = mm_available_pages() * PAGE_SIZE;
     seq_printf(m, "MemTotal:       %lu kB\n", total / 1024);
     seq_printf(m, "MemFree:        %lu kB\n", freeb / 1024);
-    seq_printf(m, "MemAvailable:   %lu kB\n", freeb / 1024);
-    /* No page cache / swap accounting in this kernel: the two lines are
-     * 0 because the categories do not exist, not because they measure 0. */
+    seq_printf(m, "MemAvailable:   %lu kB\n", avail / 1024);
     seq_printf(m, "Buffers:        0 kB\n");
-    seq_printf(m, "Cached:         0 kB\n");
+    seq_printf(m, "Cached:         %lu kB\n", pagecache_pages() * (PAGE_SIZE / 1024));
     seq_printf(m, "SwapTotal:      0 kB\n");
     seq_printf(m, "SwapFree:       0 kB\n");
+    seq_printf(m, "WatermarkMin:   %lu pages\n", (unsigned long)mm_watermark(0));
+    seq_printf(m, "WatermarkLow:   %lu pages\n", (unsigned long)mm_watermark(1));
+    seq_printf(m, "WatermarkHigh:  %lu pages\n", (unsigned long)mm_watermark(2));
+    seq_printf(m, "FilePages:      %u pages\n",
+               (unsigned)lru_file_pages());
+    seq_printf(m, "AnonPages:      %u pages\n",
+               (unsigned)lru_anon_pages());
     return 0;
 }
 
@@ -641,8 +632,6 @@ static int show_partitions(struct seq_file *m)
 
 static int show_interrupts(struct seq_file *m)
 {
-    /* One column per online CPU: which core actually took each line's
-     * interrupts is what IRQ affinity changes. */
     u32 ncpu = smp_online_count();
     if (ncpu > MAX_CPUS) ncpu = MAX_CPUS;
     seq_printf(m, "           ");
@@ -658,9 +647,6 @@ static int show_interrupts(struct seq_file *m)
     return 0;
 }
 
-/* /proc/irq/<n>/smp_affinity: the effective destination of one line, as a
- * hex CPU mask.  v1 delivers to one CPU per line, so the read-back is
- * always a single bit even when a multi-bit mask was written. */
 static int show_irq_affinity(struct seq_file *m)
 {
     struct proc_node *n = m->priv;
@@ -677,10 +663,6 @@ static int show_buddyinfo(struct seq_file *m)
     return 0;
 }
 
-/* Per-device I/O totals, in Linux's /proc/diskstats column order (the
- * fields this kernel does not measure read as 0).  The counters are bumped
- * by blk_io_read()/blk_io_write(), i.e. once per transfer that really
- * reached a driver. */
 static int show_diskstats(struct seq_file *m)
 {
     for (int i = 0; i < blkdev_count(); i++) {
@@ -710,12 +692,10 @@ static int show_iostat(struct seq_file *m)
     return 0;
 }
 
-/* P0: aggregate per-CPU lock acquisition/contention counters.  A rising
- * spin_slow/mutex_slow ratio is what says which phase needs the next
- * lock split; the numbers are advisory, not an ABI. */
 static int show_lockstat(struct seq_file *m)
 {
     u64 fast = 0, slow = 0, mlock = 0, mslow = 0;
+    u64 deferred = 0, kpre = 0;
     u32 n = smp_online_count();
     for (u32 i = 0; i < n; i++) {
         struct cpu_info *c = cpu_info_at(i);
@@ -724,15 +704,18 @@ static int show_lockstat(struct seq_file *m)
         slow += c->spin_slow;
         mlock += c->mutex_lock;
         mslow += c->mutex_slow;
+        deferred += c->preempt_deferred;
+        kpre += c->preempt_kernel;
     }
     seq_printf(m, "spin_fast %lu\n", (unsigned long)fast);
     seq_printf(m, "spin_slow %lu\n", (unsigned long)slow);
     seq_printf(m, "mutex_lock %lu\n", (unsigned long)mlock);
     seq_printf(m, "mutex_slow %lu\n", (unsigned long)mslow);
+    seq_printf(m, "preempt_deferred %lu\n", (unsigned long)deferred);
+    seq_printf(m, "preempt_kernel %lu\n", (unsigned long)kpre);
     return 0;
 }
 
-/* ---- pid files ---- */
 
 static int show_pid_status(struct seq_file *m, struct task *t)
 {
@@ -759,19 +742,13 @@ static int show_pid_status(struct seq_file *m, struct task *t)
     seq_printf(m, "SigBlk:\t%lx\n", (unsigned long)t->sig_blocked);
     seq_printf(m, "SigIgn:\t%lx\n", (unsigned long)ign);
     seq_printf(m, "SigCgt:\t%lx\n", (unsigned long)cgt);
-    /* One counter, two Linux names: every switch-out is voluntary here --
-     * the scheduler has no involuntary-preemption record per task. */
     seq_printf(m, "voluntary_ctxt_switches:\t%lu\n",
-               (unsigned long)t->nvcsw);
-    seq_printf(m, "nonvoluntary_ctxt_switches:\t0\n");
+               (unsigned long)(t->nvcsw - t->nivcsw));
+    seq_printf(m, "nonvoluntary_ctxt_switches:\t%lu\n",
+               (unsigned long)t->nivcsw);
     return 0;
 }
 
-/* The 52 fields of Linux's /proc/<pid>/stat, in order.  Every number is
- * either measured by this kernel or an explicit 0 for a statistic it does
- * not keep (child times/faults, swap, address-program bounds); the
- * scheduler-dependent ones describe what this scheduler actually does:
- * policy SCHED_OTHER, nice 0, one run queue per CPU. */
 static int show_pid_stat(struct seq_file *m, struct task *t)
 {
     char comm[16];
@@ -819,8 +796,6 @@ static int show_pid_fd(struct seq_file *m, struct proc_node *n, struct task *t)
     u64 flags;
     char pbuf[128];
     bool have = false;
-    /* The table lock covers the removal too, so a non-NULL slot here is a
-     * live file: close() could only have taken it out under this lock. */
     spin_lock_irqsave(&t->files->lock, &flags);
     struct file *f = t->files->fds[n->fd];
     if (f) {
@@ -916,7 +891,6 @@ static struct seq_operations proc_seq_ops = {
     .show = proc_seq_show,
 };
 
-/* ---- maps: one VMA per record ---- */
 
 static void *proc_maps_start(struct seq_file *m, u64 *pos)
 {
@@ -970,7 +944,6 @@ static struct seq_operations proc_maps_ops = {
     .show = proc_maps_show,
 };
 
-/* ---------------- fs_ops doors ---------------- */
 
 static int proc_open_node(void *mnt, void *node, void **ctx, int flags)
 {
@@ -1001,9 +974,6 @@ static long proc_write_ctx(void *mnt, void *node, void *ctx, u64 off,
     (void)ctx;
     struct proc_node *pn = node;
     if (pn->file == PF_IRQ_AFFINITY) {
-        /* One hex CPU mask, the shape Linux accepts.  The line is
-         * re-routed immediately: mask -> reprogram -> unmask, so no
-         * interrupt in flight is delivered to the old CPU. */
         if (off != 0 || !buf || !n || n >= 32) return LNXRM_EINVAL;
         char tmp[32];
         memcpy(tmp, buf, n);

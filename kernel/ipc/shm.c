@@ -14,11 +14,6 @@
  * limitations under the License.
  */
 
-/* shm_open(37) / shm_unlink(38): named shared-memory objects.  Each name
- * binds to ONE struct file and every open hands out a reference to it, so
- * filepage.c's shared-frame cache and fork both keep mappings on one frame.
- * The table entry holds one reference that only shm_unlink() drops, so the
- * object survives every close; LNXRM_SHM_MAX_OBJECTS answers ENOSPC. */
 #include <sys/shm.h>
 #include <sys/vfs.h>
 #include <sys/spinlock.h>
@@ -26,10 +21,6 @@
 #include <console.h> /* memset / memcpy / strlen / strcmp / kprintf */
 #include <mm/mm.h>   /* kmalloc / kfree */
 
-/* sys/vfs.h's O_CREAT/O_EXCL are what this file tests `flags` against;
- * uapi/lnxrm_abi.h's LNXRM_O_* are what userland passes, because userland
- * cannot include sys/vfs.h.  The two pairs are maintained by hand in two
- * headers, so pin them here rather than trusting that. */
 LNXRM_STATIC_ASSERT(LNXRM_O_CREAT == O_CREAT && LNXRM_O_EXCL == O_EXCL,
                     "shm_open flags: abi and vfs.h disagree");
 
@@ -73,21 +64,12 @@ static void shm_remove(struct shm_ent *e)
     if (*p) *p = e->next;
 }
 
-/* ---- the vnode's four doors ---- */
 
 static u64 shm_size(void *mnt, void *node)
 {
-    /* Fixed at creation, so this is also what sys_stat and MAP_SHARED
-     * write-back see: the object never grows and never shrinks. */
     return ((struct shm_ent *)node)->size;
 }
 
-/* The reader exists for kernel/mm/filepage.c, which asks for one page at a
- * page-aligned offset on the FIRST touch of that offset and never again (a
- * cached frame is served straight from the cache after that).  The frame is
- * zeroed before this is called, so zero-filling the request is what makes an
- * untouched object read as all zeroes -- and the returned count is never
- * above LNXRM_SHM_MAX_SIZE (1 GiB), which keeps it inside `int`. */
 static int shm_node_read(void *mnt, void *node, u64 off, void *buf, size_t n)
 {
     struct shm_ent *e = node;
@@ -98,24 +80,12 @@ static int shm_node_read(void *mnt, void *node, u64 off, void *buf, size_t n)
     return (int)left;
 }
 
-/* Store nothing, answer success: the mapped frames ARE the object's bytes,
- * so a write-back has nowhere to put them and no reason to try.  This is the
- * door vma_writeback() walks, and answering `n` is what lets it clear PG_D
- * and count the page instead of retrying it forever.  Deliberately NOT an
- * error: the mapping is writable by design, and refusing the flush would
- * leave every shared page dirty until exit. */
 static int shm_node_write(void *mnt, void *node, u64 off, const void *buf, size_t n)
 {
     if (n > 0x7fffffffU) return 0; /* `int` return: nothing this big is mapped */
     return (int)n;
 }
 
-/* The entry's release door.  Runs EXACTLY once -- vfs_close_file()'s
- * refcount gate sits in front of reg_close(), which is what calls it -- and
- * only when the file's last reference has gone.  The entry's own reference
- * is dropped solely by shm_unlink(), so by the time we are here the name has
- * always already left the table; taking it out again costs one chain walk
- * and keeps the "cannot happen" honest rather than assumed. */
 static void shm_close_node(void *mnt, void *node)
 {
     struct shm_ent *e = node;
@@ -137,8 +107,6 @@ static void shm_close_node(void *mnt, void *node)
     kfree(e);
 }
 
-/* All twelve fields spelled out: clang's -Wmissing-field-initializers (under
- * -Wextra) flags a partial one, so a NULL door is written as a NULL door. */
 static struct fs_ops shm_fs_ops = {
     .lookup = NULL,
     .getdent = NULL,
@@ -154,15 +122,6 @@ static struct fs_ops shm_fs_ops = {
     .freespace = NULL,
 };
 
-/* The descriptor's doors.  No read and no write on purpose: sys_read and
- * sys_write answer EBADF for a NULL door (the same answer a wrong pipe end
- * gets), which is the honest one here -- the pair would move the ONE cursor
- * every opener of this object shares, and a write has nowhere to go even if
- * they did.  The byte range stays reachable through mmap, vfs_pread and
- * vfs_pwrite, which take an explicit offset and never touch f->pos.
- *
- * close is reg_close, shared with every other regular flavour so the "hand the
- * node back, then free the vnode copy" rule has one implementation. */
 static struct file_ops shm_fops = {
     .read = NULL,
     .write = NULL,
@@ -170,8 +129,6 @@ static struct file_ops shm_fops = {
     .close = reg_close,
 };
 
-/* Build the ONE file an entry owns.  refcnt starts at 1: that is the
- * entry's own reference, and shm_open adds one more per descriptor. */
 static struct file *shm_file_new(struct shm_ent *e)
 {
     struct file *f = kmalloc(sizeof(*f));
@@ -198,21 +155,12 @@ static struct file *shm_file_new(struct shm_ent *e)
 
     memset(f, 0, sizeof(*f));
     f->ops = &shm_fops;
-    /* ONE access mode for the object, shared by every opener -- which is
-     * what lets mmap(MAP_SHARED | PROT_WRITE) clear sys_mmap's "is this
-     * descriptor open for writing?" check whoever created the object.  It
-     * is also why shm_open's O_RDONLY/O_WRONLY/O_RDWR are ignored: there is
-     * no per-opener mode to record. */
     f->flags = O_RDWR;
     f->refcnt = 1; /* the entry's reference */
     f->priv = vn; /* priv set, drv left NULL by the memset above */
     return f;
 }
 
-/* Canonical form: drop leading slashes (POSIX spells the name "/x"), refuse
- * what is left if it is empty or still contains one, and bound it.  "/x" and
- * "x" therefore name ONE object; "x/y" is EINVAL rather than an object whose
- * name looks like a path it is not. */
 static long shm_norm(const char *in, char out[LNXRM_SHM_NAME_MAX])
 {
     if (!in || !in[0]) return LNXRM_EINVAL;
@@ -227,22 +175,14 @@ static long shm_norm(const char *in, char out[LNXRM_SHM_NAME_MAX])
     return 0;
 }
 
-/* shm_open(name, flags, size) -> descriptor. */
 long sys_shm_open(const char *name, int flags, u64 size)
 {
     char key[LNXRM_SHM_NAME_MAX];
     long rc = shm_norm(name, key);
     if (rc < 0) return rc;
 
-    /* The access mode is not a choice (shm_file_new), so the POSIX create
-     * pair is all that can be asked for: O_RDONLY/O_WRONLY/O_RDWR are
-     * accepted for source compatibility and ignored, and every other bit is
-     * refused rather than silently dropped. */
     if (flags & ~(O_CREAT | O_EXCL | O_WRONLY | O_RDWR)) return LNXRM_EINVAL;
 
-    /* A descriptor slot BEFORE anything is created: an object nobody can be
-     * handed is worse than a refusal.  Nothing below blocks or sleeps, so
-     * the slot found here is still free when it is filled. */
     int slot = -1;
     for (int i = 0; i < NR_FDS; i++)
         if (!current->files->fds[i]) {
@@ -253,7 +193,6 @@ long sys_shm_open(const char *name, int flags, u64 size)
 
     u64 iflags;
 
-    /* ---- hit ---- */
     spin_lock_irqsave(&shm_lock, &iflags);
     struct shm_ent *e = shm_find(key);
     if (e) {
@@ -261,9 +200,6 @@ long sys_shm_open(const char *name, int flags, u64 size)
             spin_unlock_irqrestore(&shm_lock, iflags);
             return LNXRM_EEXIST;
         }
-        /* THE descriptor reference.  Every opener of one object holds the
-         * same struct file, which is the whole reason two mappings share a
-         * frame: kernel/mm/filepage.c keys on this pointer. */
         struct file *f = e->file;
         __sync_fetch_and_add(&f->refcnt, 1);
         spin_unlock_irqrestore(&shm_lock, iflags);
@@ -272,20 +208,11 @@ long sys_shm_open(const char *name, int flags, u64 size)
     }
     spin_unlock_irqrestore(&shm_lock, iflags);
 
-    /* ---- miss ---- */
     if (!(flags & O_CREAT)) return LNXRM_ENOENT;
     if (!size) return LNXRM_EINVAL;
     if (size > LNXRM_SHM_MAX_SIZE) return LNXRM_ENOMEM;
-    /* Rounded so every mapped page lies wholly inside the object, which is
-     * what keeps shm_node_read from ever having to answer a short count for
-     * a page the demand pager asked for whole.  The cap above is a multiple
-     * of PAGE_SIZE, so the round-up cannot push past it. */
     size = ALIGN_UP(size, PAGE_SIZE);
 
-    /* Allocated OUTSIDE the lock on purpose: kmalloc takes a lock of its own
-     * and this runs with interrupts off, so nesting it under shm_lock would
-     * be an ordering nobody has proven.  The price is re-checking for a
-     * creator that published the same name while we were allocating. */
     struct shm_ent *ne = kmalloc(sizeof(*ne));
     if (!ne) return LNXRM_ENOMEM;
     memset(ne, 0, sizeof(*ne));
@@ -301,11 +228,6 @@ long sys_shm_open(const char *name, int flags, u64 size)
     spin_lock_irqsave(&shm_lock, &iflags);
     e = shm_find(key);
     if (e) {
-        /* Somebody won the race.  Theirs is the object; ours never entered
-         * the table, so no close path will ever run for it -- free the
-         * wrapper directly instead of through vfs_close_file(), which would
-         * run close_node on an entry shm_live never counted (the shape
-         * pipe_new's failure unwind uses for the same reason). */
         struct file *f = e->file;
         __sync_fetch_and_add(&f->refcnt, 1);
         spin_unlock_irqrestore(&shm_lock, iflags);
@@ -323,8 +245,6 @@ long sys_shm_open(const char *name, int flags, u64 size)
         return LNXRM_ENOSPC;
     }
 
-    /* Publish.  The file's refcnt of 1 is the ENTRY's reference -- the one
-     * only shm_unlink() drops -- and the +1 below is this descriptor's. */
     ne->linked = true;
     ne->file = nf;
     __sync_fetch_and_add(&nf->refcnt, 1);
@@ -340,8 +260,6 @@ long sys_shm_open(const char *name, int flags, u64 size)
     return slot;
 }
 
-/* shm_unlink(name): the name goes now, the object goes when its last
- * reference does. */
 long sys_shm_unlink(const char *name)
 {
     char key[LNXRM_SHM_NAME_MAX];
@@ -359,10 +277,6 @@ long sys_shm_unlink(const char *name)
     spin_unlock_irqrestore(&shm_lock, iflags);
     if (!e) return LNXRM_ENOENT;
 
-    /* The entry's OWN reference -- outside the lock, because the last one
-     * runs shm_close_node(), which takes it.  `e` is unreachable from the
-     * table now and its `file` never changes after creation, so reading it
-     * here needs no lock of its own. */
     vfs_close_file(e->file);
     return 0;
 }

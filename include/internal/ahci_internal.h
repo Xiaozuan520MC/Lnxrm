@@ -14,10 +14,6 @@
  * limitations under the License.
  */
 
-/* The seam between ahci.c (probe/bring-up/publish), ahci_cmd.c (FIS,
- * command submission, port probe steps) and ahci_irq.c (completion
- * interrupt + IOAPIC route).  Registers, command structures and the
- * interrupt bookkeeping are shared here; nothing else is. */
 #pragma once
 #include <pci.h>
 #include <io.h>
@@ -28,16 +24,12 @@
 #include <cpu.h>
 #include <apic.h> /* IOAPIC routing for the completion interrupt */
 
-/* AHCI generic registers */
 #define AHCI_GHC 0x04u
 #define AHCI_PI  0x0Cu
 #define GHC_ARE  (1u << 31)
 #define GHC_HR   1u
-/* GHC.IE is the HBA's master interrupt switch. With it clear the port
- * may raise PxIS all it likes -- nothing reaches the PCI wire. */
 #define GHC_IE   (1u << 1)
 
-/* Port register offsets */
 #define P_CLB  0x00u
 #define P_CLBU 0x04u
 #define P_FB   0x08u
@@ -51,24 +43,20 @@
 #define P_SACT 0x34u
 #define P_CI   0x38u
 
-/* PORT_CMD bits */
 #define PORT_CMD_ST  (1u << 0)  /* START */
 #define PORT_CMD_FRE (1u << 4)  /* FIS receive enable */
 #define PORT_CMD_FR  (1u << 14) /* FIS receive running */
 #define PORT_CMD_CR  (1u << 15) /* command list running */
 
-/* AHCI command header opts bits -- from Linux ahci.h */
 #define AHCI_CMD_CLR_BUSY (1u << 10)
 #define AHCI_CMD_WRITE    (1u << 6)
 #define IS_TFES           (1u << 30)
 
-/* ---- timeouts ---- */
 #define AHCI_LINK_TIMEOUT_MS 5000 /* PHY link training (DET==1) */
 #define AHCI_STOP_TIMEOUT_MS 100  /* CR / FR drain after ST/FRE clear */
 #define AHCI_TFD_TIMEOUT_MS  3000 /* device idle before a command */
 #define AHCI_CMD_TIMEOUT_MS  5000 /* PxCI clear (command completion) */
 
-/* Command header -- 32 bytes, all u32 fields to avoid packing issues. */
 typedef struct __attribute__((packed)) {
     u32 opts;    /* [4:0] FIS len, [6] write, [10] clr busy, [15:16] prdt_len */
     u32 prdbc;   /* physical byte count transferred */
@@ -97,16 +85,11 @@ struct AhciPort {
     CmdHdr *clb;
     void *fis;
     CmdTbl *ct;
-    /* written only by the completion interrupt, read only by the CPU
-     * waiting for that interrupt.  `irq_is` keeps the PxIS value the ISR
-     * saw, because W1C destroys it and issueCmd()'s verdict needs IS_TFES
-     * to survive the clear. */
     volatile u32 irq_is;
     volatile bool irq_done;
     volatile u64 irq_cnt;
 };
 
-/* Completion-interrupt bookkeeping (defined in ahci.c). */
 extern struct AhciPort *irq_ports[32]; /* ports with PxIM armed */
 extern int irq_port_n;
 extern int ahci_irq_line;    /* routed GSI, -1 == polling only */
@@ -119,7 +102,6 @@ static inline u32 pxRd(volatile u8 *px, u32 off)
 static inline void pxWr(volatile u8 *px, u32 off, u32 v)
 { *(volatile u32 *)(px + off) = v; }
 
-/* ---- ahci_cmd.c ---- */
 u64 deadlineMs(int ms);
 bool overdue(u64 deadline);
 void dmaCoherent(const void *p, u32 bytes);

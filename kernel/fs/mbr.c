@@ -14,23 +14,15 @@
  * limitations under the License.
  */
 
-/* MBR Partition Table Parser */
 #include <fs/disk.h>
 #include <sys/vfs.h>
 #include <console.h>
 #include <mm/mm.h>
 
-/* Virtual partition device for reading partition contents */
 struct part_dev {
     struct blkdev *parent;
     u32 start_lba;
     u32 size_sectors;
-    /* The name lives in the object that uses it, not in a file-scope buffer.
-     * blkdev.name is a plain pointer, and one `static char[16]` meant every
-     * partition of every device resolved to the *same* string: enumerate two
-     * partitions (or a second disk) and the mount table and the logs start
-     * reporting one name for all of them.  It also ties the string's
-     * lifetime to the blkdev that points at it. */
     char name[16];
 };
 
@@ -48,14 +40,8 @@ static int part_write(struct blkdev *dev, u64 lba, u32 count, const void *buf)
     return blk_io_write(pd->parent, pd->start_lba + lba, count, buf);
 }
 
-/* hard ceiling on the extended-partition chain walked at parse time.
- * A legal EBR chain always moves forward through the disk, so the bound is
- * about hostile tables, not real layouts. */
 #define EBR_CHAIN_MAX 32
 
-/* Record one validated entry in `out`.  `idx` is only for the log line.
- * Returns false (and prints why) when the entry lies off the disk or is
- * empty-sized: range violations die here, not at I/O time. */
 static bool mbr_take(struct blkdev *dev, struct mbr_info *out, u8 status, u8 type, u64 lba,
                      u32 count, const char *idx)
 {
@@ -80,7 +66,6 @@ static bool mbr_take(struct blkdev *dev, struct mbr_info *out, u8 status, u8 typ
     return true;
 }
 
-/* Read one EBR-sector table entry out of a raw MBR/EBR sector. */
 static struct mbr_entry *mbr_slot(const u8 *sector, int slot)
 {
     return (struct mbr_entry *)(sector + MBR_PARTITION_TABLE_OFFSET +
@@ -103,13 +88,11 @@ int mbr_parse(struct blkdev *dev, struct mbr_info *out)
     kprintf("[mbr] parsing MBR on %s (%llu sectors, %llu MB)\n", dev->name, dev->num_sectors,
             dev->num_sectors / 2048);
 
-    /* Read sector 0 (MBR) */
     if (blk_io_read(dev, 0, 1, sector)) {
         kprintf("[mbr] failed to read sector 0\n");
         return LNXRM_EFAIL;
     }
 
-    /* Check signature */
     u16 sig = *(u16 *)(sector + 510);
     if (sig != MBR_SIGNATURE) {
         kprintf("[mbr] invalid signature 0x%04X (expected 0xAA55)\n", sig);
@@ -122,13 +105,11 @@ int mbr_parse(struct blkdev *dev, struct mbr_info *out)
 
     kprintf("[mbr] signature OK (0xAA55)\n");
 
-    /* Parse the primary table. */
     u32 ext_lba = 0;
     for (int i = 0; i < 4; i++) {
         struct mbr_entry *e = mbr_slot(sector, i);
         if (e->type == PART_TYPE_NONE) continue;
         char idx[16];
-        /* no snprintf in the kernel: "partition <slot>" by hand */
         memcpy(idx, "partition ", 10);
         idx[10] = (char)('0' + i);
         idx[11] = 0;
@@ -138,10 +119,6 @@ int mbr_parse(struct blkdev *dev, struct mbr_info *out)
         if (mbr_is_ext(e->type) && !ext_lba) ext_lba = e->lba_first;
     }
 
-    /* extended partitions hold a chain of EBRs, one logical
-     * partition each in that EBR's entry 0 and a forward link in entry 1
-     * relative to the EBR itself.  The old parser stopped at the primaries,
-     * so every logical partition was silently invisible. */
     u32 ebr = ext_lba;
     for (u32 depth = 0; ebr && depth < EBR_CHAIN_MAX; depth++) {
         if ((u64)ebr >= dev->num_sectors || blk_io_read(dev, ebr, 1, sector)) {
@@ -152,7 +129,6 @@ int mbr_parse(struct blkdev *dev, struct mbr_info *out)
             kprintf("[mbr] EBR at sector %u: no signature -- chain cut\n", ebr);
             break;
         }
-        /* no snprintf: "ebr<chain depth>" by hand */
         char idx[16];
         memcpy(idx, "ebr", 3);
         u32 d = depth;
@@ -168,14 +144,11 @@ int mbr_parse(struct blkdev *dev, struct mbr_info *out)
             mbr_take(dev, out, l->status, l->type, (u64)ebr + l->lba_first, l->sectors_count,
                      idx);
         if (n->type != PART_TYPE_NONE && !mbr_is_ext(n->type)) {
-            /* some tools put stray data in the link slot: not a chain */
             kprintf("[mbr] EBR at sector %u: entry 1 is not a link -- chain cut\n", ebr);
             break;
         }
         u32 next = (n->type == PART_TYPE_NONE || !mbr_is_ext(n->type)) ? 0 : n->lba_first;
         if (!next) break;
-        /* A link is relative, so it can only point forward; a "forward"
-         * hop that leaves the disk is a hostile table, cut here. */
         if ((u64)ebr + next >= dev->num_sectors) {
             kprintf("[mbr] EBR link at sector %u leaves the disk -- chain cut\n", ebr);
             break;
@@ -206,8 +179,6 @@ int mbr_get_partition(struct mbr_info *mbr, int index, struct blkdev *out_dev,
     pd->start_lba = mbr->parts[index].lba_first;
     pd->size_sectors = mbr->parts[index].sectors_count;
 
-    /* Build name manually since kernel doesn't have snprintf.  The suffix is
-     * decimal: partition 9 is "sda10", not "sda:". */
     int nlen = 0;
     const char *src = parent->name;
     while (*src && nlen < 12) pd->name[nlen++] = *src++;
@@ -222,10 +193,6 @@ int mbr_get_partition(struct mbr_info *mbr, int index, struct blkdev *out_dev,
     out_dev->read = part_read;
     out_dev->write = part_write;
     out_dev->drv = pd;
-    /* the caller's storage may be fresh kmalloc (vfs.c's mount probe)
-     * -- never assume it is zero.  The per-device lock and queue are born
-     * HERE, at the one place this object is built; blk_register() must not
-     * reset them, it can be handed an object that is already in use. */
     memset(&out_dev->io_lock, 0, sizeof(out_dev->io_lock));
     out_dev->req_head = NULL;
     out_dev->req_tail = NULL;
@@ -268,9 +235,6 @@ const char *mbr_type_name(u8 type)
     }
 }
 
-/* Read the first 128 bytes of GPT entry `index`.  That prefix carries the
- * type GUID and the first/last LBA; an entry can straddle a 512-byte sector
- * when a tool uses a larger entry size, so the tail is read too. */
 static bool gpt_read_entry(struct blkdev *dev, u64 array_lba, u32 entry_size,
                            u32 index, u8 *out)
 {
@@ -290,11 +254,6 @@ static bool gpt_read_entry(struct blkdev *dev, u64 array_lba, u32 entry_size,
     return true;
 }
 
-/* Parse the GPT entry array behind a protective MBR (type 0xEE).  The MBR's
- * 0xEE placeholder is not a filesystem and must never be registered, so
- * find_volume() calls this before any partition is published.  The 32-bit
- * LBA cap is the existing blkdev/struct mbr_info contract; a partition above
- * it is reported and skipped rather than wrapped. */
 int gpt_parse(struct blkdev *dev, struct mbr_info *out)
 {
     u8 hdr[512];

@@ -14,9 +14,6 @@
  * limitations under the License.
  */
 
-/* Kernel entropy and the /dev/{u,}random doors.  The generator is
- * xorshift128+ seeded once at boot; RDRAND/RDSEED, when present, are mixed
- * into every draw so a compromised state does not survive one call. */
 #include <sys/random.h>
 #include <sys/dev.h>
 #include <console.h>
@@ -65,8 +62,6 @@ static bool rdseed64(u64 *out)
 static u64 rotl64(u64 x, int n)
 { return (x << n) | (x >> (64 - n)); }
 
-/* xorshift128+; the state is seeded non-zero, and random_init() guarantees
- * that even when every entropy source answered 0. */
 static u64 rng_next(void)
 {
     u64 x = rng_s[0], y = rng_s[1];
@@ -85,9 +80,6 @@ static void rng_mix(u64 v)
     if (!rng_s[0] && !rng_s[1]) rng_s[0] = 1;
 }
 
-/* This function CHANGES __stack_chk_guard, so it must not carry a canary of
- * its own: the epilogue would compare the new global against the value
- * saved at entry and report a corruption that never happened. */
 __attribute__((no_stack_protector))
 void random_init(void)
 {
@@ -110,9 +102,6 @@ void random_init(void)
     if (!rng_s[1]) rng_s[1] = 0x123456789ABCDEFULL;
     (void)rng_next();
 
-    /* The stack canary is drawn once here: a fixed or predictable guard is
-     * worth nothing, and a global (not TLS) guard is deliberate -- ring 0's
-     * IA32_FS_BASE is user-controlled through arch_prctl. */
     extern u64 __stack_chk_guard;
     __stack_chk_guard = rng_next() | 1;
 }
@@ -136,7 +125,6 @@ void get_random_bytes(void *buf, size_t n)
     }
 }
 
-/* ---- /dev/urandom and /dev/random -------------------------------------- */
 
 static long rnd_read(struct dev *d, void *buf, size_t n)
 {
@@ -147,9 +135,6 @@ static long rnd_read(struct dev *d, void *buf, size_t n)
 
 static long rnd_write(struct dev *d, const void *buf, size_t n)
 {
-    /* Accepting and discarding writes is the least surprising answer; it
-     * keeps `dd of=/dev/urandom` from failing without pretending to stir
-     * the pool (there is no pool estimate to stir). */
     (void)d;
     (void)buf;
     return (long)n;

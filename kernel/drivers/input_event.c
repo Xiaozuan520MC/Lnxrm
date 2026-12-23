@@ -14,12 +14,6 @@
  * limitations under the License.
  */
 
-/* input_event.c: the unified input event queue, syscalls 39-40.  One
- * 63-slot stream over every producer (keyboard decode, PS/2 aux tail);
- * an overrun drops the NEW event and counts it in dropped.  Non-blocking:
- * pop answers -1 (EAGAIN), push never sleeps.  Waiters park under evq_lock
- * and are woken after it is dropped -- a run queue lock is never nested in
- * it. */
 #include <types.h>
 #include <sys/spinlock.h>
 #include <sys/input.h>
@@ -33,32 +27,11 @@ static volatile u32 ev_pushed, ev_dropped;
 static volatile u32 ev_keys, ev_rels, ev_btns, ev_wheels;
 static spinlock_t evq_lock = SPINLOCK_INIT;
 
-/* Queue-private state, both owned by the lock: seq gives every accepted
- * event its strictly-increasing id, and prev_buttons is the last mouse
- * packet's mask, the baseline BTN changes are measured against. */
 static u32 ev_seq;
 static u32 ev_prev_buttons;
 
-/* Wait list for input_wait(41): park-first singly linked list threaded
- * through task->wait_next, head-only.  Owned by evq_lock.  Producers add
- * no waiter; consumers enqueue themselves and park under the same lock
- * that producers drain, so an event cannot arrive between a consumer's
- * "queue empty" check and its park (no lost wakeup).  A producer evicts
- * exactly ONE waiter per accepted event -- the event itself stays in the
- * queue until the woken caller pops it, so an empty re-check loops back
- * to re-park or to the signal/timeout verdict instead of dead-locking. */
 static struct task *ev_waiters;
 
-/* One event takes a slot; the callers hold the lock, so this decides
- * only what a *full* queue means: the event that arrived last is the one
- * dropped, and the bookkeeping stays exact -- seq and the counters move
- * for accepted events only, so pushed_total remains the exact sum of the
- * by-type counters.
- *
- * When an event is accepted and a waiter is parked on ev_waiters, the
- * waiter is unlinked here (still under evq_lock) and returned via *wakee;
- * the caller wakes it AFTER dropping evq_lock, so runq_lock is never
- * taken while evq_lock is held. */
 static void evq_wake(struct task *wakees);
 
 static void evq_put(u32 type, int a, int b, u32 flags, struct task **wakee)
@@ -84,8 +57,6 @@ static void evq_put(u32 type, int a, int b, u32 flags, struct task **wakee)
     case INPUT_EV_WHEEL: __atomic_add_fetch(&ev_wheels, 1u, __ATOMIC_RELAXED); break;
     default: break; /* a producer lied about the type: it took a slot too */
     }
-    /* Evict exactly one waiter per accepted event; the event itself stays
-     * in the queue until the woken caller pops it. */
     if (ev_waiters && wakee) {
         struct task *t = ev_waiters;
         ev_waiters = t->wait_next;
@@ -104,10 +75,6 @@ void input_push_key(int key, u32 flags)
     evq_wake(wakees);
 }
 
-/* The keycode stream a compositor reads: a is the lnxrm_keys.h number,
- * b the 0/1/2 press state, flags the full INPUT_MOD_* recipe.  Counted in
- * the same `keys` bucket as INPUT_EV_KEY so pushed_total stays the exact
- * sum of the by-type counters (see struct lnxrm_input_info). */
 void input_push_keycode(int keycode, u32 value, u32 mods)
 {
     u64 f;
@@ -123,9 +90,6 @@ void input_push_mouse(int dx, int dy, u32 buttons, int wheel)
     u64 f;
     struct task *wakees = NULL;
     spin_lock_irqsave(&evq_lock, &f);
-    /* The baseline follows the wire no matter what the queue had room
-     * for: dropped events are lost, button state is not -- or the next
-     * packet would replay today's press as tomorrow's release. */
     bool changed = buttons != ev_prev_buttons;
     ev_prev_buttons = buttons;
     if (changed) evq_put(INPUT_EV_BTN, (int)buttons, 0, 0, &wakees);
@@ -146,11 +110,6 @@ void input_inject(const struct lnxrm_input_event *ev, u32 n)
     evq_wake(wakees);
 }
 
-/* Wake every waiter collected on the local list (built under evq_lock,
- * drained here with evq_lock dropped so sched_wake_task's run queue lock is
- * never nested inside it).  Each waiter rechecks events/signals/timeout
- * on wake and re-parks or returns -- a second consumer racing ahead that
- * drained the queue just loops back to re-park or time out. */
 static void evq_wake(struct task *wakees)
 {
     struct task *t = wakees;
@@ -162,10 +121,6 @@ static void evq_wake(struct task *wakees)
     }
 }
 
-/* Take the oldest event off the queue.  evq_lock must be held; returns
- * false when the queue is empty, otherwise fills *out and advances the
- * read index (the producer's write index is untouched, so a full queue
- * still reads as full and the producer keeps dropping new events). */
 static bool evq_take(struct lnxrm_input_event *out)
 {
     u32 r = ev_r;
@@ -184,11 +139,6 @@ long input_event_pop(struct lnxrm_input_event *out)
     return have ? 0 : -1;
 }
 
-/* Blocking pop for syscall 41 (input_wait).  Returns 1 with *out filled,
- * LNXRM_EINTR when an actionable signal lands, 0 on ms deadline, -EFAULT
- * when copying the event out fails.  ms==0 is the non-blocking pop shape
- * (1 event / LNXRM_EAGAIN); ms==(u64)-1 waits for an event or a signal
- * only (the tick never time-wakes a sleeper whose sleep_until is -1). */
 long input_event_wait(struct lnxrm_input_event *out, u64 ms)
 {
     /* ms==0: exactly the non-blocking pop that syscall 39 performs. */
@@ -199,14 +149,10 @@ long input_event_wait(struct lnxrm_input_event *out, u64 ms)
         return 1;
     }
 
-    /* Deadline in jiffies, mirroring nanosleep's tick rounding.  (u64)-1
-     * means "never": sched_tick's `jiffies >= sleep_until` can never be
-     * true, so only a producer or a signal wakes us. */
     const u64 until = ms == (u64)-1 ? (u64)-1
                                     : jiffies + ms * (u64)HZ / 1000 + 1;
 
     for (;;) {
-        /* Fast path: an event is already waiting. */
         {
             u64 f;
             struct lnxrm_input_event e;
@@ -219,7 +165,6 @@ long input_event_wait(struct lnxrm_input_event *out, u64 ms)
             }
         }
 
-        /* An actionable signal (not pending-but-ignored) cuts the wait. */
         {
             u64 ready = current->signal_pending & ~current->sig_blocked;
             bool interrupted = false;
@@ -232,16 +177,11 @@ long input_event_wait(struct lnxrm_input_event *out, u64 ms)
             if (interrupted) return LNXRM_EINTR;
         }
 
-        /* Time's up. */
         if (ms != (u64)-1 && (i64)(jiffies - until) >= 0) return 0;
 
-        /* Park: link onto the wait list under evq_lock, then sleep.
-         * The unlink-on-wake below keeps the list free of stale entries. */
         u64 f;
         struct lnxrm_input_event e;
         spin_lock_irqsave(&evq_lock, &f);
-        /* Recheck under the lock: a producer may have arrived between the
-         * unlocked checks above and this one. */
         if (evq_take(&e)) {
             spin_unlock_irqrestore(&evq_lock, f);
             if (copy_to_user(out, &e, sizeof(e)) < 0) return LNXRM_EFAULT;
@@ -255,9 +195,6 @@ long input_event_wait(struct lnxrm_input_event *out, u64 ms)
         spin_unlock_irqrestore(&evq_lock, f);
         schedule();
 
-        /* Woken (producer, signal, or tick).  Unlink ourselves from the
-         * wait list so a later producer never evicts a no-longer-sleeping
-         * task and starve a real waiter behind it. */
         spin_lock_irqsave(&evq_lock, &f);
         {
             struct task **p = &ev_waiters;
@@ -291,12 +228,6 @@ void input_event_stats(struct lnxrm_input_info *m)
 }
 
 #ifdef CONFIG_KTEST
-/* ktest-driven internal hooks: waitlist add/take atomicity.
- * Exercised with hand-built fake tasks (T_SLEEPING, off-runqueue until a
- * wake enqueues them exactly the way real sleepers are woken -- no tick
- * is running during ktest, and task_free_slot() unlinks a woken fake
- * before anything can pick it up).  This file's waitlist is separate from
- * the run queues; only sched_wake_task borrows the scheduler's dance. */
 struct task *input_waitlist_head_for_test(void)
 {
     return ev_waiters;

@@ -14,20 +14,12 @@
  * limitations under the License.
  */
 
-/* uart.c: 16550 UART driver (COM1) -- the kernel's primary console.
- *
- * The four lnxrm_uart_* entry points below are the entire ABI -- print.c /
- * isr.c / vfs.c / main.c declare them locally and call them.
- *
- * lnxrm_uart_init() runs once on the BSP before any other CPU exists and
- * `inited` is never written again, so a plain int is enough: no atomic is
- * needed for a flag only the boot CPU touches. */
 #include <types.h>
 #include <io.h>
+#include <sys/spinlock.h>
 
 #define COM1 0x3F8u
 
-/* 16550 register offsets */
 #define U_DATA 0 /* RBR / THR */
 #define U_IER  1
 #define U_FCR  2
@@ -35,7 +27,9 @@
 #define U_MCR  4
 #define U_LSR  5
 
-static int inited; /* output before lnxrm_uart_init() is dropped, as before */
+static int inited; /* output before lnxrm_uart_init() is dropped */
+
+static spinlock_t rx_lock = SPINLOCK_INIT;
 
 void lnxrm_uart_init(void)
 {
@@ -55,8 +49,6 @@ static void send_byte(u8 b)
     while (!(inb(COM1 + U_LSR) & 0x20)) /* LSR.THRE: holding register empty */
         __asm__ volatile("pause");
     outb(COM1 + U_DATA, b);
-    /* settle: an ISA-post style dummy read keeps QEMU's chardev backpressure
-     * happy during long bursts */
     (void)inb(0x84);
 }
 
@@ -73,7 +65,11 @@ static int recv_ready(void)
 
 int lnxrm_uart_trygetc(void)
 {
-    return recv_ready() ? (int)inb(COM1 + U_DATA) : -1;
+    u64 flags;
+    spin_lock_irqsave(&rx_lock, &flags);
+    int c = recv_ready() ? (int)inb(COM1 + U_DATA) : -1;
+    spin_unlock_irqrestore(&rx_lock, flags);
+    return c;
 }
 
 /* enable the RX interrupt so IRQ4 pushes bytes into the input queue */
