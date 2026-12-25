@@ -352,8 +352,11 @@ u64 pmm_alloc_order(int order)
         }
         u64 addr = ci->pcache[order][--ci->pcache_n[order]];
         __atomic_fetch_sub(&free_pg, 1UL << order, __ATOMIC_RELAXED);
-        if (order == 0 && addr < PMM_WINDOW_TOP)
-            __atomic_store_n(&page_meta[addr >> 12].refcount, 1, __ATOMIC_RELAXED);
+        if (order == 0 && addr < PMM_WINDOW_TOP) {
+            struct page *m = &page_meta[addr >> 12];
+            memset(m, 0, sizeof(*m)); /* no LRU links or flags from the last owner */
+            m->refcount = 1;
+        }
         irq_restore(f);
         init_on_alloc(addr, order);
         oom_frame_granted();
@@ -365,6 +368,11 @@ u64 pmm_alloc_order(int order)
     u64 addr = buddy_take_locked(order);
     if (addr) __atomic_fetch_sub(&free_pg, 1UL << order, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&pmm_lock, flags);
+    if (addr && order == 0 && addr < PMM_WINDOW_TOP) {
+        struct page *m = &page_meta[addr >> 12];
+        memset(m, 0, sizeof(*m));
+        m->refcount = 1;
+    }
     if (addr) init_on_alloc(addr, order);
     if (addr) oom_frame_granted();
     return addr;

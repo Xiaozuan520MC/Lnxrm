@@ -15,6 +15,7 @@
  */
 
 #include <mm/mm.h>
+#include <mm/swap.h>
 #include <boot.h>
 #include <console.h>
 #include <framebuffer.h>
@@ -173,6 +174,26 @@ int vmm_user_pte_write(u64 root, u64 va, u64 pte)
     return 0;
 }
 
+u64 vmm_user_pte_raw(u64 root, u64 va)
+{
+    u64 *slot;
+    u64 big_buf;
+    int r = walk(root, va, &slot, &big_buf);
+    if (r < 0) return 0;
+    return *slot;
+}
+
+int vmm_user_pte_store(u64 root, u64 va, u64 val)
+{
+    u64 *slot;
+    u64 big_buf;
+    int r = walk(root, va, &slot, &big_buf);
+    if (r < 0 || r == 1) return LNXRM_EFAIL;
+    *slot = val;
+    flush_current_as(root, va);
+    return 0;
+}
+
 u64 vmm_unmap_user(u64 root, u64 va)
 {
     u64 *pte;
@@ -252,8 +273,13 @@ u64 vmm_new_user_aspace(void)
     return root;
 }
 
-void vmm_destroy_user_aspace(u64 root)
+/* Teardown runs under the mm's pt_lock: kswapd's swap_out and every other
+ * PTE writer take the same lock, so table pages cannot be freed under a
+ * concurrent store. */
+void vmm_destroy_user_aspace(struct mm_struct *mm, u64 root)
 {
+    u64 fl;
+    spin_lock_irqsave(&mm->pt_lock, &fl);
     u64 *pml4 = ptable_ptr(root);
     for (int i4 = 0; i4 < 512; i4++) {
         if (!(pml4[i4] & PG_P) || i4 == 0 || i4 == 511) continue;
@@ -268,8 +294,18 @@ void vmm_destroy_user_aspace(u64 root)
                     continue;
                 }
                 u64 *pt = ptable_ptr(pd[i2] & ~0xfff);
-                for (int i1 = 0; i1 < 512; i1++)
-                    if ((pt[i1] & PG_P) && !(pt[i1] & PG_DEV)) pmm_free(pt[i1] & PTE_PA_MASK);
+                for (int i1 = 0; i1 < 512; i1++) {
+                    if (pt[i1] & PG_P) {
+                        if (!(pt[i1] & PG_DEV)) {
+                            u64 pa = pt[i1] & PTE_PA_MASK;
+                            struct page *mp = pmm_page(pa);
+                            if (mp && (mp->flags & PG_anon)) lru_del(pa);
+                            pmm_free(pa);
+                        }
+                    } else if (swap_pte_is_entry(pt[i1])) {
+                        swap_pte_release(pt[i1]);
+                    }
+                }
                 pmm_free(pd[i2] & ~0xfff);
             }
             pmm_free(pdpt[i3] & ~0xfff);
@@ -277,6 +313,7 @@ void vmm_destroy_user_aspace(u64 root)
         pmm_free(pml4[i4] & ~0xfff);
     }
     pmm_free(root);
+    spin_unlock_irqrestore(&mm->pt_lock, fl);
 }
 
 extern void load_cr3(u64);
@@ -461,8 +498,16 @@ static void dup_cleanup(u64 dst)
                 continue;
             }
             u64 *dpt = ptable_ptr(dpd[i2] & ~0xfff);
-            for (int i1 = 0; i1 < 512; i1++)
-                if (dpt[i1] & PG_P) pmm_free(dpt[i1] & PTE_PA_MASK);
+            for (int i1 = 0; i1 < 512; i1++) {
+                if (dpt[i1] & PG_P) {
+                    u64 pa = dpt[i1] & PTE_PA_MASK;
+                    struct page *mp = pmm_page(pa);
+                    if (mp && (mp->flags & PG_anon)) lru_del(pa);
+                    pmm_free(pa);
+                } else if (swap_pte_is_entry(dpt[i1])) {
+                    swap_pte_release(dpt[i1]);
+                }
+            }
             pmm_free(dpd[i2] & ~0xfff);
         }
         pmm_free(ddpt[i3] & ~0xfff);
@@ -481,6 +526,7 @@ int dup_user_aspace(u64 src, u64 dst)
     struct mm_struct *srcm = NULL;
     if (current && current->mm && current->mm->pml4 == src)
         srcm = current->mm;
+    if (srcm) swap_in_all(current);
 
     u64 *d4 = ptable_ptr(dst);
     u64 d3_pa = pmm_alloc(), s3 = s4[USER_SLOT] & ~0xfffUL;
@@ -542,6 +588,29 @@ int dup_user_aspace(u64 src, u64 dst)
 fail:
     dup_cleanup(dst);
     return LNXRM_EFAIL;
+}
+
+void swap_in_all(struct task *t)
+{
+    if (!t || !t->mm) return;
+    u64 *d4 = ptable_ptr(t->mm->pml4);
+    if (!(d4[USER_SLOT] & PG_P)) return;
+    u64 *d3 = ptable_ptr(d4[USER_SLOT] & ~0xfffUL);
+    u64 base = (u64)USER_SLOT << 39;
+
+    for (u32 i3 = 0; i3 < 512; i3++) {
+        if (!(d3[i3] & PG_P)) continue;
+        u64 *d2 = ptable_ptr(d3[i3] & ~0xfffUL);
+        for (u32 i2 = 0; i2 < 512; i2++) {
+            if (!(d2[i2] & PG_P) || (d2[i2] & PG_PS)) continue;
+            u64 *d1 = ptable_ptr(d2[i2] & ~0xfffUL);
+            for (u32 i1 = 0; i1 < 512; i1++) {
+                if (!swap_pte_is_entry(d1[i1])) continue;
+                u64 va = base | ((u64)i3 << 30) | ((u64)i2 << 21) | ((u64)i1 << 12);
+                swap_in_page(t, va);
+            }
+        }
+    }
 }
 
 u64 vmm_count_user_pages(u64 root)

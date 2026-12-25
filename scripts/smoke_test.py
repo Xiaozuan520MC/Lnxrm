@@ -717,7 +717,15 @@ class Guest:
         self.timeout = timeout
         f = flavour or Flavour("default", args.mem, args.smp, args.qemu_args)
         self.flavour = f
-        cmd = ["qemu-system-x86_64",
+        # -machine must precede -drive: QEMU binds if=ide to the default
+        # machine when the flag arrives later, and q35's AHCI never appears.
+        extra = shlex.split(f.qemu_args)
+        machine = []
+        if "-machine" in extra:
+            i = extra.index("-machine")
+            machine = extra[i:i + 2]
+            del extra[i:i + 2]
+        cmd = ["qemu-system-x86_64"] + (machine or ["-machine", "q35"]) + [
                "-m", str(f.mem), "-smp", str(f.smp),
                "-cpu", f.cpu,
                "-display", "none", "-no-reboot"]
@@ -726,10 +734,10 @@ class Guest:
         else:
             cmd += ["-kernel", BZIMAGE]
         cmd += ["-drive", "file=%s,format=raw,if=ide,index=0,media=disk" % disk]
-        for i, extra in enumerate(f.extra_disks, start=1):
+        for i, d in enumerate(f.extra_disks, start=1):
             cmd += ["-drive", "file=%s,format=raw,if=ide,index=%d,media=disk"
-                    % (extra, i)]
-        cmd += ["-serial", "stdio"] + shlex.split(f.qemu_args)
+                    % (d, i)]
+        cmd += ["-serial", "stdio"] + extra
         self.cmd = cmd
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE,
@@ -893,7 +901,10 @@ def phase_boot_and_shell(report, args, flavour=None):
             if not booted:
                 report.skip("shell steps", "guest did not boot")
             else:
-                run_shell_steps(report, guest, args)
+                if f.name == "swap":
+                    run_swap_steps(report, guest, args)
+                else:
+                    run_shell_steps(report, guest, args)
         return boot_phase.ok and shell_phase.ok
     finally:
         log = serial_log_path(f.smp, f.name)
@@ -903,6 +914,37 @@ def phase_boot_and_shell(report, args, flavour=None):
         print("\n  serial transcript: %s (%d bytes)"
               % (os.path.relpath(log, ROOT), os.path.getsize(log)),
               flush=True)
+
+# --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+def run_swap_steps(report, guest, args):
+    if not guest.seen(SHELL_PROMPT) and guest.wait(SHELL_PROMPT, args.timeout) is None:
+        report.add("shell: prompt appears", False, "no shell prompt")
+        return
+    report.add("shell: prompt appears", True)
+    guest.settle()
+
+    def step(cmd, expect, label):
+        start = guest.cursor
+        if not guest.send(cmd):
+            report.add("shell: send '%s'" % cmd, False, "stdin closed")
+            return None
+        if guest.wait(expect, args.timeout) is None:
+            report.add("shell: %s" % label, False, "pattern not found")
+            return None
+        report.add("shell: %s" % label, True)
+        return guest.region(start)
+
+    # swaptest first: it also gives kswapd time to finish probing /swap.img.
+    region = step("swaptest 0 46", br"swaptest\.ok=1",
+                  "swaptest swap-out/in round trip")
+    if region is not None:
+        report.add("swaptest verified every page after swap-in",
+                   b"swaptest.ok=1" in region, "guest reported ok=0")
+    step("cat /proc/meminfo", br"SwapTotal:\s+[1-9][0-9]*",
+         "swapon active (root image carries /swap.img)")
+    report.add("console still alive at shutdown",
+               b"[PANIC]" not in bytes(guest.buf)[-4096:])
 
 def run_shell_steps(report, guest, args):
     if not guest.seen(SHELL_PROMPT) and guest.wait(SHELL_PROMPT, args.timeout) is None:
@@ -1105,6 +1147,11 @@ def run_shell_steps(report, guest, args):
     else:
         report.add("shell: send 'su'", False, "stdin closed")
 
+    # Every flavour boots the same root image, which carries /swap.img: the
+    # swapon state is part of the baseline, not an optional extra.
+    step("cat /proc/meminfo", br"SwapTotal:\s+[1-9][0-9]*",
+         "swapon active (root image carries /swap.img)")
+
     tail_bytes = bytes(guest.buf)[-4096:]
     report.add("console still alive at shutdown", b"[PANIC]" not in tail_bytes)
 
@@ -1281,7 +1328,7 @@ def main():
     if args.repeat < 1:
         ap.error("--repeat must be >= 1")
     wanted = {s.strip() for s in args.flavours.split(",") if s.strip()}
-    known = {"default", "kvm", "mem128", "mem2048", "dual-disk", "iso"}
+    known = {"default", "kvm", "mem128", "mem2048", "dual-disk", "iso", "swap"}
     unknown = wanted - known
     if unknown:
         ap.error("unknown --flavours: %s (known: %s)"
@@ -1397,6 +1444,11 @@ def matrix_flavours(report, args, iso_ok):
     if iso_ok and os.path.exists(ISO):
         out.append(Flavour("iso", args.mem, args.smp, args.qemu_args,
                            boot="iso", iso=ISO))
+
+    # Swap-in needs a guest small enough to reach the watermarks; keep it out
+    # of the default matrix and run it only when asked (--flavours swap).
+    if args.flavours != "all" and "swap" in args.flavours:
+        out.append(Flavour("swap", 96, args.smp, args.qemu_args))
     return out
 
 def save_failed_serial(args, rnd, flavour="default"):

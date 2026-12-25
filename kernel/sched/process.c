@@ -49,7 +49,7 @@ struct mm_struct *mm_dup(const struct mm_struct *src)
     mm->pml4 = vmm_new_user_aspace();
     if (!mm->pml4) goto fail;
     if (dup_user_aspace(src->pml4, mm->pml4) < 0) {
-        vmm_destroy_user_aspace(mm->pml4);
+        vmm_destroy_user_aspace(mm, mm->pml4);
         mm->pml4 = 0;
         goto fail;
     }
@@ -62,13 +62,21 @@ fail:
     return NULL;
 }
 
+/* Drop one reference.  The last drop tears the space down, but only after
+ * the vmas are unlinked from rmap: a swapper walking the anon_vma list can
+ * still take a reference while the vmas are linked, and that reference owns
+ * the teardown instead. */
 void mm_put(struct mm_struct *mm)
 {
     if (!mm) return;
     if (__sync_sub_and_fetch(&mm->refcnt, 1) != 0) return;
-    if (mm->pml4) vmm_destroy_user_aspace(mm->pml4);
     vma_free_list(mm->vmas);
     mm->vmas = NULL;
+    if (__atomic_load_n(&mm->refcnt, __ATOMIC_ACQUIRE) != 0) return;
+    if (mm->pml4) {
+        vmm_destroy_user_aspace(mm, mm->pml4);
+        mm->pml4 = 0;
+    }
     kfree(mm);
 }
 

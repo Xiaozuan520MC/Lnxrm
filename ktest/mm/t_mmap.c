@@ -332,7 +332,7 @@ static void test_mmap_cow_fork(void)
     K_EXPECT(page_fault_try_fix(&f, (u64)base));
 
     /* ---- teardown, ordered so every reference lands on zero ---- */
-    vmm_destroy_user_aspace(dst); /* child drops its refs (old frame 2 -> 1 -> 0) */
+    ktest_destroy_aspace(dst); /* child drops its refs (old frame 2 -> 1 -> 0) */
     for (int i = 0; i < nsnap; i++) {
         /* `base` is skipped: its snapshot entry names the OLD frame, which
          * the break already handed back -- restoring it would resurrect a

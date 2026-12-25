@@ -67,6 +67,31 @@ void rmap_detach(struct vma *v)
     pagecache_i_mmap_del(v);
 }
 
+int rmap_find_one(u64 pa, struct mm_struct **mm_out, u64 *va_out)
+{
+    struct page *p = pmm_page(pa);
+    if (!p || !p->mapping) return 0; /* swapper-only: the caller knows it is anon */
+    u64 index = p->index;
+    int found = 0;
+    u64 flags;
+    spin_lock_irqsave(&rmap_lock, &flags);
+    struct anon_vma *av = (struct anon_vma *)p->mapping;
+    for (struct vma *v = av->vmas; v; v = v->av_next) {
+        if (!v->mm) continue;
+        u64 va = v->start + (index << 12);
+        if (va < v->start || va >= v->end) continue;
+        /* The mm must outlive the walk: take the reference while the vma is
+         * still provably linked, under the same lock mm_put detaches in. */
+        __sync_fetch_and_add(&v->mm->refcnt, 1);
+        *mm_out = v->mm;
+        *va_out = va;
+        found = 1;
+        break;
+    }
+    spin_unlock_irqrestore(&rmap_lock, flags);
+    return found;
+}
+
 u32 rmap_unmap_page(u64 pa)
 {
     struct page *p = pmm_page(pa);
@@ -87,6 +112,7 @@ u32 rmap_unmap_page(u64 pa)
             if (!v->mm) continue;
             u64 va = v->start + (index << 12);
             if (va < v->start || va >= v->end) continue;
+            __sync_fetch_and_add(&v->mm->refcnt, 1); /* pin the mm for the hit loop */
             hits[n].mm = v->mm;
             hits[n].va = va;
             n++;
@@ -112,14 +138,17 @@ u32 rmap_unmap_page(u64 pa)
     u32 gone = 0;
     for (u32 i = 0; i < n; i++) {
         struct mm_struct *mm = hits[i].mm;
+        if (!mm) continue;
         u64 ptf;
         spin_lock_irqsave(&mm->pt_lock, &ptf);
         u64 got = vmm_unmap_user(mm->pml4, hits[i].va);
         spin_unlock_irqrestore(&mm->pt_lock, ptf);
-        if (got != pa) continue;
-        tlb_shootdown_mm(mm, hits[i].va, PAGE_SIZE);
-        pmm_free(pa);
-        gone++;
+        if (got == pa) {
+            tlb_shootdown_mm(mm, hits[i].va, PAGE_SIZE);
+            pmm_free(pa);
+            gone++;
+        }
+        mm_put(mm); /* the collection pinned it */
     }
     return gone;
 }

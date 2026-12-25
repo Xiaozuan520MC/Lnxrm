@@ -119,7 +119,7 @@ static void test_vmm_oom_is_an_error_not_a_panic(void)
     K_EXPECT_EQ(vmm_unmap_user(root, USER_BASE), pa);
     pmm_free(pa);
 
-    vmm_destroy_user_aspace(root);
+    ktest_destroy_aspace(root);
     K_EXPECT_EQ(pmm_free_bytes(), free0);
 }
 

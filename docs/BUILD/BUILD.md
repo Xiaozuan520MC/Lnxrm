@@ -26,8 +26,8 @@ sudo apt install make clang lld llvm binutils nasm python3 \
 | `mod` | 全部 ring3 驱动模块 → `build/mod/<名>.km`（`userland/mod/*.c` 自动发现，S1b；`disk.img` 会自动触发） |
 | `install` | 按 ext2 根布局装到 `INSTALL_DIR`（默认 `build/install`）：`user/` → `bin/`、`mod/` → `mod/`、`lib/` → `lib/`，外加 `README.md`；不清目标目录 |
 | `run` | `user` + `mod` + `bzImage` + `disk.img` 后启动 QEMU（唯一自动挂盘的常用入口） |
-| `smoke` | 六阶段冒烟，强制 `KTEST=1`；含 PS/2 60–65 的负路径断言 |
-| `systest` | 无 `/mod` 镜像上跑 `/bin/systest`，断言 PS/2 60–65 的 24 条正路径（claim/echo/config/irq/release/exit/child-conflict） |
+| `smoke` | 六阶段冒烟，强制 `KTEST=1`；含 PS/2 命令白名单的负路径断言 |
+| `systest` | 无 `/mod` 镜像上跑 `/bin/systest`，断言 PS/2 的 claim/echo/config/irq/release/exit/child-conflict 正路径 |
 | `imageiso` | `build/lnxrm.iso`（GRUB，BIOS+UEFI hybrid，不重建 `disk.img`） |
 | `clean` | 删整个 `build/` |
 

@@ -329,7 +329,7 @@ void vma_rmap_add(struct mm_struct *mm, u64 va, u64 pa)
 
 u64 vma_writeback(struct task *t, u64 pml4, u64 lo, u64 hi)
 {
-    if (!t || !pml4 || lo >= hi) return 0;
+    if (!t || !t->mm || !pml4 || lo >= hi) return 0;
     u64 npages = 0;
 
     for (struct vma *v = t->mm->vmas; v; v = v->next) {
@@ -343,21 +343,41 @@ u64 vma_writeback(struct task *t, u64 pml4, u64 lo, u64 hi)
         u64 fsz = vfs_file_size_now(v->file);
 
         for (u64 va = from; va < to; va += PAGE_SIZE) {
+            /* Per-page critical sections only: the I/O itself runs unlocked
+             * (ext2 takes sleepable mutexes, which must never nest under a
+             * spinlock), with the frame pinned so kswapd cannot free it. */
+            u64 fl;
+            spin_lock_irqsave(&t->mm->pt_lock, &fl);
             u64 pte = vmm_user_pte(pml4, va);
-            if (!pte || !(pte & PG_P)) continue; /* never faulted in */
-            if (!(pte & PG_D)) continue;         /* read, never written: no I/O */
+            if (!pte || !(pte & PG_P) || !(pte & PG_D)) {
+                spin_unlock_irqrestore(&t->mm->pt_lock, fl);
+                continue; /* never faulted in, or read, never written */
+            }
+            u64 pa = pte & PTE_PA_MASK;
+            pmm_ref(pa);
+            spin_unlock_irqrestore(&t->mm->pt_lock, fl);
 
             u64 off = v->file_off + (va - v->start);
-            if (off >= fsz) continue;            /* the file ends before this page */
+            if (off >= fsz) {              /* the file ends before this page */
+                pmm_free(pa);
+                continue;
+            }
             size_t n = PAGE_SIZE;
             if (off + n > fsz) n = (size_t)(fsz - off);
 
-            u64 pa = pte & PTE_PA_MASK;
             long r = vfs_pwrite(v->file, (const void *)PHYS_TO_VIRT(pa), n, off);
-            if (r != (long)n) continue; /* short or failed: PG_D stays set for the next attempt */
-
-            vmm_user_pte_write(pml4, va, pte & ~PG_D);
-            npages++;
+            if (r == (long)n) {
+                npages++;
+                /* Clear PG_D only if the very same page is still mapped: a
+                 * concurrent swap-out (entry) or COW break (new frame) must
+                 * not be undone over a fresh PTE. */
+                spin_lock_irqsave(&t->mm->pt_lock, &fl);
+                u64 now = vmm_user_pte_raw(pml4, va);
+                if ((now & PG_P) && (now & PTE_PA_MASK) == pa && (now & PG_D))
+                    vmm_user_pte_write(pml4, va, now & ~PG_D);
+                spin_unlock_irqrestore(&t->mm->pt_lock, fl);
+            }
+            pmm_free(pa); /* drop the pin */
         }
     }
     return npages;
@@ -365,8 +385,12 @@ u64 vma_writeback(struct task *t, u64 pml4, u64 lo, u64 hi)
 
 void vma_fork_shared(struct task *t, u64 parent_pml4, u64 child_pml4)
 {
-    if (!t || !parent_pml4 || !child_pml4) return;
+    if (!t || !t->mm || !parent_pml4 || !child_pml4) return;
 
+    /* pt_lock excludes kswapd's swap_out on the parent tables: clearing COW
+     * over a fresh swap entry would resurrect a freed frame. */
+    u64 fl;
+    spin_lock_irqsave(&t->mm->pt_lock, &fl);
     for (struct vma *v = t->mm->vmas; v; v = v->next) {
         if (v->dev) continue; /* not COW'd, so nothing to undo */
         if (!v->file || !(v->flags & LNXRM_MAP_SHARED)) continue;
@@ -379,4 +403,5 @@ void vma_fork_shared(struct task *t, u64 parent_pml4, u64 child_pml4)
             vmm_user_pte_write(child_pml4, va, (cp | PG_W) & ~PG_COW);
         }
     }
+    spin_unlock_irqrestore(&t->mm->pt_lock, fl);
 }

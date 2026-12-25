@@ -80,7 +80,7 @@ bootloader（BIOS -kernel / GRUB BIOS linux / GRUB EFI）
 | 10 | `ktest_run(LATE)` + 汇总 | 文件系统/驱动挂好后的自测 |
 | 11 | `kernel_spawn("/bin/init")` | 第一个用户进程 |
 | 12 | LAPIC 标定 → `smp_init` → LAPIC timer | AP 需要 BSP 已标定 |
-| 13 | `[boot] ready` → `sti` → `idle_loop` | 打开中断，进入调度 |
+| 13 | `[boot] ready` → `sti` → `sysfs_init()` → `idle_loop` | sysfs 放在中断打开之后：一次慢 walk 不能吞掉启动；`sti` 之前不得有任何可能阻塞的初始化（BSP 冻结 = jiffies/sleep 全停） |
 
 改动顺序前先问：**后面的步骤是否依赖前面建立的状态？** 例如把 `acpi_init` 移到 `vmm_init` 前，读表会 #PF。
 
@@ -102,4 +102,5 @@ bootloader（BIOS -kernel / GRUB BIOS linux / GRUB EFI）
 
 - 初始化顺序变了只改 2.7 的表；不要在别处重复一遍。
 - 地址/偏移不抄全文，写"见 `arch/x86_64/boot/*.S`"。
+- 默认启动必须安静：`[stall]`/`[lock]` 只在异常时直写串口与 VGA 底行，`diag` 命令行才放系统调用轨迹与心跳；新增诊断默认不打印。
 - 某次启动问题的根因写 `GAP_ANALYSIS_DONE.md` 或 `../BUILD/ERROR.md`。

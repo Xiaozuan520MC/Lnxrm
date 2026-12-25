@@ -130,6 +130,8 @@ static volatile int mm_bar_count;
 static volatile int mm_bar_gen;
 static volatile long mm_rounds[PTH_MM_NT];
 static volatile long mm_err;
+static volatile long mm_err_map, mm_err_fix, mm_err_data, mm_err_unmap;
+static volatile int mm_first_err_round[PTH_MM_NT];
 static struct lnxrm_ps_entry mm_ps[64];
 
 /* Two-arrival barrier.  The last arrival opens the gate before returning;
@@ -155,6 +157,13 @@ static long self_mem_kib(void)
     return -1;
 }
 
+static void mm_note(int id, int r, volatile long *slot)
+{
+    __sync_fetch_and_add(slot, 1);
+    __sync_fetch_and_add(&mm_err, 1);
+    if (!mm_first_err_round[id]) mm_first_err_round[id] = r + 1;
+}
+
 static void *mm_worker(void *arg)
 {
     int id = (int)(long)arg;
@@ -176,7 +185,7 @@ static void *mm_worker(void *arg)
                 if (base < 0) ksleep_ms(1, 0);
             }
             if (base < 0) {
-                mm_err++;
+                mm_note(id, r, &mm_err_map);
                 ok = 0;
             } else {
                 have_base = 1;
@@ -186,7 +195,7 @@ static void *mm_worker(void *arg)
                                    LNXRM_PROT_READ | LNXRM_PROT_WRITE,
                                    LNXRM_MAP_PRIVATE | LNXRM_MAP_FIXED, -1, 0);
             if (got != base) {
-                mm_err++;
+                mm_note(id, r, &mm_err_fix);
                 have_base = 0; /* pick a fresh address next round */
                 ok = 0;
             }
@@ -206,13 +215,13 @@ static void *mm_worker(void *arg)
             p1[511] = ~w;
             if (p0[0] != w || p0[511] != (w ^ 0xdead) ||
                 p1[0] != (w ^ 0x5555) || p1[511] != ~w)
-                mm_err++;
+                mm_note(id, r, &mm_err_data);
         }
 
         mm_barrier(); /* both call munmap at the same instant */
 
         if (mapped) {
-            if (kmunmap(base, PTH_MM_LEN) < 0) mm_err++;
+            if (kmunmap(base, PTH_MM_LEN) < 0) mm_note(id, r, &mm_err_unmap);
             mapped = 0;
         }
         if (ok) mm_rounds[id]++;
@@ -307,6 +316,9 @@ int run_ptest(void)
     mm_bar_count = 0;
     mm_bar_gen = 0;
     mm_err = 0;
+    mm_err_map = mm_err_fix = mm_err_data = mm_err_unmap = 0;
+    mm_first_err_round[0] = 0;
+    mm_first_err_round[1] = 0;
     mm_rounds[0] = 0;
     mm_rounds[1] = 0;
     ok = 1;
@@ -320,6 +332,11 @@ int run_ptest(void)
     long delta = (mem_before >= 0 && mem_after >= 0) ? mem_after - mem_before : 0;
     say("ptest.munmap.rounds", rounds);
     say("ptest.munmap.err", mm_err);
+    say("ptest.munmap.err.map", mm_err_map);
+    say("ptest.munmap.err.fix", mm_err_fix);
+    say("ptest.munmap.err.data", mm_err_data);
+    say("ptest.munmap.err.unmap", mm_err_unmap);
+    say("ptest.munmap.first", mm_first_err_round[0] * 1000 + mm_first_err_round[1]);
     say("ptest.munmap.kib", delta);
     /* Every round unmaps both pages again, so a working kernel hands the
      * process back at its starting size.  The slack (4 pages) absorbs the

@@ -90,7 +90,9 @@ static void test_elf_load_accepts_good_image(void)
     /* nothing lives past the segment */
     K_EXPECT_EQ(vmm_translate_in(root, USER_BASE + 0x2000), 0);
 
-    vmm_destroy_user_aspace(root);
+    struct mm_struct mm; /* synthetic owner: zeroed lock is the unlocked state */
+    memset(&mm, 0, sizeof(mm));
+    vmm_destroy_user_aspace(&mm, root);
     K_EXPECT_EQ(pmm_free_bytes(), snap); /* rejected or not: no frame leaks */
 }
 

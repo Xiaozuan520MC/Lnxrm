@@ -53,20 +53,15 @@ void tlb_ipi_handler(void)
     __atomic_store_n(&ci->tlb_ack, id, __ATOMIC_RELEASE);
 }
 
-void tlb_shootdown_mm(struct mm_struct *mm, u64 va, u64 len)
+/* Publish the request on every active peer and send its IPI.  The send
+ * lock only covers publication, never the ack wait. */
+static u32 shootdown_send(struct mm_struct *mm, u8 *idx, u32 *id)
 {
-    if (!mm || !mm->pml4 || !len) return;
-
-    if (read_cr3() == mm->pml4) flush_local_range(va, len);
-
     u64 mask = __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE);
     mask &= ~(1ULL << this_cpu_data()->id);
-    if (!mask) return;
+    if (!mask) return 0;
 
-    u8 idx[MAX_CPUS];
-    u32 id[MAX_CPUS];
     u32 n = 0;
-
     u64 flags;
     spin_lock_irqsave(&tlb_send_lock, &flags);
     for (u32 i = 0; i < MAX_CPUS; i++) {
@@ -79,6 +74,60 @@ void tlb_shootdown_mm(struct mm_struct *mm, u64 va, u64 len)
         apic_send_ipi(c->apic_id, IPI_VECTOR_TLB, 0, 1);
     }
     spin_unlock_irqrestore(&tlb_send_lock, flags);
+    return n;
+}
+
+/* Waits up to `max_spins` per peer.  Returns false on timeout; the IPI is
+ * already in flight and the peer will acknowledge as soon as it runs. */
+bool tlb_shootdown_mm_try(struct mm_struct *mm, u64 va, u64 len, u64 max_spins)
+{
+    if (!mm || !mm->pml4 || !len) return true;
+
+    if (read_cr3() == mm->pml4) flush_local_range(va, len);
+
+    u8 idx[MAX_CPUS];
+    u32 id[MAX_CPUS];
+    u32 n = shootdown_send(mm, idx, id);
+    if (!n) return true;
+
+    __asm__ volatile("sti" ::: "memory");
+    bool ok = true;
+    for (u32 k = 0; k < n && ok; k++) {
+        struct cpu_info *c = &cpu_table[idx[k]];
+        u64 spins = 0;
+        while ((int)(__atomic_load_n(&c->tlb_ack, __ATOMIC_ACQUIRE) - id[k]) < 0) {
+            __asm__ volatile("pause");
+            if (++spins > max_spins) {
+                extern bool diag;
+                if (diag) {
+                    struct task *t = c->_current;
+                    kprintf("[tlb] no ack cpu=%u req=%u ack=%u depth=%u pre=%u"
+                            " pid=%u state=%u sys=%u w=%#lx\n",
+                            (unsigned)idx[k], (unsigned)id[k],
+                            (unsigned)__atomic_load_n(&c->tlb_ack, __ATOMIC_RELAXED),
+                            (unsigned)c->spin_depth, (unsigned)c->preempt_count,
+                            t ? (unsigned)t->pid : 0u, t ? (unsigned)t->state : 0u,
+                            t ? (unsigned)t->last_sys : 0u,
+                            (unsigned long)c->wait_lock);
+                }
+                ok = false;
+                break;
+            }
+        }
+    }
+    __asm__ volatile("cli" ::: "memory"); /* every caller is IF=1 already */
+    return ok;
+}
+
+void tlb_shootdown_mm(struct mm_struct *mm, u64 va, u64 len)
+{
+    if (!mm || !mm->pml4 || !len) return;
+
+    if (read_cr3() == mm->pml4) flush_local_range(va, len);
+
+    u8 idx[MAX_CPUS];
+    u32 id[MAX_CPUS];
+    u32 n = shootdown_send(mm, idx, id);
     if (!n) return;
 
     __asm__ volatile("sti" ::: "memory");
@@ -93,7 +142,7 @@ void tlb_shootdown_mm(struct mm_struct *mm, u64 va, u64 len)
                       (unsigned)__atomic_load_n(&c->tlb_ack, __ATOMIC_RELAXED));
         }
     }
-    if (!(flags & 0x200)) __asm__ volatile("cli" ::: "memory");
+    __asm__ volatile("cli" ::: "memory");
 }
 
 #ifdef CONFIG_KTEST

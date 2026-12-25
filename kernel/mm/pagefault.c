@@ -20,6 +20,7 @@
 #include <mm/filepage.h>
 #include <mm/pagecache.h>
 #include <mm/pagefault.h>
+#include <mm/swap.h>
 #include <sys/vfs.h>
 #include <sys/dev.h>
 #include <console.h>
@@ -104,22 +105,18 @@ static bool demand_page(struct intr_frame *f, u64 cr2)
     if ((f->err & 2) && !(v->prot & LNXRM_PROT_WRITE)) goto out;
     if ((f->err & 0x10) && !(v->prot & LNXRM_PROT_EXEC)) goto out;
 
-    if (vmm_user_pte(t->mm->pml4, page)) goto out;
+    if (vmm_user_pte(t->mm->pml4, page)) goto out; /* fast pre-check */
 
     u64 quota = cred_mem_quota(&t->cred);
     if (quota && t->mm->mem_pages + 1 > quota) goto out;
 
     u64 pa;
+    bool dev_map = false;
     if (v->dev) {
         pa = v->dev->ops->mmap_pa(v->dev, v->file_off + (page - v->start));
         if (!pa) goto out;
-        if (vmm_map_user(t->mm->pml4, page, pa, (v->prot & LNXRM_PROT_WRITE) != 0, true, false) < 0)
-            goto out;
-        u64 pte = vmm_user_pte(t->mm->pml4, page);
-        ok = vmm_user_pte_write(t->mm->pml4, page, pte | PG_DEV) == 0;
-        goto out;
-    }
-    if (v->file) {
+        dev_map = true;
+    } else if (v->file) {
         u64 off = v->file_off + (page - v->start);
         if (v->flags & LNXRM_MAP_SHARED) {
             pa = filepage_get(v->file, off);
@@ -148,21 +145,40 @@ static bool demand_page(struct intr_frame *f, u64 cr2)
     bool want_w = (v->prot & LNXRM_PROT_WRITE) != 0;
     bool private_file = v->file && !(v->flags & LNXRM_MAP_SHARED);
     bool cow = private_file && want_w;
-    bool write_map = want_w && !private_file;
+    bool write_map = dev_map ? want_w : (want_w && !private_file);
 
+    /* Install under pt_lock: another CPU of a shared mm can fault the same
+     * page, and kswapd's swap_out takes this lock for its PTE store. */
+    u64 fl;
+    spin_lock_irqsave(&t->mm->pt_lock, &fl);
+    if (vmm_user_pte(t->mm->pml4, page)) { /* raced: someone else installed it */
+        spin_unlock_irqrestore(&t->mm->pt_lock, fl);
+        if (!v->dev && !v->file) pmm_free(pa); /* only the anon frame is ours */
+        ok = true;
+        goto out;
+    }
     if (vmm_map_user(t->mm->pml4, page, pa, write_map, true,
                      (v->prot & LNXRM_PROT_EXEC) != 0) < 0) {
-        pmm_free(pa);
+        spin_unlock_irqrestore(&t->mm->pt_lock, fl);
+        if (!v->dev && !v->file) pmm_free(pa);
+        goto out;
+    }
+    if (dev_map) {
+        u64 pte = vmm_user_pte(t->mm->pml4, page);
+        ok = vmm_user_pte_write(t->mm->pml4, page, pte | PG_DEV) == 0;
+        spin_unlock_irqrestore(&t->mm->pt_lock, fl);
         goto out;
     }
     if (cow) {
         u64 pte = vmm_user_pte(t->mm->pml4, page);
         if (pte && vmm_user_pte_write(t->mm->pml4, page,
                                       (pte & ~(u64)PG_W) | PG_COW) < 0) {
+            spin_unlock_irqrestore(&t->mm->pt_lock, fl);
             pmm_free(pa);
             goto out;
         }
     }
+    spin_unlock_irqrestore(&t->mm->pt_lock, fl);
     t->mm->mem_pages++;
     if (t->mm->mem_pages > t->mm->mem_peak) t->mm->mem_peak = t->mm->mem_pages;
     if (v->file) {
@@ -230,13 +246,25 @@ static bool cow_fault(struct intr_frame *f, u64 cr2)
     if (cr2 < USER_BASE || cr2 >= USER_MAX_VMA) return false;
 
     u64 page = cr2 & ~4095ULL;
-    u64 pte = vmm_user_pte(t->mm->pml4, page);
-    if (!(pte & PG_P)) return false;
+    u64 fl;
+    spin_lock_irqsave(&t->mm->pt_lock, &fl);
+    u64 pte = vmm_user_pte_raw(t->mm->pml4, page);
+    if (swap_pte_is_entry(pte)) { /* kswapd evicted it while we were faulting */
+        spin_unlock_irqrestore(&t->mm->pt_lock, fl);
+        return swap_in_page(t, page);
+    }
+    if (!(pte & PG_P)) {
+        spin_unlock_irqrestore(&t->mm->pt_lock, fl);
+        return false;
+    }
     if (pte & PG_W) {
         vmm_user_pte_write(t->mm->pml4, page, pte); /* rewrite == invlpg */
+        spin_unlock_irqrestore(&t->mm->pt_lock, fl);
         return true;
     }
-    if (!(pte & PG_COW)) return false;
+    bool cow = (pte & PG_COW) != 0;
+    spin_unlock_irqrestore(&t->mm->pt_lock, fl);
+    if (!cow) return false;
     return page_cow_break(t, page);
 }
 
@@ -251,20 +279,28 @@ static bool exec_grant(struct intr_frame *f, u64 cr2)
     if (!t || !t->mm) return false;
 
     u64 page = cr2 & ~4095ULL;
+    u64 fl;
+    spin_lock_irqsave(&t->mm->pt_lock, &fl);
     u64 pte = vmm_user_pte(t->mm->pml4, page);
     if ((pte & (PG_P | PG_U | PG_W | PG_NX | PG_COW | PG_DEV)) !=
-        (PG_P | PG_U | PG_NX))
+        (PG_P | PG_U | PG_NX)) {
+        spin_unlock_irqrestore(&t->mm->pt_lock, fl);
         return false; /* absent, supervisor, writable, COW, MMIO, or already X */
+    }
 
     /* With PCID off every switch reloads CR3, so a stale XD entry can only sit
      * on a CPU running this mm right now.  If one does, refuse: it would kill
      * the task on its next fetch, and shooting it down here would re-enable
      * interrupts inside the fault handler. */
     if (__atomic_load_n(&t->mm->active_cpus, __ATOMIC_ACQUIRE) &
-        ~(1ULL << this_cpu_data()->id))
+        ~(1ULL << this_cpu_data()->id)) {
+        spin_unlock_irqrestore(&t->mm->pt_lock, fl);
         return false;
+    }
 
-    if (vmm_user_pte_write(t->mm->pml4, page, pte & ~PG_NX) < 0) return false;
+    bool ok = vmm_user_pte_write(t->mm->pml4, page, pte & ~PG_NX) == 0;
+    spin_unlock_irqrestore(&t->mm->pt_lock, fl);
+    if (!ok) return false;
     extern bool diag;
     static u32 grants;
     u32 n = __atomic_add_fetch(&grants, 1, __ATOMIC_RELAXED);
@@ -276,6 +312,9 @@ static bool exec_grant(struct intr_frame *f, u64 cr2)
 
 bool page_fault_try_fix(struct intr_frame *f, u64 cr2)
 {
+    if (!(f->err & 1) && cr2 >= USER_BASE && cr2 < USER_MAX_VMA &&
+        swap_in_page(current, cr2 & ~4095ULL))
+        return true;
     if (demand_page(f, cr2)) return true;
     if (stack_grow(f, cr2)) return true;
     if (cow_fault(f, cr2)) return true;

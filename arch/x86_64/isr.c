@@ -321,7 +321,7 @@ static void pf_tables_dump(u64 cr2, u64 err, const struct pf_hint *h)
     else
         kprintf_unlocked("[pf c%u p%u] vma none\n", cpu, pid);
 
-    if (cr3 != current->mm->pml4) {
+    if (current && current->mm && cr3 != current->mm->pml4) {
         struct pf_walk csn = pf_walk(cr3, cr2);
         pf_walk_print(&csn, "cr3 ", cpu, pid);
         if (owner)
@@ -336,7 +336,8 @@ static void pf_tables_dump(u64 cr2, u64 err, const struct pf_hint *h)
     u32 pkru = 0;
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
     efer = rdmsr(MSR_IA32_EFER);
-    __asm__ volatile("xor %%ecx, %%ecx; rdpkru" : "=a"(pkru)::"ecx", "edx");
+    if (cr4 & (1UL << 22)) /* CR4.PKE: rdpkru is #UD without the extension */
+        __asm__ volatile("xor %%ecx, %%ecx; rdpkru" : "=a"(pkru)::"ecx", "edx");
     kprintf_unlocked("[pf c%u p%u] cr4=%#lx SMEP=%d SMAP=%d PKE=%d NXE=%d pkru=%#x\n",
                      cpu, pid, (unsigned long)cr4, (int)!!(cr4 & (1UL << 20)),
                      (int)!!(cr4 & (1UL << 21)), (int)!!(cr4 & (1UL << 22)),
@@ -347,11 +348,9 @@ static void pf_tables_dump(u64 cr2, u64 err, const struct pf_hint *h)
     volatile u64 *via_alias = (volatile u64 *)PHYS_TO_VIRT(pa1 + now.idx[3] * 8);
     volatile u64 *via_low = (volatile u64 *)(pa1 + now.idx[3] * 8);
     u64 a1 = *via_alias, l1 = *via_low;
-    __asm__ volatile("wbinvd" ::: "memory");
-    u64 a2 = *via_alias;
-    kprintf_unlocked("[pf c%u p%u] leaf pt=%#lx alias=%#lx low=%#lx wbinvd=%#lx\n",
+    kprintf_unlocked("[pf c%u p%u] leaf pt=%#lx alias=%#lx low=%#lx\n",
                      cpu, pid, (unsigned long)pa1, (unsigned long)a1,
-                     (unsigned long)l1, (unsigned long)a2);
+                     (unsigned long)l1);
 }
 
 static void exception_report(struct intr_frame *f, u64 cr2)

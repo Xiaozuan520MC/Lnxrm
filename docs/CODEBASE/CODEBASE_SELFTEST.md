@@ -52,7 +52,7 @@
 
 1. **host 构建脚本单测**：`scripts/bzimage.py` 的 `check`/`patch` 单元测试。
 2. **toolchain/build/artifacts**：必需工具、构建、静态产物检查（bzImage 头、ELF 形态、`e2fsck -n`、镜像内文件）。
-3. **默认档**：QEMU 无头启动，按序等串口 marker；驱动 shell 跑 `ls/cat`、`systest` 与 `systest relro|s4test|dltest|ptest`。
+3. **默认档**：QEMU 无头启动，按序等串口 marker；驱动 shell 跑 `ls/cat`、`systest`、`systest relro|s4test|dltest|ptest`、fsstress（root 与 user 两轮）。
 4. **伪造 ext2**：坏目录记录/越界数据块必须被驱动报告且 shell 仍返回。
 5. **矩阵**：q35+KVM（可用时）、128/2048 MiB、双盘、GRUB/ISO，每个 flavour 跑完整 boot + shell + systest；缺宿主能力记 SKIP。
 

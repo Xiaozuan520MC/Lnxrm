@@ -41,21 +41,21 @@ include/       通用头文件
 
 kernel/        内核主体
   main.c                  start_kernel：所有初始化的顺序表
-  syscall.c               syscall 分发
+  syscall/                系统调用表与分发（syscall.c）、sys*.c 子系统实现
   print.c/klog.c          控制台格式化与日志环
   smp_percpu.c            per-CPU 数据、GS base、AP 拉起与 IPI
-  backtrace.c/cred.c/rtc.c/kassert.c
+  backtrace.c/cred.c/rtc.c/random.c/stack_guard.c/kassert.c
   sched/                  task/fork/clone/execve/exit、进程资源与线程、RR 调度、ELF 装载、信号、futex
   mm/                     pmm（buddy）、kheap、vmm、vma、pagefault、pagecache、rmap、reclaim、oom
-  fs/                     vfs、pipe、shm、blk_cache、mbr、devfs
+  fs/                     vfs、pipe、blk_cache、mbr、devfs
     ext2/                 ext2 挂载/目录/文件/块层/inode（单层）
     fat32/                FAT32 挂载/目录/文件/元数据/journal
-  ipc/                    dipc 驱动 IPC 通道
+  ipc/                    dipc 驱动 IPC 通道、命名共享内存（shm_open/shm_unlink）
   drivers/                串口、PS/2 总线代理与键鼠、AHCI、帧缓冲、输入事件
   lib/                    inflate（启动解压，也单独链成 0x200000 的 blob）、string
 
 ktest/         启动自测框架与 t_*.c
-userland/      bin/ 用户程序（测试只有 systest 一个）、mod/ ring3 驱动、lib/ crt0 + ulib、lib/tlib 测试套件与夹具、ldso/
+userland/      bin/ 用户程序（测试/演示：systest、fsstress、smpbench、smpchild、aslrtest）、mod/ ring3 驱动、lib/ crt0 + ulib、lib/tlib 测试套件与夹具、ldso/
 scripts/       bzimage.py（构建期回填/检查）、pack_img.py（造盘）、smoke_test.py（唯一测试入口）
 docs/          BUILD/ 构建运行、CODEBASE/ 代码导读、GAP_ANALYSIS*.md 差距与历史、image/ 图标
 ```

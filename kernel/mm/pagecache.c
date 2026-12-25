@@ -17,6 +17,7 @@
 #include <mm/pagecache.h>
 #include <mm/mm.h>
 #include <mm/vma.h>
+#include <sys/sched.h> /* mm_struct: the i_mmap collector pins the mm */
 #include <sys/vfs.h>
 #include <sys/spinlock.h>
 #include <console.h>
@@ -312,7 +313,10 @@ u32 pagecache_i_mmap_collect(struct address_space *as, struct vma **out, u32 max
     if (!as || !out || !max) return 0;
     u64 flags;
     spin_lock_irqsave(&pc_lock, &flags);
-    for (struct vma *v = as->i_mmap; v && n < max; v = v->as_next) out[n++] = v;
+    for (struct vma *v = as->i_mmap; v && n < max; v = v->as_next) {
+        if (v->mm) __sync_fetch_and_add(&v->mm->refcnt, 1); /* pin for the caller */
+        out[n++] = v;
+    }
     spin_unlock_irqrestore(&pc_lock, flags);
     return n;
 }

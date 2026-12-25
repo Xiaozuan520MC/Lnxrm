@@ -46,6 +46,9 @@ void ktest_skip(const char *why);
 
 void ktest_run(enum ktest_stage stage);
 void ktest_seed_fat_volume(void);
+
+/* Tear down a bare test aspace under a synthetic zero-initialized mm. */
+void ktest_destroy_aspace(u64 root);
 /* Print the overall verdict (call once, after the last stage). */
 void ktest_summary(void);
 

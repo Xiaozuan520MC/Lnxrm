@@ -18,6 +18,7 @@
 #include <mm/filepage.h>
 #include <mm/pagecache.h>
 #include <mm/rmap.h>
+#include <mm/swap.h>
 #include <sys/spinlock.h>
 #include <sys/kthread.h>
 #include <sys/sched.h>
@@ -116,6 +117,65 @@ static bool reclaim_can_unmap(void)
     return (fl & 0x200) != 0;
 }
 
+/* Anonymous frames carry no cache reference: one owner plus one PTE.  The
+ * pin below keeps the frame alive while the LRU lock is dropped. */
+static u32 lru_reclaim_anon(u32 nr)
+{
+    if (!swap_enabled()) return 0;
+    static u32 scan, skipped, failed, taken;
+    u32 freed = 0;
+    for (u32 guard = 0; freed < nr && guard < nr * 4 + 16; guard++) {
+        u64 flags;
+        spin_lock_irqsave(&lru_lock, &flags);
+        u32 idx = lru_head[LRU_ANON];
+        if (idx == PAGE_LRU_NONE) {
+            spin_unlock_irqrestore(&lru_lock, flags);
+            break;
+        }
+        u64 pa = (u64)idx << 12;
+        struct page *p = pmm_page(pa);
+        /* v1 has no second chance on the anonymous list: under a burst the
+         * referenced sweep alone can take longer than the free frames last. */
+        if (p->flags & PG_deferred) {
+            p->flags &= ~PG_deferred;
+            skipped++;
+            lru_rotate_locked(idx, p);
+            spin_unlock_irqrestore(&lru_lock, flags);
+            continue;
+        }
+        u16 rc = __atomic_load_n(&p->refcount, __ATOMIC_RELAXED);
+        u16 mc = __atomic_load_n(&p->mapcount, __ATOMIC_RELAXED);
+        scan++;
+        if ((p->flags & PG_writeback) || rc != 1 || mc != 1) {
+            skipped++;
+            lru_rotate_locked(idx, p);
+            spin_unlock_irqrestore(&lru_lock, flags);
+            continue;
+        }
+        lru_unlink_locked(p);
+        pmm_ref(pa);
+        spin_unlock_irqrestore(&lru_lock, flags);
+
+        if (swap_out_page(pa)) {
+            taken++;
+            pmm_free(pa); /* drop the pin; the swapper released the seed */
+            freed++;
+        } else {
+            failed++;
+            p->flags |= PG_deferred; /* one full scan of backoff */
+            if (pmm_page(pa)->mapcount) lru_add(pa, true);
+            pmm_free(pa);
+        }
+    }
+    extern bool diag;
+    if (diag && !(scan % 256))
+        kprintf("[swap] scan=%u skip=%u fail=%u ok=%u head=%u/%p nr=%u\n",
+                (unsigned)scan, (unsigned)skipped, (unsigned)failed,
+                (unsigned)taken, (unsigned)lru_head[LRU_ANON],
+                (void *)&lru_head[LRU_ANON], (unsigned)lru_nr[LRU_ANON]);
+    return freed;
+}
+
 u32 lru_reclaim(u32 nr)
 {
     bool can_unmap = reclaim_can_unmap();
@@ -157,6 +217,7 @@ u32 lru_reclaim(u32 nr)
         if (!freed_one) lru_add(pa, false); /* not ours to take: keep it queued */
         freed += freed_one;
     }
+    if (freed < nr && can_unmap) freed += lru_reclaim_anon(nr - freed);
     return freed;
 }
 
@@ -249,15 +310,28 @@ static struct kthread *kswapd_thread;
 static void kswapd_fn(void *arg)
 {
     (void)arg;
+    swap_init(); /* task context: ext2 I/O may park on a mutex */
     for (;;) {
         if (kthread_should_stop()) break;
-        if (!mm_pressure_low()) {
-            sys_nanosleep(50000000ULL, NULL); /* 50 ms: cheap to poll */
+        /* Start well above the high watermark: a burst of faults can eat
+         * several MiB before this thread next runs, and only then is there
+         * time to move pages out. */
+        u64 start = mm_watermark(2) * 8;
+        if (mm_free_pages() >= start) {
+            sys_nanosleep(10000000ULL, NULL); /* 10 ms */
             continue;
         }
-        u32 rounds = 64;
-        while (rounds-- && mm_free_pages() < mm_watermark(2)) {
-            if (!reclaim_pages(8)) break; /* nothing left: let the OOM path speak */
+        u32 rounds = 128;
+        while (rounds-- && mm_free_pages() < start) {
+            /* Give the anonymous list its own budget: the file cache alone
+             * can satisfy a whole scan and the swapper would never run.
+             * A large batch matters: the first pass only clears the
+             * referenced bits and a burst of faults can overtake a slow
+             * walk. */
+            u32 got = lru_reclaim_anon(2048);
+            got += lru_reclaim(384);
+            if (!got) got = reclaim_pages(64);
+            if (!got) break; /* nothing left: let the OOM path speak */
         }
     }
 }

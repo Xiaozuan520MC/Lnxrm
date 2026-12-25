@@ -4,7 +4,7 @@
 > 不讨论系统调用编号、结构体布局、进程入口栈等 ABI 细节——那属于"能不能直接跑现成二进制"，不是本文范围。本文的判据是"同一类程序/同一类场景，在这个内核上能否完成"。
 > 接口语义层面的缺口（`wait` 状态、`errno`、`open` 的 mode 等）见姊妹篇 `docs/COMPATIBLE/POSIX.md`；本文只写功能域。
 >
-> 基线：73 个系统调用、ktest 212 cases / 6061 checks、smoke 403/403。
+> 基线：73 个系统调用、ktest 214 cases / 6080 checks、smoke 分段全绿（default 413/413；各形态数字见 `GAP_ANALYSIS.md`）。
 
 ---
 

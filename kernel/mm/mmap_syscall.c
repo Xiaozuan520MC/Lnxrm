@@ -21,6 +21,7 @@
 #include <sys/spinlock.h>
 #include <mm/mm.h>
 #include <mm/vma.h>
+#include <mm/swap.h>
 #include <console.h>
 #include <uapi/lnxrm_abi.h>
 #include <internal/syscall_internal.h>
@@ -30,9 +31,14 @@ static long sys_brk_locked(u64 newbrk);
 static long sys_brk(u64 newbrk)
 {
     if (!current->mm) return LNXRM_ENOMEM;
-    u64 fl;
+    /* mm->lock covers brk bookkeeping, pt_lock covers the table work inside:
+     * kswapd's swap_out takes pt_lock, so the shrink/rollback loops must
+     * hold it too.  Lock order mm->lock -> pt_lock, as everywhere. */
+    u64 fl, pf;
     spin_lock_irqsave(&current->mm->lock, &fl);
+    spin_lock_irqsave(&current->mm->pt_lock, &pf);
     long r = sys_brk_locked(newbrk);
+    spin_unlock_irqrestore(&current->mm->pt_lock, pf);
     spin_unlock_irqrestore(&current->mm->lock, fl);
     return r;
 }
@@ -63,7 +69,11 @@ static long sys_brk_locked(u64 newbrk)
         if (mapped != tgt) {
             for (u64 va = old; va < mapped; va += PAGE_SIZE) {
                 u64 pa = vmm_unmap_user(current->mm->pml4, va);
-                if (pa) pmm_free(pa);
+                if (pa) {
+                    struct page *mp = pmm_page(pa);
+                    if (mp && (mp->flags & PG_anon)) lru_del(pa);
+                    pmm_free(pa);
+                }
             }
             return LNXRM_ENOMEM;
         }
@@ -71,7 +81,11 @@ static long sys_brk_locked(u64 newbrk)
     } else {
         for (u64 va = tgt; va < old; va += PAGE_SIZE) {
             u64 pa = vmm_unmap_user(current->mm->pml4, va);
-            if (pa) pmm_free(pa);
+            if (pa) {
+                struct page *mp = pmm_page(pa);
+                if (mp && (mp->flags & PG_anon)) lru_del(pa);
+                pmm_free(pa);
+            }
         }
         current->mm->mem_pages = have - (old - tgt) / PAGE_SIZE;
     }
@@ -183,14 +197,27 @@ static long sys_munmap(u64 addr, u64 len)
     int rc = vma_erase(current, addr, end);
     if (rc < 0) return rc;
 
+    u64 ptf;
+    spin_lock_irqsave(&current->mm->pt_lock, &ptf);
     for (u64 va = addr; va < end; va += PAGE_SIZE) {
+        u64 raw = vmm_user_pte_raw(current->mm->pml4, va);
+        if (swap_pte_is_entry(raw)) {
+            swap_pte_release(raw);
+            vmm_user_pte_store(current->mm->pml4, va, 0);
+            continue;
+        }
         u64 pte = vmm_user_pte(current->mm->pml4, va);
         u64 pa = vmm_unmap_user(current->mm->pml4, va);
         if (!pa) continue;
-        if (!(pte & PG_DEV)) pmm_free(pa);
+        if (!(pte & PG_DEV)) {
+            struct page *mp = pmm_page(pa);
+            if (mp && (mp->flags & PG_anon)) lru_del(pa); /* frame goes back to buddy */
+            pmm_free(pa);
+        }
         vmm_reclaim_empty_tables(current->mm->pml4, va);
     }
     current->mm->mem_pages = vmm_count_user_pages(current->mm->pml4);
+    spin_unlock_irqrestore(&current->mm->pt_lock, ptf);
     tlb_shootdown_mm(current->mm, addr, end - addr);
     return 0;
 }
@@ -221,7 +248,9 @@ static long sys_mprotect(u64 addr, u64 len, u64 prot)
             pg = v->end < end ? v->end : end;
             continue;
         }
-        if (!vmm_user_pte(current->mm->pml4, pg)) return LNXRM_ENOMEM;
+        if (!vmm_user_pte(current->mm->pml4, pg) &&
+            !swap_pte_is_entry(vmm_user_pte_raw(current->mm->pml4, pg)))
+            return LNXRM_ENOMEM; /* absent AND not evicted-to-swap */
         pg += PAGE_SIZE;
     }
 
@@ -230,7 +259,17 @@ static long sys_mprotect(u64 addr, u64 len, u64 prot)
 
     bool want_w = (prot & LNXRM_PROT_WRITE) != 0;
     bool want_x = (prot & LNXRM_PROT_EXEC) != 0;
+    /* mm->lock -> pt_lock: the rewrite must exclude kswapd's swap_out (it
+     * would otherwise resurrect a freed frame over a fresh swap entry), and
+     * the shared-file test walks the vma list. */
+    u64 ml, pf;
+    spin_lock_irqsave(&current->mm->lock, &ml);
+    spin_lock_irqsave(&current->mm->pt_lock, &pf);
+    struct vma *vcur = current->mm->vmas;
     for (u64 pg = addr; pg < end; pg += PAGE_SIZE) {
+        while (vcur && vcur->end <= pg) vcur = vcur->next;
+        bool shared = vcur && vcur->start <= pg && vcur->file &&
+                      (vcur->flags & LNXRM_MAP_SHARED) != 0;
         u64 pte = vmm_user_pte(current->mm->pml4, pg);
         if (!pte) continue; /* untouched: the VMA already carries the new prot */
         u64 pa = pte & PTE_PA_MASK;
@@ -238,9 +277,6 @@ static long sys_mprotect(u64 addr, u64 len, u64 prot)
 
         if (want_x) fresh &= ~PG_NX;
         else fresh |= PG_NX;
-
-        struct vma *v = vma_find(current, pg);
-        bool shared = v && v->file && (v->flags & LNXRM_MAP_SHARED);
 
         if (want_w) {
             if (shared) {
@@ -256,10 +292,10 @@ static long sys_mprotect(u64 addr, u64 len, u64 prot)
             fresh &= ~(PG_W | PG_COW); /* revoke: see the header comment */
         }
 
-        if (fresh == pte) continue;
-        if (vmm_user_pte_write(current->mm->pml4, pg, fresh) < 0)
-            return LNXRM_EFAIL; /* leaf vanished under us: impossible alone */
+        if (fresh != pte) vmm_user_pte_write(current->mm->pml4, pg, fresh);
     }
+    spin_unlock_irqrestore(&current->mm->pt_lock, pf);
+    spin_unlock_irqrestore(&current->mm->lock, ml);
     tlb_shootdown_mm(current->mm, addr, end - addr);
     return 0;
 }

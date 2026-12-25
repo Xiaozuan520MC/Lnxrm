@@ -109,9 +109,18 @@ def main(argv):
     ])
 
     # ---- 3. debugfs command script -----------------------------------
+    # Swap v1: one 4 KiB page per slot, preallocated so the kernel can walk
+    # the block map once at boot and then use raw LBAs.
+    # debugfs keeps all-zero files sparse, so fill with a scratch pattern:
+    # swap contents are written before they are ever read.
+    swap_zero = os.path.join(build_dir, "swap.zero")
+    chunk = b"\x5a" * (1024 * 1024)
+    with open(swap_zero, "wb") as f:
+        for _ in range(8):
+            f.write(chunk)
+
     cmds = []
-    cmds.append("write %s /README.md" % readme)
-    # debugfs' `write` keeps the source file's mode, which depends on the
+    cmds.append("write %s /README.md" % readme)    # debugfs' `write` keeps the source file's mode, which depends on the
     # builder's umask.  Pin it so stat's st_mode is the same everywhere.
     cmds.append("sif /README.md mode 0100644")
     cmds.append("mkdir /bin")
@@ -136,6 +145,8 @@ def main(argv):
     # The one world-writable place a uid 1000 shell can use.
     cmds.append("mkdir /tmp")
     cmds.append("sif /tmp mode 041777")
+    cmds.append("write %s /swap.img" % swap_zero)
+    cmds.append("sif /swap.img mode 0100600")
 
     cmds_path = os.path.join(build_dir, "disk.cmds")
     with open(cmds_path, "w") as f:
@@ -144,7 +155,7 @@ def main(argv):
     run(["debugfs", "-w", "-f", cmds_path, output])
 
     # ---- 4. verify every expected path has an inode ------------------
-    expected = ["/README.md", "/bin", "/lib", "/mod", "/tmp"]
+    expected = ["/README.md", "/bin", "/lib", "/mod", "/tmp", "/swap.img"]
     expected += ["/bin/%s" % os.path.basename(f) for f in user_elfs]
     expected += [d for _, d in lib_entries]
     expected += [d for d in lib_dirs]

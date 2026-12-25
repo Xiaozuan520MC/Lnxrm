@@ -18,6 +18,7 @@
 #include <cpu.h>
 #include <io.h>
 #include <sys/spinlock.h>
+#include <sys/percpu.h>
 #include <sys/klog.h> /* klog_record / klog_shown: every message is filtered
                        * and recorded here, in print.c, where the console
                        * lock and the shared format buffer already live */
@@ -25,10 +26,42 @@
 #include <framebuffer.h> /* console_out_unlock ends each batch with fb_console_flush() */
 
 static spinlock_t print_lock = SPINLOCK_INIT;
+/* A fault inside the fault report must not deadlock on its own console
+ * lock: the owner CPU may take it again, and only the outermost release
+ * drops the spinlock. */
+static volatile int print_owner = -1;
+static volatile u32 print_depth;
 
-void console_out_lock(u64 *flags) { spin_lock_irqsave(&print_lock, flags); }
+static int print_self(void)
+{
+    struct cpu_info *ci = this_cpu_data();
+    return ci ? (int)ci->id : -1;
+}
+
+void console_out_lock(u64 *flags)
+{
+    int me = print_self();
+    if (me >= 0 && __atomic_load_n(&print_owner, __ATOMIC_ACQUIRE) == me) {
+        print_depth++;
+        *flags = 0;
+        return;
+    }
+    spin_lock_irqsave(&print_lock, flags);
+    __atomic_store_n(&print_owner, me, __ATOMIC_RELEASE);
+    print_depth = 1;
+}
+
 void console_out_unlock(u64 flags)
 {
+    int me = print_self();
+    if (me >= 0 && __atomic_load_n(&print_owner, __ATOMIC_ACQUIRE) == me &&
+        print_depth > 1) {
+        print_depth--;
+        fb_console_flush();
+        return; /* a nested frame: the outer release is still pending */
+    }
+    __atomic_store_n(&print_owner, -1, __ATOMIC_RELEASE);
+    print_depth = 0;
     fb_console_flush();
     spin_unlock_irqrestore(&print_lock, flags);
 }

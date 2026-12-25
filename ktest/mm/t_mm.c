@@ -243,7 +243,7 @@ static void test_vmm_user_aspace(void)
     pmm_free(pa);
 
     /* destroy must reclaim the root plus every intermediate table */
-    vmm_destroy_user_aspace(root);
+    ktest_destroy_aspace(root);
     K_EXPECT_EQ(pmm_free_bytes(), before);
 }
 
@@ -286,7 +286,7 @@ static void test_vmm_count_user_pages(void)
 
     pmm_free(pa1);
     pmm_free(pa2);
-    vmm_destroy_user_aspace(root);
+    ktest_destroy_aspace(root);
     K_EXPECT_EQ(pmm_free_bytes(), before);
 }
 

@@ -19,6 +19,17 @@
  * pmm_init() -- everything lives on the boot stack. */
 #include <sys/ktest.h>
 #include <console.h>
+#include <mm/mm.h>
+#include <sys/sched.h> /* mm_struct */
+
+/* Synthetic-owner teardown for tests that build a bare address space: the
+ * zeroed lock is the unlocked state. */
+void ktest_destroy_aspace(u64 root)
+{
+    struct mm_struct mm;
+    memset(&mm, 0, sizeof(mm));
+    vmm_destroy_user_aspace(&mm, root);
+}
 
 static void test_mem(void)
 {

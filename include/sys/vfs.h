@@ -163,6 +163,7 @@ bool vfs_root_is_fat(void);   /* ...and it is the on-disk FAT32 volume (ENOSPC t
 bool vfs_root_is_ext2(void);  /* ...or it is the on-disk ext2 volume */
 const char *vfs_abs_path(const char *path, char *buf, size_t bufsz);
 long vfs_open_file(const char *path, int flags, u32 mode, struct file **out);
+long vfs_lookup(const char *path, int flags, u32 mode, struct vnode *vn, bool follow);
 size_t vfs_file_size(struct file *f);
 u64 vfs_file_size_now(struct file *f);
 long vfs_read_file(struct file *f, void *buf, size_t n);

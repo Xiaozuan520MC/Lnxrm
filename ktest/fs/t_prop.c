@@ -541,7 +541,9 @@ static void test_prop_page_table(void)
     }
     prop_check(vmm_count_user_pages(root) == 0, "pages left after teardown",
                vmm_count_user_pages(root), 0);
-    vmm_destroy_user_aspace(root);
+    struct mm_struct mm; /* synthetic owner: zeroed lock is the unlocked state */
+    memset(&mm, 0, sizeof(mm));
+    vmm_destroy_user_aspace(&mm, root);
     prop_check(pmm_free_bytes() == snap, "page-table case leaked frames", pmm_free_bytes(), snap);
 
     prop_end();
@@ -1077,7 +1079,9 @@ static void test_prop_elf(void)
             break;
         }
         u64 entry = elf_load(root, g.img, imgsize, &brk);
-        vmm_destroy_user_aspace(root);
+        struct mm_struct mm;
+        memset(&mm, 0, sizeof(mm));
+        vmm_destroy_user_aspace(&mm, root);
 
         prop_check(pmm_free_bytes() == before, "elf_load leaked frames", pmm_free_bytes(), before);
         prop_check(canary_damage_ee(g.pre, sizeof(g.pre)) == 0, "wrote before the image", 1, 0);

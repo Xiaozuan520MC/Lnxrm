@@ -58,6 +58,12 @@ bool oom_kill_largest(void)
     __atomic_store_n(&oom_killed, true, __ATOMIC_RELAXED);
     kprintf("[oom] frame allocation failed: killing pid %u (%s), %lu pages\n",
             (unsigned)v->pid, v->name, v->mm->mem_pages);
+    extern bool diag;
+    if (diag)
+        kprintf("[oom] free=%lu KiB buddy0=%lu anon=%u file=%u\n",
+                (unsigned long)(pmm_free_bytes() / 1024),
+                (unsigned long)pmm_order_free(0),
+                (unsigned)lru_anon_pages(), (unsigned)lru_file_pages());
     send_signal(v, SIGKILL);
     return true;
 }

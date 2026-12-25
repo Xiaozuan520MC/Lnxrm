@@ -3,7 +3,7 @@
 > 本文回答：**以 POSIX.1-2017 为目标，内核、libc、shell/工具三层分别还缺什么、要先做什么。**
 > 姊妹篇：`docs/COMPATIBLE/LINUX.md`（Linux 功能对照：同一类场景 Linux 提供什么、LNXRM 缺什么）。两份文档共享的若干工作项已在文中标注。
 >
-> 基线：73 个 syscall（`arch/lnxrm_syscalls.def`）、ktest 212 cases / 6061 checks、smoke 403/403。
+> 基线：73 个 syscall（`arch/lnxrm_syscalls.def`）、ktest 214 cases / 6080 checks、smoke 分段全绿（default 413/413；各形态数字见 `GAP_ANALYSIS.md`）。
 > 本文只写"结论 + 缺口 + 落点 + 优先级"，不写实现细节；具体代码边界见 `docs/CODEBASE/`。
 
 ---
@@ -76,7 +76,7 @@ POSIX.1-2017 分四卷，与内核直接相关的是前两卷：
 | 1 | `wait`/`waitpid` 状态必须是 16 位编码：正常退出 `code<<8`，信号终止为 `signo`，`WIF*` 可判别 | 内核把 `exit_code` 原样返回（`kernel/sched/exit.c:sys_waitpid`） | 在 `sys_exit` 里编码状态，或在 libc 层转换（建议内核编码，Linux 同构） | `kernel/sched/exit.c` | **P0** |
 | 2 | `getpid()` 在线程中返回线程组 id | `h_getpid` 返回 `current->pid`，线程中是 tid | 改为 `current->tgid`；另加 `gettid()`（Linux 用） | `kernel/syscall/sys_proc.c` | **P0** |
 | 3 | `execve` 支持 `#!` 脚本 | `kernel/sched/exec.c` 只认 ELF，脚本返回 `ENOEXEC` | 读首行 `#!`，改 exec 目标为解释器并把脚本路径并入 argv | `kernel/sched/exec.c` | **P0** |
-| 4 | `ARG_MAX` 级别参数空间 | `EXEC_MAX_ARGS=16`、`EXEC_ARG_LEN=64`（`kernel/internal/task_internal.h`） | 参数改为 exec 时动态拷贝到新栈，取消 16×64 上限 | `kernel/sched/exec.c` | P1 |
+| 4 | `ARG_MAX` 级别参数空间 | `EXEC_MAX_ARGS=16`、`EXEC_ARG_LEN=64`（`include/internal/task_internal.h`） | 参数改为 exec 时动态拷贝到新栈，取消 16×64 上限 | `kernel/sched/exec.c` | P1 |
 | 5 | `waitpid` 的 `WUNTRACED/WCONTINUED`、`waitid` | 只有 `WNOHANG` | 随作业控制一起做（§3.3） | `kernel/sched/exit.c` | P1 |
 | 6 | `_exit` 与 `exit` 区分（`exit` 运行 atexit/stdio 清理） | 内核 `exit` 即 `_exit` 语义（正确） | libc 实现 `exit` | libc | P1 |
 | 7 | `exit_group`（多线程整体退出） | 无；`kexit` 只退当前线程 | 新增 `exit_group` syscall（也是 Linux 兼容项） | `kernel/sched/exit.c` | P1 |

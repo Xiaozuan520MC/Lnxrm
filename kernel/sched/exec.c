@@ -198,11 +198,11 @@ static void exec_commit(const struct exec_args *a, u64 new_pml4, u64 brk_end,
 {
     u64 old_pml4 = current->mm->pml4;
 
-    vma_writeback(current, old_pml4, 0, MMAP_TOP);
+    vma_writeback(current, old_pml4, 0, MMAP_TOP); /* per-page pt_lock + pinned I/O */
 
     vmm_switch_to(new_pml4);
     current->mm->pml4 = new_pml4;
-    vmm_destroy_user_aspace(old_pml4);
+    vmm_destroy_user_aspace(current->mm, old_pml4);
 
     vma_free_all(current);
     current->mm->brk_base = (void *)ALIGN_UP(brk_end, PAGE_SIZE);
@@ -320,14 +320,14 @@ long sys_execve(const char *upath, char *const uargv[], char *const uenvp[])
 
     u64 stack_top = exec_stack_top();
     if (user_stack_map(new_pml4, stack_top) < 0) {
-        vmm_destroy_user_aspace(new_pml4);
+        vmm_destroy_user_aspace(current->mm, new_pml4);
         return LNXRM_ENOMEM;
     }
 
     struct exec_images im;
     memset(&im, 0, sizeof im);
     if ((err = exec_load_images(new_pml4, a.path, &im)) < 0) {
-        vmm_destroy_user_aspace(new_pml4);
+        vmm_destroy_user_aspace(current->mm, new_pml4);
         return err;
     }
 

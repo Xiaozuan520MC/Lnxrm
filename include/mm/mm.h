@@ -24,6 +24,8 @@ extern "C" {
 struct mm_struct;
 
 void tlb_shootdown_mm(struct mm_struct *mm, u64 va, u64 len);
+/* Bounded wait: false = the peer has not acknowledged yet (IPI still live). */
+bool tlb_shootdown_mm_try(struct mm_struct *mm, u64 va, u64 len, u64 max_spins);
 
 
 #define PMM_WINDOW_TOP 0x80000000UL
@@ -47,6 +49,7 @@ int pmm_max_order(void);   /* first refused order (0..max-1 are valid) */
 #define PG_writeback  0x0004u /* an I/O owns the frame right now */
 #define PG_referenced 0x0008u /* touched since the last scan: second chance */
 #define PG_anon       0x0010u /* LRU_ANON; clear means LRU_FILE */
+#define PG_deferred   0x0020u /* swapper skipped it once: back off one scan */
 
 struct page {
     u32 flags;      /* PG_* above */
@@ -116,13 +119,15 @@ u64 master_pml4_phys(void);
 void vmm_heap_region(u64 *phys_out, u64 *size_out);
 u64 vmm_new_user_aspace(void); /* pml4 phys for a process; 0 if there is no
                                 * frame for the root */
-void vmm_destroy_user_aspace(u64 pml4);
+void vmm_destroy_user_aspace(struct mm_struct *mm, u64 pml4);
 int vmm_map_user(u64 pml4, u64 va, u64 pa, bool writable, bool user, bool exec);
 u64 vmm_unmap_user(u64 pml4, u64 va); /* returns freed pa or 0 */
 void vmm_reclaim_empty_tables(u64 pml4, u64 va);
 u64 vmm_translate_in(u64 pml4, u64 va);
 u64 vmm_user_pte(u64 pml4, u64 va);
 int vmm_user_pte_write(u64 pml4, u64 va, u64 pte);
+u64 vmm_user_pte_raw(u64 pml4, u64 va); /* leaf value even when not present */
+int vmm_user_pte_store(u64 pml4, u64 va, u64 val);
 bool vmm_writable_in(u64 root, u64 va);
 void vmm_switch_to(u64 pml4);
 bool vmm_is_user_range(u64 lo, u64 hi);

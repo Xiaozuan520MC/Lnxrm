@@ -4,6 +4,12 @@
 
 ## 2026-12
 
+- **12-25 页表拆解/访问锁缺失（C76）**：页表写入者与释放者不同锁甚至无锁，exit 销毁与 kswapd 换出并发时表页 UAF + PENDING 槽位被第二页抢走。修法：`vmm_destroy_user_aspace` 全程持 `mm->pt_lock`（签名带 mm）、`rmap_find_one`/pagecache 收集器在收集锁内取 mm 引用 + `mm_put` 先摘 rmap 再复核计数、`swap_slot_free` 只放行 `SWP_VALID`（owner 专用 `swap_slot_abort`）、`vma_writeback`/`vma_fork_shared`/mprotect/demand_page/cow_fault/exec_grant/swap_in 九处无锁访问上锁（writeback 逐页锁 + 钉帧 + 锁外 ext2 写）。锁序 `mm->lock → pt_lock` 入 §8.7。ktest 218/6138/0；**已验证（12-25）**：修复后二进制 smp4 全量 smoke 全绿（含 swap 110/110）+ smp2/smp4 六场景取证全 0。
+- **12-25 swap v1**：`/swap.img`（8 MiB=2048 页）slot→LBA 预缓存；swap entry = 非 present + bit8 + slot<<12，无 swap cache、独占页一槽一引用；`swap_out_page` 存 entry→解锁→有界 shootdown→写盘→`SWP_VALID`→释放帧，`swap_in_page` slot_pin→回读→CAS 安装→释放 slot；kswapd 匿名预算 2048 页 + 文件 384 页、门槛 8×high；`swaptest` 子/父双进程逐页回读工具。实测：46 MiB 逐页回读 ok=1、换出 3072 页、满盘 2048/2048；OOM 三形态取证（杀 8977/13610 页）；ktest 4 用例；smoke `swap` 档 110/110。
+- **12-25 RELRO 回归根因**：TCG `qemu64` 无 PKU，异常 dump 的 `rdpkru` 即 `#UD`，嵌套异常重入 `print_lock` 死锁。修法：`CR4.PKE` 门控 `rdpkru`、删 `wbinvd` 自检、#PF dump 加 `current->mm` 空指针防护、`print_lock` 改可重入（owner CPU/depth，所有解锁路径必释放）。串口 `#UD rip=` 直接定位；smoke 全量恢复全绿。
+- **12-25 C74-1 收口**：`swaptest num()` 把 `"0"` 当缺省，`swaptest 0 22` 实分 66 MiB 造成"22 MiB 就 OOM"误报；修后 22 MiB 场景 anon 正常回落（1 页）。
+- **12-25 smoke 两处修复**：Guest 构造把 `-machine` 提取放最前（否则 `if=ide` 绑到默认 pc 机器，AHCI 不出现、根挂不上，全线伪失败）；`extra_disks` 循环变量遮蔽 `shlex` 结果导致 dual-disk 档必崩（`TypeError: list + str`）。
+
 - **12-23 真机旧 userland 全进程 SIGSEGV（err=0x15）**：旧镜像的代码段被映射成「只读 + XD」，内核按 NX 严格判定后首条指令即取指保护错。修法：`exec_grant()` 对「present + 取指 + 只读 + XD」的页面就地清 NX 授权（可写/COW/MMIO 仍拒绝，W^X 不变），`vmm_map_user()` 每次映射顺带修正三层表项的 U/NX，异常 dump 改为单次持锁输出并逐级打印 U/W/N 位。真机验证：旧 userland 完整跑起来、shell 提示符出现、心跳证明系统存活。
 - **12-23 启动与卡死可观测性**：`boot_stage` 阶段标记；`[stall]`（某核停止 tick）与 `[lock]`（自旋锁等待超时）两条绕开 print_lock、直写串口与 VGA 底行；默认关闭的 `diag` 开关带前 48 条系统调用轨迹、5 秒心跳与 `exec grant` 日志。`sysfs_init()` 移到 `sti` 之后，不再可能阻塞启动。真机据此定位到「BSP 停在 sysfs_init → jiffies 冻结 → 所有 sleep 永不唤醒」。
 - **12-23 真机 BIOS 黑屏**：panic 发生在 `fb_init()` 之前，图形模式下不可见。根因是 E820 低端碎片使 16 MiB 堆窗口整段落在 reserved 区；改为遍历 usable 条目、在最高可容纳条目的尾部放置堆窗口。同轮注释瘦身 147 文件 -9502 行（35.4% → 7.22%）。KTEST 6080/6080，smoke 四形态全绿。

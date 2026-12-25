@@ -30,6 +30,9 @@ void rmap_detach(struct vma *v);
 
 u32 rmap_unmap_page(u64 pa);
 
+/* One (mm, va) that maps an anon frame; used by the swapper. */
+int rmap_find_one(u64 pa, struct mm_struct **mm_out, u64 *va_out);
+
 #ifdef __cplusplus
 }
 #endif

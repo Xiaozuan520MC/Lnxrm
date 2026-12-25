@@ -1,6 +1,6 @@
 # §8 SMP、ACPI 与中断
 
-> 本文回答：第二颗 CPU 怎么起来、中断怎么进内核、多核下哪些锁是必须的、系统调用入口/出口在 ring 切换时做了什么。超时、向量号、锁的数量等数值见 `include/sys/smp.h`、`arch/x86_64/include/sys/apic.h` 与 `arch/x86_64/`。
+> 本文回答：第二颗 CPU 怎么起来、中断怎么进内核、多核下哪些锁是必须的、系统调用入口/出口在 ring 切换时做了什么。超时、向量号、锁的数量等数值见 `include/sys/smp.h`、`arch/x86_64/include/apic.h` 与 `arch/x86_64/`。
 
 ## 8.1 职责边界
 
@@ -95,6 +95,7 @@ isr_common(f)
 | `task_table_lock` / `pid_lock` | 任务槽与 pid | 只在创建/回收的短临界区；新增嵌套前先核对现有调用链 |
 | `pmm_lock` / `kheap_lock` | 物理页与内核堆 | 分配路径短临界区；堆的每 CPU magazine 只在本地 CPU 关中断访问 |
 | `mm->lock` | 一个地址空间的 VMA 表、brk、内存账 | irqsave（#PF 也取它）；持锁时不做 I/O；缺页用 `vma_snapshot()` 取快照后出锁 |
+| `mm->pt_lock` | 一个地址空间的用户页表（叶/中间表页的读写与回收） | irqsave；#PF 与 kswapd `swap_out` 共用；锁序 **`mm->lock → pt_lock`**（brk、mprotect 尾段嵌套），其下只挂叶子锁（pmm/lru/sw/io）；持锁不做 I/O（`vma_writeback` 逐页取锁、帧 `pmm_ref` 钉住后锁外做 ext2 写）；等 shootdown ack 必须先释放锁（swap_out 存完 entry 即解锁）；`mm_put` 的整棵树销毁在锁内走完。**已知边界**：#PF 等锁最坏 = 持有者跑完一段拆解/安装循环，实测 13610 页 teardown 在 TCG 下也远低于 ~1.8 s 的 `[stall]` 窗口；持锁者无睡眠、无 I/O，等待必有界 |
 | `files->lock` | fd 表（`CLONE_FILES` 线程共享） | irqsave；close/dup2 的释放动作在锁外做 |
 | futex 桶锁（256 桶） | futex 等待链 | 桶内只摘/挂链；REQUEUE 要跨两桶时按桶下标升序取锁；`sched_wake_task` 一律锁外 |
 | `cache_shard->lock`（16 片） | 块缓存元数据（每片 4 槽、独立 LRU） | **不跨 `blk_io_*`**；一个 sector 只属一片；`busy` 槽不能被选中；跨片操作逐片取放，从不同时持两把 |
@@ -136,7 +137,7 @@ isr_common(f)
 ## 8.11 维护提示
 
 - 锁表只在 8.7 写一次；新增锁时同时更新 §10。
-- 中断向量/超时数值不抄；写"见 `arch/x86_64/include/sys/apic.h`"。
+- 中断向量/超时数值不抄；写"见 `arch/x86_64/include/apic.h`"。
 - 真机/固件差异（GRUB 版本、FADT 偏移）进 `GAP_ANALYSIS_DONE.md` 或 `../BUILD/ERROR.md`。
 
 ## 8.12 SMP 扩展性：目标锁层级与 P0 度量（2026-12-20）

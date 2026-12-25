@@ -281,11 +281,12 @@ static void stall_check(void)
                            (unsigned long)jiffies, (unsigned)boot_stage, stuck,
                            sysfs_busy ? (const char *)sysfs_busy : "-");
         for (u32 i = 0; i < MAX_CPUS; i++) {
-            if (!(stuck & (1u << i))) continue;
             struct cpu_info *c = &cpu_table[i];
+            if (!c->started) continue;
             struct task *t = c->_current;
             u64 tk = c->ticks[0] + c->ticks[1] + c->ticks[2];
-            console_raw_printf("[stall] c%u t=%lu d=%u w=%#lx me=%u/%d sys=%u", i,
+            console_raw_printf("[stall] c%u st=%u t=%lu d=%u w=%#lx me=%u/%d sys=%u", i,
+                               (stuck & (1u << i)) != 0,
                                (unsigned long)tk, (unsigned)c->spin_depth,
                                (unsigned long)c->wait_lock, t ? t->pid : 0,
                                t ? (int)t->state : -1, t ? t->last_sys : 0);

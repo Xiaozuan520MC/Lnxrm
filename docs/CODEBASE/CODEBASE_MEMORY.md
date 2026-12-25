@@ -7,8 +7,8 @@
 - **物理页**：把 E820 可用区变成可分配的 4 KiB 帧，支持 order 0..MAX_ORDER 的 buddy 分配与帧引用计数。
 - **内核堆**：在内核虚拟窗口里提供 `kmalloc/kfree`，服务内核内部的小对象。
 - **用户地址空间**：每进程一套 PML4、VMA 表和页表；处理缺页、COW、栈增长、文件映射。
-- **页缓存与回收**：文件页按 `(dev, ino)` 进统一 page cache；文件/匿名双 LRU + 三级水位；直接回收、kswapd、flusher 三种上下文（v1 只回收干净文件页）。
-- **不负责**：swap、匿名页换出、大页、NUMA（匿名页进 LRU 只做记账与反向映射）。
+- **页缓存与回收**：文件页按 `(dev, ino)` 进统一 page cache；文件/匿名双 LRU + 三级水位；直接回收、kswapd、flusher 三种上下文；**swap v1** 把独占匿名页换出到 `/swap.img`。
+- **不负责**：大页、NUMA、多 swap 设备、swap cache（v1 的 swap entry 只有一份 PTE 引用）。
 
 ## 3.2 代码地图
 
@@ -18,8 +18,10 @@
 | `kernel/mm/kheap.c` | 分离空闲链内核堆 | `kheap_init`、`kmalloc`、`kfree`、`kheap_used_bytes`、`kheap_cached_bytes` |
 | `kernel/mm/vmm.c` | 页表、三槽地址空间、W^X、映射/解映射 | `vmm_init`、`vmm_new_user_aspace`、`vmm_map_user`、`vmm_unmap_user`、`vmm_kernel_wx` |
 | `kernel/mm/vma.c` | VMA 表、mmap/munmap/mprotect、fork 继承、写回 | `vma_insert`、`vma_erase`、`vma_protect`、`vma_dup`、`vma_writeback` |
-| `kernel/mm/pagefault.c` | #PF 三段分发 | `page_fault_try_fix`、`demand_page`、`stack_grow`、`cow_fault`、`page_cow_break` |
+| `kernel/mm/mmap_syscall.c` | `brk/mmap/munmap/mprotect` 系统调用入口 | `sys_brk`、`sys_mmap`、`sys_munmap`、`sys_mprotect` |
+| `kernel/mm/pagefault.c` | #PF 四步分发 | `page_fault_try_fix`、`demand_page`、`stack_grow`、`cow_fault`、`page_cow_break`、`exec_grant` |
 | `kernel/mm/pagecache.c` | 统一文件页缓存（按 inode 键控） | `pagecache_get`、`pagecache_drop_file`、`pagecache_evict`、`pagecache_i_mmap_add` |
+| `kernel/mm/swap.c` | swap v1：`/swap.img` 块映射、slot 位图、换出/换入 | `swap_init`、`swap_out_page`、`swap_in_page`、`swap_in_all`、`swap_slot_free` |
 | `kernel/mm/reclaim.c` | 文件/匿名 LRU、水位、直接回收、kswapd、flusher | `lru_add`、`lru_del`、`lru_reclaim`、`reclaim_pages`、`reclaim_threads_start`、`mm_available_pages` |
 | `kernel/mm/rmap.c` | 反向映射（anon_vma / i_mmap） | `rmap_add`、`rmap_detach`、`rmap_unmap_page`、`vma_rmap_add` |
 | `kernel/mm/filepage.c` | 旧文件页接口的适配层 | `filepage_get`/`filepage_reclaim`（转 `pagecache_*`） |
@@ -80,14 +82,15 @@ PML4 三槽布局：
       → demand_page：VMA 存在且权限允许 → 补帧 → 填 PTE
       → stack_grow：地址落在栈增长窗且靠近 RSP → 扩栈
       → cow_fault：写 + PG_COW → page_cow_break
+      → exec_grant：present + 取指 + 只读 + XD → 就地清 NX 重试
   失败 → 用户态转 SIGSEGV；内核态 panic
 ```
 
-三段顺序是硬约定：**先按 VMA 拒绝越权，再谈补页**。`err` 的每个位都要认：只判断"是不是写"会把 NX 取指误当成 COW，造成无限缺页循环。
+四步顺序是硬约定：**先按 VMA 拒绝越权，再谈补页**。`err` 的每个位都要认：只判断"是不是写"会把 NX 取指误当成 COW，造成无限缺页循环。`exec_grant` 只放宽"只读且已 XD"的取指页，可写/COW/MMIO 一律拒绝；PCID 关闭时只要 `mm->active_cpus` 还有其他 CPU 就放弃（不能带锁等 IPI）。
 
 并发上：`demand_page` 先在 `mm->lock` 里用 `vma_snapshot()` 复制 VMA 并给文件加引用，**出锁后**才分配帧、读文件；同样要取这把锁的 munmap 因此摘不走它脚下的节点。
 
-**阅读顺序**：`page_fault_try_fix` → `demand_page` → `stack_grow` → `cow_fault` → `page_cow_break`。
+**阅读顺序**：`page_fault_try_fix` → `demand_page` → `stack_grow` → `cow_fault` → `page_cow_break` → `exec_grant`。
 
 ## 3.7 COW、页缓存与回收
 
@@ -97,10 +100,10 @@ PML4 三槽布局：
 - **文件页只有一个缓存对象**：`pagecache.c` 按 `(dev, ino)` 建 `address_space`（合成 inode 无号时退回 vnode 指针），对象内按页偏移哈希；`struct page` 的 `mapping/index` 指回该对象与偏移。`vnode.pc_as` 记住节点打开过的对象——`unlink(2)` 可能提前释放 inode 号，按号查找会找不到。
 - **对象按打开共享，引用按节点计**：每个把 `pc_as` 指向该对象的 vnode 持一份引用（`as_bind_locked`），最后一次 close 才摘链、清页、`kfree`。`vfs_close_file()` 必须先 `filepage_drop_file()` 再 `ops->close()`，因为后者会释放 vnode。`vfs_file_is_regular()` 用形状（非目录、有 priv、无 drv）挡住设备/管道/共享内存对象，别让它们进缓存。
 - **`MAP_SHARED` 与 `MAP_PRIVATE` 共用一帧**：私有读故障映射缓存帧但 PTE 只读，首次写走 COW 复制（`MM_PRIVATE_FILE_VIA_CACHE = 1`）；`mprotect(PROT_WRITE)` 对私有页按 `pmm_refcount(pa) > 1` 补 `PG_COW`，共享页直接给 `PG_W` 且永不 COW。写回只发生在 `sys_munmap`、`exec_commit`、`sys_exit` 三处；脏页由硬件 `PG_D` 认定，线程组只由最后一个线程执行。
-- **匿名页进 LRU 只做记账**：`#PF` 给匿名帧写 `mapping = &mm->anon_vma`、`index`，并 `lru_add(pa, true)`；v1 没有 swap，扫描只碰文件页。
+- **匿名页进 LRU 记着 `mapping = &mm->anon_vma` 与页内偏移**：`#PF` 首次映射时写入并 `lru_add(pa, true)`；swap v1 的换出靠这对字段反查 `(mm, va)`。换出只挑 `refcount == 1 && mapcount == 1` 的独占页，没有 swap cache，一个 slot 只有一份 PTE 引用。
 - **LRU 判据**：两条链表（文件/匿名），链接存帧号，`PG_referenced` 是二次机会位。可回收 = `refcount == 1 + mapcount`（只剩缓存自己 + 每个 PTE 一份）、非脏、非回写；先 `rmap_unmap_page()` 摘 PTE 再 `pagecache_evict()`，失败就放回链表尾。
 - **三级水位**（由 managed 推导，不配置）：min = managed/64（≥64 页）、low = 1.25×min、high = 1.5×low。`MemAvailable = free + 可丢弃干净文件页`，`/proc/meminfo` 还给出 `WatermarkMin/Low/High`、`FilePages`、`AnonPages`。
-- **回收有三种上下文**：① 直接回收——`pmm_alloc_order(0)` 在 buddy 干涸且 `mm_reclaim_active()` 时 `reclaim_pages(1)`（`reclaim_threads_start()` 之前不生效，引导期行为不变）；② kswapd——单实例，低于 low 醒、到 high 停，50 ms 轮询；③ flusher——1 s 周期回收一批。`#PF` 里 IF=0，`reclaim_can_unmap()` 只允许收无人映射页；撤 PTE 必须能收 TLB shootdown 的 IPI，所以只在 kswapd/flusher 里做。
+- **回收有三种上下文**：① 直接回收——`pmm_alloc_order(0)` 在 buddy 干涸且 `mm_reclaim_active()` 时 `reclaim_pages(1)`（`reclaim_threads_start()` 之前不生效，引导期行为不变）；② kswapd——单实例，10 ms 轮询，free 低于 4×high 时按 2048 页的匿名预算扫描、384 页文件预算；③ flusher——1 s 周期回收一批。`#PF` 里 IF=0，`reclaim_can_unmap()` 只允许收无人映射页；撤 PTE 必须能收 TLB shootdown 的 IPI，所以换出只在 kswapd/flusher 里做。
 - **v1 局限**：页缓存不持有可写句柄，脏页 I/O 仍由 `vma_writeback`（unmap/exec/exit）完成；匿名页只记账不回收。
 
 ## 3.8 OOM killer

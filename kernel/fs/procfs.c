@@ -26,6 +26,7 @@
 #include <mm/mm.h>
 #include <mm/vma.h>
 #include <mm/pagecache.h>
+#include <mm/swap.h>
 #include <console.h>
 #include <boot.h>
 #include <cpu.h> /* jiffies, HZ */
@@ -515,8 +516,10 @@ static int show_meminfo(struct seq_file *m)
     seq_printf(m, "MemAvailable:   %lu kB\n", avail / 1024);
     seq_printf(m, "Buffers:        0 kB\n");
     seq_printf(m, "Cached:         %lu kB\n", pagecache_pages() * (PAGE_SIZE / 1024));
-    seq_printf(m, "SwapTotal:      0 kB\n");
-    seq_printf(m, "SwapFree:       0 kB\n");
+    u64 swap_total = swap_total_pages() * (PAGE_SIZE / 1024);
+    u64 swap_free = (swap_total_pages() - swap_used_pages()) * (PAGE_SIZE / 1024);
+    seq_printf(m, "SwapTotal:      %lu kB\n", swap_total);
+    seq_printf(m, "SwapFree:       %lu kB\n", swap_free);
     seq_printf(m, "WatermarkMin:   %lu pages\n", (unsigned long)mm_watermark(0));
     seq_printf(m, "WatermarkLow:   %lu pages\n", (unsigned long)mm_watermark(1));
     seq_printf(m, "WatermarkHigh:  %lu pages\n", (unsigned long)mm_watermark(2));
