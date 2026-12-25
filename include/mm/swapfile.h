@@ -28,7 +28,6 @@ struct task;
 #define SWP_SLOT_SHIFT 12
 #define SWP_MAX_SLOTS  4096 /* 16 MiB at 4 KiB pages */
 
-bool swap_init(void);
 bool swap_enabled(void);
 u64 swap_total_pages(void);
 u64 swap_used_pages(void);
@@ -39,9 +38,14 @@ void swap_pte_release(u64 pte);
 void swap_slot_free(u32 slot);   /* external: refuses in-flight slots */
 void swap_slot_abort(u32 slot);  /* owner: releases any pinned slot */
 
+long sys_swapon(const char *path); /* -EBUSY when already on or closing */
+int swap_init(const char *path); /* 0 = on; -ENOENT/-EINVAL/-EIO/-EBUSY */
+/* swapon(2)/swapoff(2): the only paths that enable or disable swap. *//* -EBUSY when already on or closing */
+long sys_swapoff(void);          /* -ENOMEM keeps the area enabled */
+
 bool swap_out_page(u64 pa);
-bool swap_in_page(struct task *t, u64 va);
-void swap_in_all(struct task *t);
+int swap_in_page(struct task *t, u64 va, bool may_oom); /* 1/0/-ENOMEM */
+int swap_in_all(struct task *t, bool may_oom); /* -ENOMEM when a page failed */
 
 #ifdef CONFIG_KTEST
 bool swap_test_bind(u32 pages); /* RAM-backed device for the encoding/slot tests */

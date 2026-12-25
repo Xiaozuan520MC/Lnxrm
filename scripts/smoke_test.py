@@ -935,14 +935,19 @@ def run_swap_steps(report, guest, args):
         report.add("shell: %s" % label, True)
         return guest.region(start)
 
-    # swaptest first: it also gives kswapd time to finish probing /swap.img.
+    # swapon(2) is the only path that enables swap: turn it on, pressure it,
+    # then switch it off and watch SwapTotal fall back to zero.
+    step("swapon /swap.img", br"swapon ok", "swapon /swap.img succeeds")
     region = step("swaptest 0 46", br"swaptest\.ok=1",
                   "swaptest swap-out/in round trip")
     if region is not None:
         report.add("swaptest verified every page after swap-in",
                    b"swaptest.ok=1" in region, "guest reported ok=0")
     step("cat /proc/meminfo", br"SwapTotal:\s+[1-9][0-9]*",
-         "swapon active (root image carries /swap.img)")
+         "SwapTotal nonzero while swap is on")
+    step("swapoff /swap.img", br"swapoff ok", "swapoff drains every slot")
+    step("cat /proc/meminfo", br"SwapTotal:\s+0 kB",
+         "SwapTotal zero after swapoff")
     report.add("console still alive at shutdown",
                b"[PANIC]" not in bytes(guest.buf)[-4096:])
 
@@ -1147,10 +1152,10 @@ def run_shell_steps(report, guest, args):
     else:
         report.add("shell: send 'su'", False, "stdin closed")
 
-    # Every flavour boots the same root image, which carries /swap.img: the
-    # swapon state is part of the baseline, not an optional extra.
-    step("cat /proc/meminfo", br"SwapTotal:\s+[1-9][0-9]*",
-         "swapon active (root image carries /swap.img)")
+    # Swap comes up only via swapon(2): the stock image carries /swap.img but
+    # nothing auto-probes it, so the baseline expects it switched off.
+    step("cat /proc/meminfo", br"SwapTotal:\s+0 kB",
+         "swap off until swapon (root image carries /swap.img)")
 
     tail_bytes = bytes(guest.buf)[-4096:]
     report.add("console still alive at shutdown", b"[PANIC]" not in tail_bytes)

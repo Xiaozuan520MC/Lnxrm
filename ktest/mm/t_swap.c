@@ -19,7 +19,7 @@
  * `swaptest` step, not here. */
 #include <sys/ktest.h>
 #include <console.h>
-#include <mm/swap.h>
+#include <mm/swapfile.h>
 #include <mm/mm.h>
 #include <mm/vma.h>
 #include <sys/sched.h>
@@ -38,12 +38,28 @@ static void test_swap_entry_roundtrip(void)
 static void test_swap_real_backend(void)
 {
     /* KTEST boots the same ext2 root as the release image: /swap.img is
-     * there, so the first init must succeed and repeat calls are idempotent. */
-    K_EXPECT_EQ((u64)swap_init(), 1);
+     * there, and swapon is explicit now.  Repeat calls are idempotent. */
+    K_EXPECT_EQ((u64)swap_init("/swap.img"), 0);
     K_EXPECT_EQ((u64)swap_enabled(), 1);
     K_EXPECT_EQ((u64)swap_total_pages(), 2048);
-    K_EXPECT_EQ((u64)swap_init(), 1);
+    K_EXPECT_EQ((u64)swap_init("/swap.img"), 0);
     K_EXPECT_EQ((u64)swap_total_pages(), 2048);
+}
+
+/* swapon/swapoff: the real backend is enabled explicitly now.  swapoff must
+ * drain every slot (none are in use here) and leave the area disabled; the
+ * following swapon proves the teardown released the tables cleanly. */
+static void test_swap_on_off(void)
+{
+    K_EXPECT_EQ((u64)swap_init("/swap.img"), 0);
+    K_EXPECT_EQ((u64)swap_enabled(), 1);
+    K_EXPECT_EQ((u64)swap_total_pages(), 2048);
+    K_EXPECT_EQ((u64)sys_swapoff(), 0);
+    K_EXPECT_EQ((u64)swap_enabled(), 0);
+    K_EXPECT_EQ((u64)swap_total_pages(), 0);
+    K_EXPECT_EQ((u64)sys_swapoff(), -LNXRM_EINVAL); /* nothing to switch off */
+    K_EXPECT_EQ((u64)swap_init("/swap.img"), 0);
+    K_EXPECT_EQ((u64)swap_enabled(), 1);
 }
 
 static void test_swap_slots(void)
@@ -110,7 +126,7 @@ static void test_swap_in_all_releases_slot(void)
     K_ASSERT(vmm_user_pte_store(mm.pml4, USER_BASE, entry) == 0);
     pmm_free(dummy); /* the PTE no longer maps it */
 
-    swap_in_all(&t); /* no VMA covers the address: the slot must be freed */
+    swap_in_all(&t, false); /* no VMA covers the address: the slot must be freed */
     K_EXPECT_EQ((u64)swap_used_pages(), 0);
     K_EXPECT_EQ(vmm_user_pte_raw(mm.pml4, USER_BASE), 0);
 
@@ -126,5 +142,6 @@ static void test_swap_in_all_releases_slot(void)
 
 KTEST("swap", KTEST_LATE, test_swap_entry_roundtrip);
 KTEST("swap", KTEST_LATE, test_swap_real_backend);
+KTEST("swap", KTEST_LATE, test_swap_on_off);
 KTEST("swap", KTEST_LATE, test_swap_slots);
 KTEST("swap", KTEST_LATE, test_swap_in_all_releases_slot);

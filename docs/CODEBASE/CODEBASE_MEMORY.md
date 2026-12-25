@@ -21,7 +21,7 @@
 | `kernel/mm/mmap_syscall.c` | `brk/mmap/munmap/mprotect` 系统调用入口 | `sys_brk`、`sys_mmap`、`sys_munmap`、`sys_mprotect` |
 | `kernel/mm/pagefault.c` | #PF 四步分发 | `page_fault_try_fix`、`demand_page`、`stack_grow`、`cow_fault`、`page_cow_break`、`exec_grant` |
 | `kernel/mm/pagecache.c` | 统一文件页缓存（按 inode 键控） | `pagecache_get`、`pagecache_drop_file`、`pagecache_evict`、`pagecache_i_mmap_add` |
-| `kernel/mm/swap.c` | swap v1：`/swap.img` 块映射、slot 位图、换出/换入 | `swap_init`、`swap_out_page`、`swap_in_page`、`swap_in_all`、`swap_slot_free` |
+| `kernel/mm/swapfile.c` | swap v1：`/swap.img` 块映射、slot 位图、换出/换入 | `swap_init(path)`、`sys_swapon`、`sys_swapoff`、`swap_out_page`、`swap_in_page`、`swap_in_all`、`swap_slot_free` |
 | `kernel/mm/reclaim.c` | 文件/匿名 LRU、水位、直接回收、kswapd、flusher | `lru_add`、`lru_del`、`lru_reclaim`、`reclaim_pages`、`reclaim_threads_start`、`mm_available_pages` |
 | `kernel/mm/rmap.c` | 反向映射（anon_vma / i_mmap） | `rmap_add`、`rmap_detach`、`rmap_unmap_page`、`vma_rmap_add` |
 | `kernel/mm/filepage.c` | 旧文件页接口的适配层 | `filepage_get`/`filepage_reclaim`（转 `pagecache_*`） |

@@ -21,7 +21,7 @@
 #include <sys/spinlock.h>
 #include <mm/mm.h>
 #include <mm/vma.h>
-#include <mm/swap.h>
+#include <mm/swapfile.h>
 #include <console.h>
 #include <uapi/lnxrm_abi.h>
 #include <internal/syscall_internal.h>

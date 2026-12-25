@@ -115,6 +115,8 @@ static const struct sysent sysents[LNXRM_SYSCALL_LAST + 1] = {
     [SYS_fstat]       = { h_fstat,       0, NULL },
     [SYS_openat]      = { h_openat,      0, NULL },
     [SYS_faccessat]   = { h_faccessat,   0, NULL },
+    [SYS_swapon]      = { h_swapon,      0, NULL },
+    [SYS_swapoff]     = { h_swapoff,     0, NULL },
 };
 
 static long syscall_do(struct intr_frame *f, u64 nr, u64 a3)

@@ -20,7 +20,7 @@
 #include <mm/filepage.h>
 #include <mm/pagecache.h>
 #include <mm/pagefault.h>
-#include <mm/swap.h>
+#include <mm/swapfile.h>
 #include <sys/vfs.h>
 #include <sys/dev.h>
 #include <console.h>
@@ -251,7 +251,7 @@ static bool cow_fault(struct intr_frame *f, u64 cr2)
     u64 pte = vmm_user_pte_raw(t->mm->pml4, page);
     if (swap_pte_is_entry(pte)) { /* kswapd evicted it while we were faulting */
         spin_unlock_irqrestore(&t->mm->pt_lock, fl);
-        return swap_in_page(t, page);
+        return swap_in_page(t, page, true) > 0;
     }
     if (!(pte & PG_P)) {
         spin_unlock_irqrestore(&t->mm->pt_lock, fl);
@@ -313,7 +313,7 @@ static bool exec_grant(struct intr_frame *f, u64 cr2)
 bool page_fault_try_fix(struct intr_frame *f, u64 cr2)
 {
     if (!(f->err & 1) && cr2 >= USER_BASE && cr2 < USER_MAX_VMA &&
-        swap_in_page(current, cr2 & ~4095ULL))
+        swap_in_page(current, cr2 & ~4095ULL, true) > 0)
         return true;
     if (demand_page(f, cr2)) return true;
     if (stack_grow(f, cr2)) return true;

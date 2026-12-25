@@ -17,6 +17,7 @@
 #include <sys/vfs.h>
 #include <sys/sched.h>
 #include <sys/cred.h>
+#include <mm/swapfile.h> /* sys_swapon/sys_swapoff */
 #include <console.h>
 #include <uapi/lnxrm_abi.h>
 #include <internal/syscall_internal.h>
@@ -180,6 +181,8 @@ long h_getdent(struct intr_frame *f, u64 a3)
 long h_dup2(struct intr_frame *f, u64 a3) { return sys_dup2((int)f->rdi, (int)f->rsi); }
 long h_mkdir(struct intr_frame *f, u64 a3) { return path_syscall(f->rdi, sys_mkdir); }
 long h_unlink(struct intr_frame *f, u64 a3) { return path_syscall(f->rdi, sys_unlink); }
+long h_swapon(struct intr_frame *f, u64 a3) { return path_syscall(f->rdi, sys_swapon); }
+long h_swapoff(struct intr_frame *f, u64 a3) { return sys_swapoff(); }
 long h_rmdir(struct intr_frame *f, u64 a3) { return path_syscall(f->rdi, sys_rmdir); }
 long h_rename(struct intr_frame *f, u64 a3)
 {

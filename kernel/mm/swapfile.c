@@ -17,7 +17,7 @@
 /* Swap v1: anonymous pages go to /swap.img, one frame per preallocated file
  * block.  An entry is exclusive by construction (mapcount 1, refcount 1), so
  * there is no swap cache and a slot has at most one PTE pointing at it. */
-#include <mm/swap.h>
+#include <mm/swapfile.h>
 #include <mm/mm.h>
 #include <mm/vma.h>
 #include <mm/rmap.h>
@@ -26,6 +26,8 @@
 #include <sys/vfs.h>
 #include <sys/sched.h>
 #include <sys/spinlock.h>
+#include <sys/wait.h> /* mutex: serialize swapon/swapoff */
+#include <sys/kthread.h> /* kernel_mm_ptr */
 #include <console.h>
 
 #define SWAP_PATH "/swap.img"
@@ -43,9 +45,8 @@ static struct {
     u32 used;
     spinlock_t lock;
     bool ready;
+    bool closing; /* swapoff in progress: no new swap-outs, retryable */
 } sw = { .lock = SPINLOCK_INIT };
-
-static bool swap_tried;
 
 bool swap_enabled(void) { return sw.ready; }
 u64 swap_total_pages(void) { return sw.ready ? sw.pages : 0; }
@@ -115,18 +116,17 @@ void swap_pte_release(u64 pte)
     if (swap_pte_is_entry(pte)) swap_slot_free(swap_pte_slot(pte));
 }
 
-bool swap_init(void)
+int swap_init(const char *path)
 {
-    if (sw.ready) return true;
-    if (swap_tried) return false;
-    swap_tried = true;
+    if (sw.ready) return 0; /* already on: swapon(2) reports EBUSY above us */
+    if (sw.closing) return -LNXRM_EBUSY;
 
     struct vnode vn;
     extern bool diag;
-    long lrc = vfs_lookup(SWAP_PATH, 0, 0, &vn, true);
+    long lrc = vfs_lookup(path, 0, 0, &vn, true);
     if (lrc < 0) {
-        if (diag) kprintf("[swap] no %s (%ld)\n", SWAP_PATH, lrc);
-        return false;
+        if (diag) kprintf("[swap] no %s (%ld)\n", path, lrc);
+        return -LNXRM_ENOENT;
     }
 
     u32 pages = 0, *lba = NULL;
@@ -136,6 +136,7 @@ bool swap_init(void)
     if (vn.type != V_REG || !vn.mnt_data || !vn.fs_data || vn.ops != &ext2_ops) {
         if (diag) kprintf("[swap] bad node type=%d ops=%p\n",
                           (int)vn.type, (void *)vn.ops);
+        return -LNXRM_EINVAL;
     } else {
         struct ext2_mount *fs = vn.mnt_data;
         struct ext2_node *node = vn.fs_data;
@@ -168,9 +169,10 @@ bool swap_init(void)
                     sw.state = state;
                     sw.used = 0;
                     sw.hint = 0;
+                    sw.closing = false;
                     sw.ready = true;
                     if (diag)
-                        kprintf("[swap] %s: %u pages (%u KiB)\n", SWAP_PATH,
+                        kprintf("[swap] %s: %u pages (%u KiB)\n", path,
                                 pages, pages * (PAGE_SIZE / 1024));
                 }
             }
@@ -180,8 +182,90 @@ bool swap_init(void)
     if (!ok) {
         if (lba) kfree(lba);
         if (state) kfree(state);
+        return -LNXRM_EIO;
     }
-    return ok;
+    return 0;
+}
+
+/* swapon(2): the only way swap comes up.  One area at a time; a concurrent
+ * swapoff (closing) or an already-enabled area answers EBUSY.  Serialized by
+ * swap_ctl so two swapons cannot both pass the ready check. */
+static struct mutex swap_ctl = MUTEX_INIT;
+
+long sys_swapon(const char *path)
+{
+    mutex_lock(&swap_ctl);
+    u64 fl;
+    spin_lock_irqsave(&sw.lock, &fl);
+    bool busy = sw.ready || sw.closing;
+    spin_unlock_irqrestore(&sw.lock, fl);
+    long r = busy ? -LNXRM_EBUSY : swap_init(path);
+    mutex_unlock(&swap_ctl);
+    return r;
+}
+
+/* swapoff(2): stop new swap-outs, then bring every referenced slot back.
+ * The slot states are the progress: a swapped-back slot is FREE, so a retry
+ * continues exactly where this call stopped and never reprocesses a slot.
+ * PENDING/READING slots are skipped and re-scan later: their writers finish
+ * outside sw.lock, so no one waits for disk I/O under the state lock.
+ * Memory exhaustion keeps the area enabled and returns -LNXRM_ENOMEM. */
+long sys_swapoff(void)
+{
+    mutex_lock(&swap_ctl);
+    u64 fl;
+    spin_lock_irqsave(&sw.lock, &fl);
+    if (!sw.ready || sw.closing) {
+        spin_unlock_irqrestore(&sw.lock, fl);
+        mutex_unlock(&swap_ctl);
+        return -LNXRM_EINVAL;
+    }
+    sw.closing = true;
+    spin_unlock_irqrestore(&sw.lock, fl);
+
+    long ret = 0;
+    u32 idle = 0;
+    while (swap_used_pages() != 0) {
+        u32 before = swap_used_pages();
+        for (int i = 0;; i++) {
+            struct task *t = task_iter(&i);
+            if (!t) break;
+            if (!t->mm || t->mm == kernel_mm_ptr()) continue;
+            if (swap_in_all(t, false) < 0) ret = -LNXRM_ENOMEM;
+        }
+        if (swap_used_pages() == 0) break;
+        if (swap_used_pages() == before) {
+            /* Nothing moved this pass: either memory is short (install
+             * failed, -LNXRM_ENOMEM above) or the last writers are mid-flight.
+             * Give them a moment; a few idle passes mean stuck memory. */
+            if (++idle >= 8) {
+                ret = -LNXRM_ENOMEM;
+                break;
+            }
+            sys_nanosleep(2000000ULL, NULL); /* 2 ms */
+        } else {
+            idle = 0;
+        }
+    }
+
+    spin_lock_irqsave(&sw.lock, &fl);
+    if (sw.used == 0) {
+        if (sw.lba) kfree(sw.lba);
+        if (sw.state) kfree(sw.state);
+        sw.lba = NULL;
+        sw.state = NULL;
+        sw.dev = NULL;
+        sw.pages = 0;
+        sw.hint = 0;
+        sw.closing = false;
+        sw.ready = false;
+        ret = 0;
+    } else {
+        ret = -LNXRM_ENOMEM; /* area stays enabled; the next call continues */
+    }
+    spin_unlock_irqrestore(&sw.lock, fl);
+    mutex_unlock(&swap_ctl);
+    return ret;
 }
 
 /* The caller pins the frame (pmm_ref) before dropping the LRU lock, so a
@@ -190,7 +274,7 @@ bool swap_init(void)
  * the caller drops the pin. */
 bool swap_out_page(u64 pa)
 {
-    if (!sw.ready) return false;
+    if (!sw.ready || sw.closing) return false;
 
     struct page *p = pmm_page(pa);
     if (!p || p->mapcount != 1) return false;
@@ -288,18 +372,21 @@ static int slot_pin(u32 slot)
     return -1;
 }
 
-bool swap_in_page(struct task *t, u64 va)
+/* 1 = page installed or already present, 0 = nothing to do here,
+ * -LNXRM_ENOMEM = the frame allocation failed (caller decides whether that is
+ * worth an OOM kill: swapoff passes may_oom=false and retries instead). */
+int swap_in_page(struct task *t, u64 va, bool may_oom)
 {
-    if (!sw.ready || !t || !t->mm) return false;
+    if (!sw.ready || !t || !t->mm) return 0;
 
     u64 pte;
     u64 fl;
     spin_lock_irqsave(&t->mm->pt_lock, &fl);
     pte = vmm_user_pte_raw(t->mm->pml4, va);
     spin_unlock_irqrestore(&t->mm->pt_lock, fl);
-    if (!swap_pte_is_entry(pte)) return false;
+    if (!swap_pte_is_entry(pte)) return 0;
     u32 slot = swap_pte_slot(pte);
-    if (slot >= sw.pages) return false;
+    if (slot >= sw.pages) return 0;
 
     int pin = slot_pin(slot);
     if (pin <= 0) {
@@ -307,21 +394,21 @@ bool swap_in_page(struct task *t, u64 va)
         spin_lock_irqsave(&t->mm->pt_lock, &rl);
         bool back = (vmm_user_pte_raw(t->mm->pml4, va) & PG_P) != 0;
         spin_unlock_irqrestore(&t->mm->pt_lock, rl);
-        return back;
+        return back ? 1 : 0;
     }
 
     u64 pa = pmm_alloc();
     if (!pa && mm_reclaim()) pa = pmm_alloc();
     if (!pa) {
-        oom_kill_largest();
-        return false;
+        if (may_oom) oom_kill_largest();
+        return -LNXRM_ENOMEM;
     }
 
     if (blk_io_read(sw.dev, (u64)sw.lba[slot], sw.sectors,
                     (void *)PHYS_TO_VIRT(pa))) {
         swap_slot_abort(slot);
         pmm_free(pa);
-        return false;
+        return 0;
     }
 
     struct vma snap;
@@ -332,7 +419,7 @@ bool swap_in_page(struct task *t, u64 va)
         spin_lock_irqsave(&t->mm->pt_lock, &cl);
         vmm_user_pte_store(t->mm->pml4, va, 0);
         spin_unlock_irqrestore(&t->mm->pt_lock, cl);
-        return false;
+        return 0;
     }
 
     bool w = (snap.prot & LNXRM_PROT_WRITE) != 0;
@@ -354,7 +441,7 @@ bool swap_in_page(struct task *t, u64 va)
         spin_lock_irqsave(&t->mm->pt_lock, &rl2);
         bool back = (vmm_user_pte_raw(t->mm->pml4, va) & PG_P) != 0;
         spin_unlock_irqrestore(&t->mm->pt_lock, rl2);
-        return back;
+        return back ? 1 : 0;
     }
 
     t->mm->mem_pages++;
@@ -368,7 +455,7 @@ bool swap_in_page(struct task *t, u64 va)
     lru_add(pa, true);
     vma_rmap_add(t->mm, va, pa);
     if (snap.file) vfs_close_file(snap.file);
-    return true;
+    return 1;
 }
 
 /* fork shares the address space copy-on-write: a swap entry has no frame to
@@ -441,8 +528,8 @@ bool swap_test_bind(u32 pages)
     sw.state = state;
     sw.used = 0;
     sw.hint = 0;
+    sw.closing = false;
     sw.ready = true;
-    swap_tried = true;
     return true;
 }
 
@@ -458,7 +545,6 @@ void swap_test_unbind(void)
     sw.pages = 0;
     sw.used = 0;
     sw.ready = false;
-    swap_tried = false; /* let kswapd probe /swap.img again after the test */
 }
 
 u32 swap_test_slot_alloc(void) { return slot_alloc(); }
@@ -483,6 +569,5 @@ void swap_test_reset(void)
     sw.pages = 0;
     sw.used = 0;
     sw.ready = false;
-    swap_tried = false; /* the real backend may come back after the test */
 }
 #endif

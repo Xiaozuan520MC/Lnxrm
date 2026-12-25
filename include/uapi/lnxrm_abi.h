@@ -63,7 +63,7 @@ enum lnxrm_syscall_number {
 };
 
 #define LNXRM_SYSCALL_FIRST 0
-#define LNXRM_SYSCALL_LAST  72
+#define LNXRM_SYSCALL_LAST  74
 
 #define LNXRM_CLONE_VM            0x00000100u
 #define LNXRM_CLONE_FS            0x00000200u

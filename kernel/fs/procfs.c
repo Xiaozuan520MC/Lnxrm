@@ -26,7 +26,7 @@
 #include <mm/mm.h>
 #include <mm/vma.h>
 #include <mm/pagecache.h>
-#include <mm/swap.h>
+#include <mm/swapfile.h>
 #include <console.h>
 #include <boot.h>
 #include <cpu.h> /* jiffies, HZ */

@@ -107,6 +107,11 @@ static inline long klseek(int fd, long off, int whence)
 { return sys_call3(SYS_lseek, fd, off, whence); }
 static inline long kfork(void)
 { return syscall1(SYS_fork, 0); }
+/* swapon(73)/swapoff(74): swap comes up only via swapon, one area at a time. */
+static inline long kswapon(const char *path)
+{ return syscall2(SYS_swapon, (long)path, 0); }
+static inline long kswapoff(void)
+{ return syscall1(SYS_swapoff, 0); }
 /* futex(49): wait until *uaddr changes from `val` (op WAIT), or wake up to
  * `val` sleepers on it (op WAKE).  Keyed on (mm, uaddr), so threads of one
  * process meet here and two processes never do.  The kernel reads all six

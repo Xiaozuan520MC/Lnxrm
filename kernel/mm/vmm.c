@@ -15,7 +15,7 @@
  */
 
 #include <mm/mm.h>
-#include <mm/swap.h>
+#include <mm/swapfile.h>
 #include <boot.h>
 #include <console.h>
 #include <framebuffer.h>
@@ -526,7 +526,7 @@ int dup_user_aspace(u64 src, u64 dst)
     struct mm_struct *srcm = NULL;
     if (current && current->mm && current->mm->pml4 == src)
         srcm = current->mm;
-    if (srcm) swap_in_all(current);
+    if (srcm) swap_in_all(current, true);
 
     u64 *d4 = ptable_ptr(dst);
     u64 d3_pa = pmm_alloc(), s3 = s4[USER_SLOT] & ~0xfffUL;
@@ -590,13 +590,14 @@ fail:
     return LNXRM_EFAIL;
 }
 
-void swap_in_all(struct task *t)
+int swap_in_all(struct task *t, bool may_oom)
 {
-    if (!t || !t->mm) return;
+    if (!t || !t->mm) return 0;
     u64 *d4 = ptable_ptr(t->mm->pml4);
-    if (!(d4[USER_SLOT] & PG_P)) return;
+    if (!(d4[USER_SLOT] & PG_P)) return 0;
     u64 *d3 = ptable_ptr(d4[USER_SLOT] & ~0xfffUL);
     u64 base = (u64)USER_SLOT << 39;
+    int ret = 0;
 
     for (u32 i3 = 0; i3 < 512; i3++) {
         if (!(d3[i3] & PG_P)) continue;
@@ -607,10 +608,11 @@ void swap_in_all(struct task *t)
             for (u32 i1 = 0; i1 < 512; i1++) {
                 if (!swap_pte_is_entry(d1[i1])) continue;
                 u64 va = base | ((u64)i3 << 30) | ((u64)i2 << 21) | ((u64)i1 << 12);
-                swap_in_page(t, va);
+                if (swap_in_page(t, va, may_oom) < 0) ret = -LNXRM_ENOMEM;
             }
         }
     }
+    return ret;
 }
 
 u64 vmm_count_user_pages(u64 root)

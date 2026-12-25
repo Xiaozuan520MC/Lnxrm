@@ -18,7 +18,7 @@
 #include <mm/filepage.h>
 #include <mm/pagecache.h>
 #include <mm/rmap.h>
-#include <mm/swap.h>
+#include <mm/swapfile.h>
 #include <sys/spinlock.h>
 #include <sys/kthread.h>
 #include <sys/sched.h>
@@ -310,7 +310,6 @@ static struct kthread *kswapd_thread;
 static void kswapd_fn(void *arg)
 {
     (void)arg;
-    swap_init(); /* task context: ext2 I/O may park on a mutex */
     for (;;) {
         if (kthread_should_stop()) break;
         /* Start well above the high watermark: a burst of faults can eat
