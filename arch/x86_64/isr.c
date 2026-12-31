@@ -544,6 +544,13 @@ void isr_common(struct intr_frame *f)
 
     if (handle_ipi(f)) return;
 
+#ifdef CONFIG_KTEST
+    /* P3-3: let the PTI probe claim a controlled CPL3 exception without
+     * replacing the global IDT; hook is compiled only in KTEST builds. */
+    extern bool ktest_probe_trap(struct intr_frame *f);
+    if (ktest_probe_trap(f)) return;
+#endif
+
     if (f->intno < 32) {
         u64 cr2 = 0;
         if (f->intno == 14) {

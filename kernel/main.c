@@ -541,6 +541,13 @@ void start_kernel(void)
     }
     acpi_init();
     cpu_init();
+    if (diag) {
+        extern bool g_pcid_on, g_pti_on;
+        const char *mode = g_pti_on
+            ? (g_pcid_on ? "pti=on pcid=on" : "pti=on pcid=off")
+            : (g_pcid_on ? "pti=off pcid=on" : "legacy");
+        kprintf("[pti] mode: %s\n", mode);
+    }
     pit_init(HZ);
 
 #ifdef CONFIG_KTEST

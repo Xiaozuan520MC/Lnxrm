@@ -51,6 +51,7 @@ SECTIONS
         __pti_text_start = .;
         KEEP(*entry64.o(.text.isr))
         KEEP(*entry64.o(.text.glue))
+        KEEP(*(.text.pti_probe))
         . = ALIGN(4096);
         __pti_text_end = .;
         *(.text .text.*)
