@@ -62,7 +62,7 @@ ISO = os.path.join(BUILD, "lnxrm.iso")  # the Makefile's imageiso target
 class Flavour:
 
     def __init__(self, name, mem, smp, qemu_args, boot="kernel", iso=None,
-                 extra_disks=(), extra_markers=(), cpu="qemu64,+smep,+smap"):
+                 extra_disks=(), extra_markers=(), cpu="qemu64,+smep,+smap,+pcid,+invpcid"):
         self.name = name
         self.mem = mem
         self.smp = smp

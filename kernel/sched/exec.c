@@ -118,6 +118,37 @@ u64 exec_stack_top(void)
 u64 exec_mmap_top(void)
 { return MMAP_TOP - aslr_offset(ASLR_MMAP_RANGE, PAGE_SIZE); }
 
+/* TEMP fix: record every PT_LOAD so exec_commit can publish real VMAs.
+ * Without them the mm runs with an empty vma list: demand paging, COW
+ * bookkeeping and swap-in all bail out on "no vma" and the task dies on
+ * its first user write after a fork. */
+static u32 elf_collect_loads(const void *img, size_t sz, u64 bias,
+                             struct exec_seg *out, u32 cap)
+{
+    const Elf64_Ehdr *eh = img;
+    if (!eh->e_phnum || !eh->e_phoff ||
+        eh->e_phoff + (u64)eh->e_phnum * eh->e_phentsize > sz)
+        return 0;
+    const Elf64_Phdr *ph = (const void *)((const u8 *)img + eh->e_phoff);
+    u32 n = 0;
+    for (u16 i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD || !ph[i].p_memsz) continue;
+        if (n >= cap) break;
+        u64 va = bias + ph[i].p_vaddr;
+        u64 end = ALIGN_UP(va + ph[i].p_memsz, PAGE_SIZE);
+        va = va & ~0xfffULL;
+        u32 prot = 0;
+        if (ph[i].p_flags & PF_R) prot |= LNXRM_PROT_READ;
+        if (ph[i].p_flags & PF_W) prot |= LNXRM_PROT_WRITE;
+        if (ph[i].p_flags & PF_X) prot |= LNXRM_PROT_EXEC;
+        out[n].va = va;
+        out[n].memsz = end - va;
+        out[n].prot = prot;
+        n++;
+    }
+    return n;
+}
+
 long exec_load_images(u64 pml4, const char *path, struct exec_images *out)
 {
     void *img = NULL, *iimg = NULL;
@@ -165,12 +196,16 @@ long exec_load_images(u64 pml4, const char *path, struct exec_images *out)
 
     memset(&out->ph, 0, sizeof out->ph);
     elf_get_phdrs(img, sz, &out->ph);
+    out->nsegs = elf_collect_loads(img, sz, pbias, out->segs, 12u);
     kfree(img);
     img = NULL;
 
     if (iimg) {
         ientry = (itype == ET_DYN) ? elf_load_dyn(pml4, iimg, isz, ibias, &ibrk)
                                    : elf_load(pml4, iimg, isz, &ibrk);
+        out->nsegs += elf_collect_loads(iimg, isz, ibias,
+                                        out->segs + out->nsegs,
+                                        (u32)(12u - out->nsegs));
         kfree(iimg);
         iimg = NULL;
         if (!ientry) {
@@ -193,18 +228,45 @@ fail:
     return err;
 }
 
-static void exec_commit(const struct exec_args *a, u64 new_pml4, u64 brk_end,
-                        u64 stack_top)
+static void exec_commit(const struct exec_args *a, u64 new_pml4, u64 new_uroot,
+                        u64 brk_end, u64 stack_top, const struct exec_images *images)
 {
     u64 old_pml4 = current->mm->pml4;
+    u64 old_uroot = current->mm->uroot;
 
     vma_writeback(current, old_pml4, 0, MMAP_TOP); /* per-page pt_lock + pinned I/O */
 
-    vmm_switch_to(new_pml4);
+    { /* P1: same-mm same-pcid switch -- mov cr3 flushes this pcid's
+       * non-global entries, exactly the exec rebuild wants. */
+        extern void vmm_switch_to_pcid(u64 root, u16 pcid);
+        vmm_switch_to_pcid(new_pml4, current->mm->pcid);
+    }
     current->mm->pml4 = new_pml4;
-    vmm_destroy_user_aspace(current->mm, old_pml4);
+    /* P2 KPTI: move to the new user CR3 (uroot was allocated after the new
+     * image was loaded, so re-sync the subtree anchor here). */
+    current->mm->uroot = new_uroot;
+    vmm_uroot_sync(current->mm);
+    vmm_destroy_user_aspace(current->mm, old_pml4); /* != mm->pml4: keeps uroot */
+    if (old_uroot) pmm_free(old_uroot);
+    /* P2: the per-cpu CR3 slots still name the just-freed old roots -- the
+     * next ring3 door must not load them.  Also drops this pcid's stale
+     * user-tag entries (the old image's translations), which no switch will
+     * flush: exec reuses the same pcid and never leaves the cpu. */
+    pti_refresh_current(current);
+    if (g_pcid_on && current->mm->uroot) {
+        extern void invpcid_single_context(u64 pcid);
+        invpcid_single_context(((u64)current->mm->pcid & 0x3FF) | 0x800);
+    }
 
     vma_free_all(current);
+    /* TEMP fix: the old list is gone -- publish the loaded segments so the
+     * mm actually has vmas (demand/COW/swap need them). */
+    for (u32 i = 0; i < images->nsegs; i++) {
+        const struct exec_seg *s = &images->segs[i];
+        if (vma_insert(current, s->va, s->va + s->memsz, s->prot,
+                       LNXRM_MAP_PRIVATE, 0, NULL, NULL) < 0)
+            kprintf("[exec] vma insert failed seg=%u va=%#lx\n", i, s->va);
+    }
     current->mm->brk_base = (void *)ALIGN_UP(brk_end, PAGE_SIZE);
     current->mm->brk_cur = current->mm->brk_base;
 
@@ -317,10 +379,20 @@ long sys_execve(const char *upath, char *const uargv[], char *const uenvp[])
 
     u64 new_pml4 = vmm_new_user_aspace();
     if (!new_pml4) return LNXRM_ENOMEM;
+    u64 new_uroot = 0;
+    { /* P2 KPTI: user-only CR3 root for the new image */
+        extern bool g_pti_on;
+        new_uroot = g_pti_on ? vmm_new_uroot(new_pml4) : 0;
+        if (g_pti_on && !new_uroot) {
+            vmm_destroy_user_aspace(current->mm, new_pml4);
+            return LNXRM_ENOMEM;
+        }
+    }
 
     u64 stack_top = exec_stack_top();
     if (user_stack_map(new_pml4, stack_top) < 0) {
         vmm_destroy_user_aspace(current->mm, new_pml4);
+        if (new_uroot) pmm_free(new_uroot);
         return LNXRM_ENOMEM;
     }
 
@@ -328,10 +400,11 @@ long sys_execve(const char *upath, char *const uargv[], char *const uenvp[])
     memset(&im, 0, sizeof im);
     if ((err = exec_load_images(new_pml4, a.path, &im)) < 0) {
         vmm_destroy_user_aspace(current->mm, new_pml4);
+        if (new_uroot) pmm_free(new_uroot);
         return err;
     }
 
-    exec_commit(&a, new_pml4, im.brk, stack_top);
+    exec_commit(&a, new_pml4, new_uroot, im.brk, stack_top, &im);
 
     cred_exec(&current->cred, &im.attr);
     struct exec_auxv auxv = {im.ph.vaddr + im.pbias, im.ph.entsize, im.ph.count,

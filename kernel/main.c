@@ -427,6 +427,7 @@ volatile u32 boot_stage;
  * syscalls of each program and the 5 s liveness line.  The text-console image
  * passes it; a normal boot stays quiet. */
 bool diag;
+bool nopcid; /* P1: "nopcid" cmdline -- legacy untagged-CR3 A/B 对拍 */
 
 static bool cmdline_has(const char *needle)
 {
@@ -483,6 +484,12 @@ void start_kernel(void)
     boot_read_vbe();
     boot_read_cmdline();
     diag = cmdline_has("diag");
+    { /* P1: "nopcid" forces the legacy untagged-CR3 path (A/B 对拍用). */
+        nopcid = cmdline_has("nopcid");
+        /* P2: PTI defaults ON; "nopti"/"pti=off" falls back to one CR3. */
+        extern bool g_pti_on;
+        if (cmdline_has("nopti") || cmdline_has("pti=off")) g_pti_on = false;
+    }
     klog_init();
     if (bootinfo.cmdline[0])
         klogf(LOG_DEBUG, "[boot] cmdline='%s'\n", bootinfo.cmdline);
@@ -527,6 +534,11 @@ void start_kernel(void)
     pmm_init();
     vmm_init();
     kheap_init();
+    { /* P2 KPTI: build the trampoline window + sweep PG_G before any task
+       * or AP exists; needs pmm + vmm only. */
+        extern void pti_init(void);
+        pti_init();
+    }
     acpi_init();
     cpu_init();
     pit_init(HZ);

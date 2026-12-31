@@ -65,6 +65,9 @@ struct mm_struct {
     spinlock_t lock;
     spinlock_t pt_lock;
     u64 pml4;    /* CR3 physical root; 0 = parks on the kernel master table */
+    u16 pcid;    /* CR3[11:0] tag when PCID is live; 0 = kernel/master (P1) */
+    u64 uroot;   /* P2 KPTI: user-only CR3 root (no kernel map); 0 = PTI off
+                  * or kernel/master aspace (kernel_mm keeps it 0) */
     volatile u64 active_cpus;
     struct vma *vmas;
     void *brk_base; /* user heap start (= end of segments) */

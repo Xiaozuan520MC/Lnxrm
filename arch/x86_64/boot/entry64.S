@@ -226,37 +226,39 @@ _start64:
 
     mov al, 'b'
     out 0xE9, al
-    ; identity map low 1 GiB (2 MiB pages)
+    ; identity map low 1 GiB (2 MiB pages).  P1: PG_G -- these translations
+    ; never change for the life of the machine, so they survive every CR3
+    ; switch (PCID makes that the whole point of a switch).
     mov rdi, PD_M
-    mov eax, 0x083
+    mov eax, 0x183
 .idloop:
     mov [edi], eax
     mov DWORD [edi+4], 0
     add eax, 0x200000
     add edi, 8
-    cmp eax, 0x083 + 512*0x200000
+    cmp eax, 0x183 + 512*0x200000
     jb .idloop
 
     ; identity map 1..2 GiB (PD_M2), continuing straight past PD_M's top
     mov rdi, PD_M2
-    mov eax, 0x083 + 512*0x200000      ; phys 1 GiB
+    mov eax, 0x183 + 512*0x200000      ; phys 1 GiB
 .idloop2:
     mov [edi], eax
     mov DWORD [edi+4], 0
     add eax, 0x200000
     add edi, 8
-    cmp eax, 0x083 + 1024*0x200000     ; phys 2 GiB
+    cmp eax, 0x183 + 1024*0x200000     ; phys 2 GiB
     jb .idloop2
 
     ; high half: kernel image window 0..32 x 2 MiB
     mov rdi, PD_HI
-    mov eax, 0x083
+    mov eax, 0x183
 .hiloop:
     mov [edi], eax
     mov DWORD [edi+4], 0
     add eax, 0x200000
     add edi, 8
-    cmp eax, 0x083 + 32*0x200000
+    cmp eax, 0x183 + 32*0x200000
     jb .hiloop
 .zhi:                                   ; zero entries 32..511
     mov DWORD [edi], 0
@@ -441,6 +443,14 @@ extern syscall_entry
 ; own IF comes back either way.
 %define OFF_FRM_CS 144
 
+; struct cpu_info offsets the entry stubs bake in (asserted in
+; smp_percpu.c): entry_stack_top@0, entry_scratch@8, then the P2 KPTI slots.
+%define CPU_OFF_ENTRY_STACK_TOP 0
+%define CPU_OFF_ENTRY_SCRATCH   8
+%define CPU_OFF_PTI_KCR3        16  ; kernel CR3 on ring3 entry, 0 = PTI off
+%define CPU_OFF_PTI_UCR3        24  ; user CR3 before iretq/sysret, 0 = off
+%define CPU_OFF_CUR_KSTACK_TOP  32  ; current task's kernel stack top
+
 %macro SWAPGS_IN 0
     test DWORD [rsp + OFF_FRM_CS], 3
     jz   %%ring0
@@ -448,12 +458,75 @@ extern syscall_entry
 %%ring0:
 %endmacro
 
-%macro SWAPGS_OUT 0
+; P2: SWAPGS_OUT is gone -- its job (swapgs + cli + iretq, ring3-only) was
+; folded into the PTI-aware IRET_EXIT below, which every ISR uses now.
+
+; --------------------------------------------------------------------------
+; P2 KPTI door macros.  The user CR3 maps ONLY the user subtree plus a
+; trampoline window (IDT, GDT/TSS, per-cpu data, DF stack, trampoline
+; stacks, these stubs), so every ring3->ring0 door must load the kernel
+; CR3 before touching anything else, and every exit must load the user CR3
+; before iretq/sysret hands control back.
+;
+; PTI_ENTRY: runs after PUSHALL + SWAPGS_IN, before the first kernel call.
+; The frame (22 qwords, intr_frame) is at rsp -- on the trampoline stack
+; when PTI is on (TSS.rsp0 pins there), on the task kstack otherwise.
+;   rax/rdi/rsi/rcx are user values already saved in the frame: clobberable.
+%macro PTI_ENTRY 0
+    test DWORD [rsp + OFF_FRM_CS], 3
+    jz   %%run                        ; ring 0: CR3 is a kernel one already
+    mov  rax, [gs:CPU_OFF_PTI_KCR3]
+    test rax, rax
+    jz   %%run                        ; PTI off for this task
+    mov  cr3, rax                     ; kernel CR3 (NOFLUSH bit when PCID on)
+    mov  rdi, [gs:CPU_OFF_CUR_KSTACK_TOP]
+    sub  rdi, 176
+    lea  rsi, [rsp]
+    mov  rcx, 22
+    cld
+    rep movsq                         ; frame -> task kstack
+    sub  rdi, 176                     ; rep movsq advanced rdi: back to frame base
+    mov  rsp, rdi
+%%run:
+%endmacro
+
+; IRET_EXIT: runs at frame-top (rsp = frame base) with kernel GS live and
+; the frame on the task kstack.  Replaces SWAPGS_OUT..iretq on every ISR.
+; NMI/#DF can still land inside the user-CR3 windows below: neither is
+; raised by any normal path in this kernel (accepted risk, see design).
+%macro IRET_EXIT 0
     test DWORD [rsp + OFF_FRM_CS], 3
     jz   %%ring0
     cli
+    mov  rax, [gs:CPU_OFF_PTI_UCR3]
+    test rax, rax
+    jz   %%legacy_r3
+    mov  rdi, [gs:CPU_OFF_ENTRY_STACK_TOP]
+    sub  rdi, 40
+    lea  rsi, [rsp + 136]
+    mov  rcx, 5
+    cld
+    rep movsq                         ; rip/cs/rflags/ussp/usss -> trampoline
+    POPALL                            ; user GPRs off the task stack
+    add  rsp, 16
+    mov  rsp, [gs:CPU_OFF_ENTRY_STACK_TOP]
+    sub  rsp, 40                      ; trampoline frame rip slot
+    push rax                          ; park user rax across the cr3 load
+    mov  rax, [gs:CPU_OFF_PTI_UCR3]
+    mov  cr3, rax                     ; user CR3 (stub text + stack mapped)
+    pop  rax
     swapgs
+    iretq
+%%legacy_r3:                          ; PTI off: the original path
+    POPALL
+    add  rsp, 16
+    cli
+    swapgs
+    iretq
 %%ring0:
+    POPALL
+    add  rsp, 16
+    iretq
 %endmacro
 
 section .text.isr
@@ -463,13 +536,11 @@ isr%1:
     push QWORD %1                       ; vector
     PUSHALL
     SWAPGS_IN                           ; ring 3 -> kernel GS
+    PTI_ENTRY                           ; kernel CR3 + frame -> task kstack
     mov rdi, rsp
     cld
     call isr_common
-    SWAPGS_OUT                          ; swap back before iretq
-    POPALL
-    add rsp, 16
-    iretq
+    IRET_EXIT                           ; user CR3 + swapgs + iretq
 %endmacro
 
 %macro ISR_ERR 1
@@ -477,13 +548,11 @@ isr%1:
     push QWORD %1                       ; CPU pushed err already
     PUSHALL
     SWAPGS_IN                           ; ring 3 -> kernel GS
+    PTI_ENTRY                           ; kernel CR3 + frame -> task kstack
     mov rdi, rsp
     cld
     call isr_common
-    SWAPGS_OUT                          ; swap back before iretq
-    POPALL
-    add rsp, 16                         ; discard intno + err
-    iretq
+    IRET_EXIT                           ; user CR3 + swapgs + iretq
 %endmacro
 
 %assign v 0
@@ -517,13 +586,11 @@ isr128:                                 ; syscall gate (ring 3)
     push QWORD 128
     PUSHALL
     SWAPGS_IN                           ; cs is 0x2B here, so this always swaps
+    PTI_ENTRY                           ; kernel CR3 + frame -> task kstack
     mov rdi, rsp
     cld
     call syscall_entry                  ; may block/schedule
-    SWAPGS_OUT
-    POPALL
-    add rsp, 16
-    iretq
+    IRET_EXIT                           ; user CR3 + swapgs + iretq
 
 ; --------------------------------------------------------------------------
 ; SYSCALL entry -- the second door into syscall_entry().
@@ -559,9 +626,8 @@ isr128:                                 ; syscall gate (ring 3)
 ; shape.  The result is field-for-field the isr128 frame, so
 ; syscall_entry() cannot tell the two doors apart.
 ;
-; These two offsets are asserted against struct cpu_info in percpu.c.
-%define CPU_OFF_ENTRY_STACK_TOP 0
-%define CPU_OFF_ENTRY_SCRATCH   8
+; These two offsets are asserted against struct cpu_info in smp_percpu.c;
+; the full set lives next to OFF_FRM_CS above.
 
 ; GDT selectors the sysretq exit relies on:
 ;   e[4]=0x20 UDATA  -> SYSRET SS = 0x20|3 = 0x23
@@ -586,6 +652,7 @@ entry_SYSCALL_64:
     push QWORD 0                        ; err   -- nothing pushed an error code
     push QWORD 128                      ; intno -- same gate number isr128 uses
     PUSHALL                             ; rcx/r11 still hold the user's values
+    PTI_ENTRY                           ; kernel CR3 + frame -> task kstack
     mov rdi, rsp
     cld                                 ; DF is not ours to inherit
     call syscall_entry                  ; may block/schedule
@@ -609,13 +676,37 @@ entry_SYSCALL_64:
     je near sysret_ok            ; kernel canonical
     test rax, rax
     je near sysret_ok            ; user canonical too
-    ; non-canonical: fall through to iretq
-    POPALL
-    add rsp, 16
-    cli                          ; user IF returns in the iretq frame
-    swapgs                       ; back to ring 3's GS
-    iretq
+    ; non-canonical: bail out through the full iretq door (PTI-aware)
+    IRET_EXIT
 sysret_ok:
+    mov rdi, [gs:CPU_OFF_ENTRY_STACK_TOP]
+    mov rax, [gs:CPU_OFF_PTI_UCR3]
+    test rax, rax
+    jz near sysret_legacy
+    ; ---- PTI: replay the frame on the trampoline stack, then sysret ----
+    lea rsi, [rsp]
+    mov rcx, 22
+    sub rdi, 176
+    cld
+    rep movsq                    ; whole frame -> trampoline stack
+    sub rdi, 176                 ; rep movsq advanced rdi: back to frame base
+    mov rsp, rdi
+    POPALL                       ; user GPRs (rax = syscall retval)
+    add rsp, 16                  ; rsp = ESTOP-40 (rip slot)
+    mov rcx, [rsp]               ; rcx = f->rip   (SYSRET: RCX <- RIP)
+    mov r11, [rsp+16]            ; r11 = f->rflags (SYSRET: R11 <- RFLAGS)
+    cli                          ; user IF returns in r11 (SYSRET loads it)
+    mov rax, [gs:CPU_OFF_PTI_UCR3]
+    mov cr3, rax                 ; user CR3 before sysret (stub text mapped)
+    mov rax, [rsp-32]            ; user rax from the trampoline copy (@ESTOP-72)
+    mov rsp, [rsp+24]            ; rsp = f->ussp  (@ESTOP-16)
+    swapgs                       ; last ring-0 act: back to ring 3's GS
+    o64 sysret                   ; == sysretq, encodes 48 0f 07.  Written this
+                                 ; way because nasm parses a bare `sysretq` as
+                                 ; a label and emits nothing (label-orphan),
+                                 ; and a bare `sysret` would be 0f 07 = return
+                                 ; to *compatibility* mode -- i.e. wrong CS.L.
+sysret_legacy:
     POPALL
     add rsp, 16                  ; rsp -> f->rip
     mov rcx, [rsp]               ; rcx = f->rip   (SYSRET: RCX <- RIP)
@@ -625,11 +716,7 @@ sysret_ok:
                                  ; kernel base still live, interrupts already
                                  ; off, so nothing can be taken on the way in
     swapgs                       ; last ring-0 act: back to ring 3's GS
-    o64 sysret                   ; == sysretq, encodes 48 0f 07.  Written this
-                                 ; way because nasm parses a bare `sysretq` as
-                                 ; a label and emits nothing (label-orphan),
-                                 ; and a bare `sysret` would be 0f 07 = return
-                                 ; to *compatibility* mode -- i.e. wrong CS.L.
+    o64 sysret
 
 ; IPI vectors 0xF0..0xF3 — must push the real vector number, not 19.
 ; (if the IDT aliased 49..255 onto isr19, a reschedule IPI would be
@@ -640,52 +727,44 @@ isr240:                                 ; 0xF0 reschedule
     push QWORD 240
     PUSHALL
     SWAPGS_IN                           ; an IPI lands on ring 3 code too
+    PTI_ENTRY
     mov rdi, rsp
     cld
     call isr_common
-    SWAPGS_OUT
-    POPALL
-    add rsp, 16
-    iretq
+    IRET_EXIT
 global isr241
 isr241:                                 ; 0xF1 spare
     push QWORD 0
     push QWORD 241
     PUSHALL
     SWAPGS_IN
+    PTI_ENTRY
     mov rdi, rsp
     cld
     call isr_common
-    SWAPGS_OUT
-    POPALL
-    add rsp, 16
-    iretq
+    IRET_EXIT
 global isr242
 isr242:                                 ; 0xF2 stop
     push QWORD 0
     push QWORD 242
     PUSHALL
     SWAPGS_IN
+    PTI_ENTRY
     mov rdi, rsp
     cld
     call isr_common
-    SWAPGS_OUT
-    POPALL
-    add rsp, 16
-    iretq
+    IRET_EXIT
 global isr243
 isr243:                                 ; 0xF3 TLB shootdown
     push QWORD 0
     push QWORD 243
     PUSHALL
     SWAPGS_IN
+    PTI_ENTRY
     mov rdi, rsp
     cld
     call isr_common
-    SWAPGS_OUT
-    POPALL
-    add rsp, 16
-    iretq
+    IRET_EXIT
 
 global isr_stub_table
 isr_stub_table:                         ; vectors 0..48 (48 == syscall gate)
@@ -719,6 +798,11 @@ swtch:
     pop rbx
     ret
 
+; ---- P2: glue_first / glue_first_kernel live in .text.glue, which the
+; linker script places inside the PTI trampoline text window: a brand-new
+; task's first iretq runs the user-CR3 tail here.
+section .text.glue
+
 ; First-entry glue for a brand-new task: its creator pushed the address of
 ; its interrupt frame onto its fresh kernel stack right below cpu_ctx.
 global glue_first
@@ -744,6 +828,28 @@ glue_first:
     and rsp, -16
     call switch_finish
     mov rsp, rbx
+    mov rax, [gs:CPU_OFF_PTI_UCR3]
+    test rax, rax
+    jz .legacy
+    ; ---- PTI: replay the iretq tail on the trampoline stack ----
+    cli
+    mov rdi, [gs:CPU_OFF_ENTRY_STACK_TOP]
+    sub rdi, 40
+    lea rsi, [rsp+136]
+    mov rcx, 5
+    cld
+    rep movsq                    ; rip/cs/rflags/ussp/usss -> trampoline
+    POPALL                       ; user GPRs off the task stack (kernel CR3)
+    add rsp, 16
+    mov rsp, [gs:CPU_OFF_ENTRY_STACK_TOP]
+    sub rsp, 40
+    push rax                     ; park rax across the cr3 load
+    mov rax, [gs:CPU_OFF_PTI_UCR3]
+    mov cr3, rax                 ; user CR3
+    pop rax
+    swapgs
+    iretq
+.legacy:                         ; PTI off: the original path
     swapgs
     POPALL
     add rsp, 16
@@ -768,6 +874,7 @@ glue_first_kernel:
 
 
 ; void load_cr3(uint64_t)
+section .text
 global load_cr3
 load_cr3:
     mov cr3, rdi

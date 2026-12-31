@@ -72,6 +72,11 @@ int kernel_spawn(const char *path)
     if (!t->mm || !t->files || !t->fs || !t->sig) goto fail_res;
     t->mm->pml4 = vmm_new_user_aspace();
     if (!t->mm->pml4) goto fail_res;
+    { /* P2 KPTI: user-only CR3 root for the new image */
+        extern bool g_pti_on;
+        t->mm->uroot = vmm_new_uroot(t->mm->pml4);
+        if (g_pti_on && !t->mm->uroot) goto fail_res;
+    }
 
     u64 stack_top = exec_stack_top();
     if (user_stack_map(t->mm->pml4, stack_top) < 0) goto fail_res;
@@ -95,7 +100,10 @@ int kernel_spawn(const char *path)
     t->mm->brk_base = (void *)im.brk;
     t->mm->mmap_top = exec_mmap_top();
 
-    vmm_switch_to(t->mm->pml4);
+    { /* P1: first entry into this fresh space -- tag it. */
+        extern void vmm_switch_to_pcid(u64 root, u16 pcid);
+        vmm_switch_to_pcid(t->mm->pml4, t->mm->pcid);
+    }
     u64 sp = stack_top - 256;
     u64 ac_sp = smap_enter();
     strcpy((char *)sp, path);
@@ -121,7 +129,7 @@ int kernel_spawn(const char *path)
     ((u64 *)ap)[17] = 0;
     smap_leave(ac_sp);
 
-    vmm_switch_to(master_pml4_phys());
+    vmm_switch_to(master_pml4_phys()); /* untagged: PCID 0, kernel only */
     t->mm->brk_base = (void *)ALIGN_UP((uptr)t->mm->brk_base, PAGE_SIZE);
     t->mm->brk_cur = t->mm->brk_base;
     t->ustack_lo = stack_top - 0x4000;

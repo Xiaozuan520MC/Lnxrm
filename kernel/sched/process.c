@@ -27,6 +27,11 @@ struct mm_struct *mm_alloc(void)
     if (!mm) return NULL;
     memset(mm, 0, sizeof(*mm));
     mm->refcnt = 1;
+    { /* P1: tag this address space so switches keep other pcids warm. */
+        extern bool g_pcid_on;
+        extern u16 pcid_alloc(void);
+        mm->pcid = g_pcid_on ? pcid_alloc() : 0;
+    }
     return mm;
 }
 
@@ -48,11 +53,21 @@ struct mm_struct *mm_dup(const struct mm_struct *src)
 
     mm->pml4 = vmm_new_user_aspace();
     if (!mm->pml4) goto fail;
+    { /* P2 KPTI: user-only CR3 root for the child */
+        extern bool g_pti_on;
+        mm->uroot = vmm_new_uroot(mm->pml4);
+        if (g_pti_on && !mm->uroot) {
+            vmm_destroy_user_aspace(mm, mm->pml4);
+            mm->pml4 = 0;
+            goto fail;
+        }
+    }
     if (dup_user_aspace(src->pml4, mm->pml4) < 0) {
         vmm_destroy_user_aspace(mm, mm->pml4);
         mm->pml4 = 0;
         goto fail;
     }
+    vmm_uroot_sync(mm); /* dup_user_aspace moved the USER_SLOT anchor */
     mm->mem_pages = vmm_count_user_pages(mm->pml4);
     mm->mem_peak = mm->mem_pages;
     return mm;
@@ -76,6 +91,15 @@ void mm_put(struct mm_struct *mm)
     if (mm->pml4) {
         vmm_destroy_user_aspace(mm, mm->pml4);
         mm->pml4 = 0;
+    }
+    if (mm->pcid) {
+        /* P1: drop every stale translation for this tag on every cpu before
+         * the tag may be handed to a new mm (sync broadcast, see tlb.c). */
+        extern void tlb_flush_pcid_all_cpus(u16 pcid);
+        extern void pcid_free(u16 p);
+        tlb_flush_pcid_all_cpus(mm->pcid);
+        pcid_free(mm->pcid);
+        mm->pcid = 0;
     }
     kfree(mm);
 }

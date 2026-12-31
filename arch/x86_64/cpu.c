@@ -84,6 +84,16 @@ void gdt_init(void)
 
 void tss_set_rsp0(u64 rsp)
 {
+    extern bool g_pti_on; /* vmm.c: P2 KPTI master switch */
+    /* P2 KPTI: with PTI on, TSS.rsp0 is pinned to the per-cpu trampoline
+     * stack (mapped in both CR3s) for the life of the cpu; the per-task
+     * kernel stack top travels in ci->cur_kstack_top instead. */
+    if (g_pti_on) {
+        extern u8 entry_tramp[MAX_CPUS][4096];
+        struct cpu_info *c = this_cpu_data();
+        u32 id = c ? c->id : 0;
+        rsp = (u64)entry_tramp[id] + 4096;
+    }
     struct cpu_info *ci = this_cpu_data();
     if (!ci) {
         cpu_gdt_tab[0].tss.rsp0 = rsp;
@@ -106,6 +116,17 @@ struct idt_gate {
 
 static struct idt_gate idt[256];
 static struct gdtr idtr;
+
+/* P2 KPTI: pti_init must map the IDT, the GDT/TSS block and the DF stack
+ * into the user CR3 (the CPU reads all three through the live page tables
+ * on every ring3->ring0 door).  Address/size pairs keep the struct types
+ * private to this file. */
+char *const idt_va = (char *)idt;
+const u64 idt_bytes = sizeof(idt);
+char *const gdt_tab_va = (char *)cpu_gdt_tab;
+const u64 gdt_tab_bytes = sizeof(cpu_gdt_tab);
+char *const df_istack_va = (char *)df_istack;
+const u64 df_istack_bytes = sizeof(df_istack);
 
 extern u64 isr_stub_table[];
 extern void isr240(void); /* 0xF0 reschedule */
@@ -355,6 +376,32 @@ bool cpu_has_x2apic(void)
 }
 
 bool g_smap = false;
+bool g_pcid_on = false;
+
+bool cpu_has_pcid(void)
+{
+    u32 r[4];
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3])
+                     : "a"(1), "c"(0));
+    return (r[2] >> 17) & 1; /* CPUID.1:ECX.PCID */
+}
+
+bool cpu_has_invpcid(void)
+{
+    u32 r[4];
+
+    __asm__ volatile("cpuid"
+                     : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3])
+                     : "a"(0), "c"(0));
+    if (r[0] < 7) return false; /* leaf 7 not implemented */
+    __asm__ volatile("cpuid"
+                     : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3])
+                     : "a"(7), "c"(0));
+    return (r[1] >> 10) & 1; /* CPUID.(EAX=7,ECX=0):EBX[10] */
+}
+
+extern bool nopcid; /* main.c: "nopcid" on the cmdline forces the legacy path */
+extern bool g_pti_on; /* vmm.c: P2 KPTI master switch */
 
 extern void entry_SYSCALL_64(void);
 
@@ -372,6 +419,15 @@ void cpu_protect_init(void)
     if (cpu_has_smap()) {
         cr4 |= CR4_SMAP;
         g_smap = true;
+    }
+    /* PCID (P1): tag CR3 with mm->pcid so a switch keeps the other address
+     * spaces warm in the TLB.  Plain CR4 write: with PCIDE still 0, CR3[63]
+     * is a reserved bit (KVM #GPs the dance), and enabling PCIDE itself has
+     * no CR3 precondition.  bit 63 on later loads (NOCRIT) stays 0 -- it is
+     * a per-load bit, not a mode. */
+    if (cpu_has_pcid() && cpu_has_invpcid() && !nopcid) {
+        cr4 |= CR4_PCIDE;
+        g_pcid_on = true;
     }
     __asm__ volatile("mov %0,%%cr4" ::"r"(cr4) : "memory");
 
@@ -436,13 +492,17 @@ void cpu_init(void)
     __asm__ volatile("mov %0,%%cr4" ::"r"(cr4));
 
     cpu_protect_init();
+    /* P2: cpu_init's gdt_init() above memset the TSS after pti_init pinned
+     * rsp0 on the trampoline stack -- re-pin it (no-op unless PTI is on). */
+    pti_cpu_init(0);
     {
         u64 c0, c4;
         __asm__ volatile("mov %%cr0,%0" : "=r"(c0));
         __asm__ volatile("mov %%cr4,%0" : "=r"(c4));
-        kprintf("[cpu] CR0.WP=%d CR4.SMEP=%d CR4.SMAP=%d (SMEP/SMAP cpuid=%d/%d)\n",
+        kprintf("[cpu] CR0.WP=%d CR4.SMEP=%d CR4.SMAP=%d PCIDE=%d (SMEP/SMAP cpuid=%d/%d pcid=%d invpcid=%d)\n",
                 (int)((c0 & CR0_WP) != 0), (int)((c4 & CR4_SMEP) != 0),
-                (int)((c4 & CR4_SMAP) != 0), (int)cpu_has_smep(),
-                (int)cpu_has_smap());
+                (int)((c4 & CR4_SMAP) != 0), (int)((c4 & CR4_PCIDE) != 0),
+                (int)cpu_has_smep(), (int)cpu_has_smap(),
+                (int)cpu_has_pcid(), (int)cpu_has_invpcid());
     }
 }

@@ -38,6 +38,15 @@ struct cpu_info {
                           * and every GPR is already spoken for by the
                           * frame).  Same idea as Linux's TSS.sp2. */
 
+    /* P2 KPTI: CR3 values the entry stubs swap behind the CPU's back.
+     * pti_kcr3 = 0 means PTI is off for the current task (kernel-only
+     * thread, or pti=off): entry/exit skip the switch entirely.  Offsets
+     * are baked into entry64.S -- keep the static asserts in sync. */
+    u64 pti_kcr3;        /* kernel CR3 (tagged) to load on ring3->ring0 entry */
+    u64 pti_ucr3;        /* user CR3 (tagged) to load before iretq/sysret */
+    u64 cur_kstack_top;  /* current task's kernel stack top; entry copies the
+                          * trampoline-stack frame to cur_kstack_top-176 */
+
     u32 id;       /* logical CPU id */
     u32 apic_id;  /* APIC ID */
     bool started; /* true once AP is online */
@@ -62,6 +71,16 @@ struct cpu_info {
 
     volatile u32 tlb_req;
     volatile u32 tlb_ack;
+
+    /* P1 pending payload for kernel-range / pcid IPIs.  Exactly one sender
+     * may publish at a time (tlb_send_lock held across send+wait), so a
+     * single slot is enough.  ktlb_pcid != 0 -> INVPCID type1 for that tag;
+     * ktlb_lo != ktlb_hi -> invlpg for [lo, hi). */
+    volatile u64 ktlb_lo;
+    volatile u64 ktlb_hi;
+    volatile u16 ktlb_pcid;
+    volatile u32 ktlb_req;
+    volatile u32 ktlb_ack;
 
     struct task *switch_prev;
 

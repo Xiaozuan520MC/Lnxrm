@@ -295,12 +295,14 @@ static void pf_tables_dump(u64 cr2, u64 err, const struct pf_hint *h)
 
     u64 cr3 = 0;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-    struct task *owner = (cr3 != current->mm->pml4) ? task_find_by_pml4(cr3) : NULL;
+    u64 cr3_root = cr3 & ~0xfffULL; /* low 12 bits are the PCID tag */
+    struct task *owner =
+        (cr3_root != current->mm->pml4) ? task_find_by_pml4(cr3_root) : NULL;
 
     kprintf_unlocked("[pf c%u p%u] err=%#lx cr2=%#lx cr3=%#lx mm=%#lx match=%d\n",
                      cpu, pid, err, (unsigned long)cr2, (unsigned long)cr3,
                      (unsigned long)current->mm->pml4,
-                     (int)(cr3 == current->mm->pml4));
+                     (int)(cr3_root == current->mm->pml4));
 
     struct pf_walk sn = pf_walk(current->mm->pml4, cr2);
     kprintf_unlocked("[pf c%u p%u] again %#lx %#lx %#lx %#lx\n", cpu, pid,
@@ -321,8 +323,8 @@ static void pf_tables_dump(u64 cr2, u64 err, const struct pf_hint *h)
     else
         kprintf_unlocked("[pf c%u p%u] vma none\n", cpu, pid);
 
-    if (current && current->mm && cr3 != current->mm->pml4) {
-        struct pf_walk csn = pf_walk(cr3, cr2);
+    if (current && current->mm && cr3_root != current->mm->pml4) {
+        struct pf_walk csn = pf_walk(cr3_root, cr2);
         pf_walk_print(&csn, "cr3 ", cpu, pid);
         if (owner)
             kprintf_unlocked("[pf c%u p%u] cr3 owner pid=%u name=%s state=%d\n", cpu,
@@ -444,13 +446,28 @@ static void irq_path(struct intr_frame *f)
 }
 
 /* A fixer that says "fixed" but leaves the page broken loops forever with no
- * output at all: count repeats at one address and let the fault kill the task. */
+ * output at all: count repeats at one address and let the fault kill the task.
+ * The repeat only counts as stuck when the page table entry did NOT change --
+ * a fork's COW cycle breaks the same page into a fresh frame every run, and
+ * that frame swap is progress, not a loop. */
 struct pf_loop {
     u64 cr2;
+    u64 pte; /* leaf PTE after the last successful fix */
     u32 pid;
     u32 n;
 };
 static struct pf_loop pf_loops[MAX_CPUS];
+
+static u64 pf_leaf_now(u64 cr2)
+{
+    if (!current || !current->mm) return 0;
+    extern u64 vmm_user_pte_raw(u64 root, u64 va);
+    u64 fl;
+    spin_lock_irqsave(&current->mm->pt_lock, &fl);
+    u64 pte = vmm_user_pte_raw(current->mm->pml4, cr2 & ~0xfffULL);
+    spin_unlock_irqrestore(&current->mm->pt_lock, fl);
+    return pte;
+}
 
 static bool pf_loop_fixed(struct intr_frame *f, u64 cr2)
 {
@@ -464,6 +481,12 @@ static bool pf_loop_fixed(struct intr_frame *f, u64 cr2)
         return false;
     }
     if (lp->cr2 == cr2 && lp->pid == pid) {
+        u64 pte = pf_leaf_now(cr2);
+        if (pte != lp->pte) { /* frame swapped: the page made progress */
+            lp->pte = pte;
+            lp->n = 1;
+            return true;
+        }
         if (++lp->n < 64) return true;
         lp->n = 0;
         kprintf("[pf] loop pid=%u cr2=%#lx err=%#lx: fixer says fixed, page "
@@ -472,8 +495,39 @@ static bool pf_loop_fixed(struct intr_frame *f, u64 cr2)
     }
     lp->cr2 = cr2;
     lp->pid = pid;
+    lp->pte = pf_leaf_now(cr2);
     lp->n = 1;
     return true;
+}
+
+/* Kernel-mode #PF on a user page is fixed by page_cow_break below.  A
+ * concurrent fork's dup_user_aspace legally re-protects the page (under
+ * mm->pt_lock) between the break and any later check, so the break alone
+ * decides success; only a leaf PTE that stays identical across 64 breaks
+ * is a real stuck loop. */
+static bool pf_kernel_stuck(u64 cr2, u32 pid)
+{
+    struct cpu_info *ci = this_cpu_data();
+    struct pf_loop *lp = &pf_loops[(ci && ci->id < MAX_CPUS) ? ci->id : 0];
+
+    if (lp->cr2 == cr2 && lp->pid == pid) {
+        u64 pte = pf_leaf_now(cr2);
+        if (pte != lp->pte) { /* fresh frame: progress */
+            lp->pte = pte;
+            lp->n = 1;
+            return false;
+        }
+        if (++lp->n < 64) return false;
+        lp->n = 0;
+        kprintf("[pf] kernel loop pid=%u cr2=%#lx: cow break keeps reverting\n",
+                pid, (unsigned long)cr2);
+        return true;
+    }
+    lp->cr2 = cr2;
+    lp->pid = pid;
+    lp->pte = pf_leaf_now(cr2);
+    lp->n = 1;
+    return false;
 }
 
 void isr_common(struct intr_frame *f)
@@ -498,8 +552,12 @@ void isr_common(struct intr_frame *f)
             if ((f->cs & 3) != 3 && (f->err & 3) == 3 && current &&
                 vmm_is_user_range(cr2, cr2 + 1)) {
                 u64 pg = cr2 & ~4095ULL;
+                /* A concurrent fork re-protects the page right after the
+                 * break (fork COW semantics); the retried store faults
+                 * again and breaks again.  Panic only when the leaf PTE
+                 * never changes across repeated breaks. */
                 if (page_cow_break(current, pg) &&
-                    vmm_writable_in(current->mm->pml4, pg))
+                    !pf_kernel_stuck(cr2, current->pid))
                     return;
             }
         }

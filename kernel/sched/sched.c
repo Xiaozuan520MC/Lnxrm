@@ -449,8 +449,10 @@ void sched_pull_one(void)
 
 bool sched_wake_task(struct task *t)
 {
-    if (!t || t->state != T_SLEEPING) return false;
-    t->state = T_RUNNABLE;
+    if (!t) return false;
+    /* CAS: atomic sleep check + state change, no lost-wake window */
+    if (__sync_val_compare_and_swap(&t->state, T_SLEEPING, T_RUNNABLE) != T_SLEEPING)
+        return false;
     runqueue_add(t);
     if (this_cpu_data()->idle && this_cpu_data()->_current == this_cpu_data()->idle)
         this_cpu_data()->need_resched = true;
@@ -508,10 +510,21 @@ out:
 static void switch_to(struct task *next)
 {
     struct task *prev = current;
+    extern bool g_pti_on;
+    extern bool g_pcid_on;
     next->state = T_RUNNING;
     next->quantum = 6;
     next->cpu_id = this_cpu_data()->id;
 
+    /* P2 KPTI: per-task CR3 pair + real kernel stack top.  cur_kstack_top
+     * is read by the entry stub on every ring3 interrupt/syscall, so it is
+     * updated unconditionally; kthreads (mm=&kernel_mm, no uroot) and
+     * pti=off keep both CR3 slots 0, which the stubs treat as "PTI off". */
+    this_cpu_data()->cur_kstack_top = (u64)next->kstack_top;
+    pti_refresh_current(next);
+    /* P2: unconditional -- under PTI tss_set_rsp0 pins TSS.rsp0 on the
+     * trampoline stack (and self-heals any gdt_fill_one memset in between;
+     * cpu_init's gdt_init() runs AFTER pti_init and zeroes rsp0). */
     tss_set_rsp0((u64)next->kstack_top);
     if (prev != next) {
         __atomic_fetch_add(&sched_ctxt, 1, __ATOMIC_RELAXED);
@@ -528,7 +541,15 @@ static void switch_to(struct task *next)
         if (next->mm)
             __atomic_fetch_or(&next->mm->active_cpus, 1ULL << ci->id,
                               __ATOMIC_ACQUIRE);
-        if (cr3_now != next->mm->pml4) vmm_switch_to(next->mm->pml4);
+        if (cr3_now != next->mm->pml4) {
+            extern void vmm_switch_to_pcid(u64 root, u16 pcid);
+            vmm_switch_to_pcid(next->mm->pml4, next->mm->pcid);
+            /* P2: the switch-in only flushes the kernel tag; a sleeping
+             * period may have left stale user-tag (pcid|0x800) entries on
+             * this cpu.  Drop them before ring 3 can run. */
+            if (g_pti_on && g_pcid_on && next->mm->uroot)
+                invpcid_single_context(((u64)next->mm->pcid & 0x3FF) | 0x800);
+        }
     }
 
     this_cpu_data()->_current = next;

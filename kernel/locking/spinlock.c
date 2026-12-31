@@ -19,6 +19,8 @@
 #include <sys/percpu.h>
 #include <console.h>
 
+extern void ktlb_process_pending(void);
+
 /* ---- spinlock: busy-wait mutual exclusion for SMP */
 void spin_lock_irqsave(spinlock_t *l, u64 *flags)
 {
@@ -34,6 +36,10 @@ void spin_lock_irqsave(spinlock_t *l, u64 *flags)
         }
         while (__sync_lock_test_and_set(&l->locked, 1)) {
             __asm__ volatile("pause");
+            /* IF=0 spinner: drain a pending kernel-tlb broadcast so a peer
+             * waiting for our ack inside a critical section cannot deadlock
+             * against this spin (fork-storm fix, see tlb.c). */
+            if (ci && (spins & 15) == 0) ktlb_process_pending();
             /* ~1-2 s of spinning: nobody will ever release this one */
             if (++spins == 40000000ULL && ci)
                 console_raw_printf("[lock] cpu%u stuck on %#lx depth=%u", ci->id,

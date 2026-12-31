@@ -56,12 +56,19 @@ void sys_exit(int code)
     struct task *init_t = find_task(1);
     if (!init_t || init_t == current || init_t->state == T_ZOMBIE) init_t = NULL;
     int i = 0;
-    for (struct task *t = task_iter(&i); t; t = task_iter(&i))
-        if (t != current && t->parent_pid == current->pid &&
-            t->parent_gen == current->generation) {
+    for (struct task *t = task_iter(&i); t; t = task_iter(&i)) {
+        if (t == current) continue;
+        /* kclone threads are born parentless and not waitable; their
+         * zombies would hold kstack + an mm reference forever.  When the
+         * group loses a member, hand every parentless sibling to init so
+         * its reaper frees them. */
+        bool orphan_thread = t->tgid == current->tgid && t->parent_pid == 0;
+        if (orphan_thread || (t->parent_pid == current->pid &&
+                              t->parent_gen == current->generation)) {
             t->parent_pid = init_t ? init_t->pid : 0;
             t->parent_gen = init_t ? init_t->generation : 0;
         }
+    }
 
     struct task *pp = task_parent(current);
     if (pp) send_signal(pp, SIGCHLD);
@@ -69,10 +76,9 @@ void sys_exit(int code)
     current->exit_code = code;
     current->state = T_ZOMBIE;
     runqueue_remove(current);
-    if (pp && pp->state == T_SLEEPING && pp->pid != 0) {
-        pp->state = T_RUNNABLE;
+    if (pp && pp->pid != 0 &&
+        __sync_bool_compare_and_swap(&pp->state, T_SLEEPING, T_RUNNABLE))
         runqueue_add(pp);
-    }
     schedule();
     for (;;) __asm__ volatile("hlt");
 }
@@ -106,11 +112,36 @@ int sys_waitpid(int wpid, int *ustatus, int opts)
                 return pid;
             }
         }
-        if (!have_kids) return LNXRM_ECHILD;
+        if (!have_kids) {
+            kprintf("[wait] echild pid=%u wpid=%d\n", current->pid, wpid);
+            return LNXRM_ECHILD;
+        }
         if (opts & 1) return 0;
+        /* Sleep, then re-scan once more before parking.  A child that
+         * exits between the scan above and the state change below checks
+         * our state while it still reads T_RUNNING, so its wake is skipped;
+         * without the re-scan that zombie would never be reaped. */
         current->state = T_SLEEPING;
         current->sleep_until = ~0ULL;
         runqueue_remove(current);
+        int i2 = 0;
+        bool reaped = false;
+        for (struct task *t = task_iter(&i2); t; t = task_iter(&i2)) {
+            if (t == current || t->parent_pid != current->pid ||
+                t->parent_gen != current->generation) continue;
+            if (wpid > 0 && t->pid != (u32)wpid) continue;
+            /* locked read: forces cross-CPU store-buffer drain, a zombie
+             * stored just before parking must not be missed here */
+            if (__sync_val_compare_and_swap(&t->state, T_UNUSED, T_UNUSED) == T_ZOMBIE) {
+                reaped = true;
+                break;
+            }
+        }
+        if (reaped) {
+            /* a zombie appeared inside the sleep window: take it back */
+            current->state = T_RUNNABLE;
+            runqueue_add(current);
+        }
         schedule();
     }
 }

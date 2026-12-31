@@ -23,11 +23,34 @@
 #include <sys/sched.h> /* current: dup_user_aspace's live-parent check */
 
 #define PD_M   0x52000UL /* identity 0..1 GiB, 2 MiB pages (entry64.S PDPT_M[0]) */
+#define PD_M2  0x57000UL /* identity 1..2 GiB, 2 MiB pages (entry64.S PDPT_M[1]) */
 #define PD_HI  0x54000UL /* keep in sync with entry64.S */
 #define PD_HI2 0x58000UL /* high-half alias of 1..2 GiB (entry64.S PDPT_HI[511]) */
 #define ACPI_SCRATCH_PD 108 /* ACPI_SCRATCH_VA in sys/acpi.h — keep in sync */
 
 #define USER_SLOT  255
+
+/* P2 KPTI: user page tables carry only the user subtree plus a tiny
+ * trampoline window, so kernel memory is unreachable from ring 3 even
+ * through stale TLB entries.  g_pti_on defaults on; "nopti"/"pti=off"
+ * (main.c) forces the legacy single-CR3 path. */
+bool g_pti_on = true;
+static u64 tramp_pdpt_phys, tramp_pd_phys;
+
+/* cpu.c private arrays the CPU reads through the LIVE page tables on every
+ * ring3<->ring0 door (IDT gate fetch, GDT descriptor fetch, TSS rsp0/ist
+ * fetch), so they must be mapped in the user CR3 too.  Exported as
+ * address/size pairs to keep the struct types private to cpu.c. */
+extern char *const idt_va;
+extern const u64 idt_bytes;
+extern char *const gdt_tab_va;
+extern const u64 gdt_tab_bytes;
+extern char *const df_istack_va;
+extern const u64 df_istack_bytes;
+
+extern u8 entry_tramp[MAX_CPUS][4096]; /* smp_percpu.c: per-cpu trampoline stack */
+extern u8 __pti_text_start[], __pti_text_end[]; /* kernel.ld */
+extern u8 __boot_stack_top[];
 
 static u64 pml4_phys = 0x50000UL;
 static u64 heap_phys, heap_size;
@@ -57,7 +80,9 @@ static void flush_current_as(u64 root, u64 va)
 {
     u64 cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-    if (cr3 != root) return;
+    /* P1: with PCID the live CR3 carries the pcid in bits [11:0]; compare
+     * only the root, or every flush after a tagged switch is skipped. */
+    if ((cr3 & ~0xFFFULL) != root) return;
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
 }
 
@@ -88,6 +113,13 @@ int vmm_map_user(u64 root, u64 va, u64 pa, bool writable, bool user, bool exec)
     u64 pt_pa = ensure_table(pd, i2, PG_U);
     if (!pt_pa) return LNXRM_ENOMEM;
     u64 *pt = ptable_ptr(pt_pa);
+
+    /* P2: this call may create the mm's user subtree anchor (pml4[255]) --
+     * mirror it into the user CR3 or ring 3 would fault on the new pages. */
+    if (g_pti_on && i4 == USER_SLOT) {
+        struct mm_struct *m = current ? current->mm : NULL;
+        if (m && m->pml4 == root) vmm_uroot_sync(m);
+    }
 
     /* the walk may reuse tables someone built for another page: a protection
      * fault (U=0 / NX=1 on an upper level) must not survive this call */
@@ -256,12 +288,226 @@ void vmm_reclaim_empty_tables(u64 root, u64 va)
         if (p3[i] & PG_P) return;
     pmm_free(p4[i4] & ~0xfff);
     p4[i4] = 0;
+    /* P2: the user CR3's subtree anchor must follow the kernel root's */
+    if (g_pti_on) {
+        struct mm_struct *m = current ? current->mm : NULL;
+        if (m && m->pml4 == root) vmm_uroot_sync(m);
+    }
 
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
 }
 
 void vmm_switch_to(u64 root)
 { __asm__ volatile("mov %0, %%cr3" ::"r"(root) : "memory"); }
+
+/* P1: same switch, tagged.  CR3[11:0] = pcid keeps the other address
+ * spaces' translations alive across the switch; bit63 (NOCRIT) stays 0 so
+ * this PCID's non-global entries are invalidated as before. */
+void vmm_switch_to_pcid(u64 root, u16 pcid)
+{
+    /* P2: kernel side keeps the plain tag (1..0x3FF); the user half of the
+     * number space (bit11 set) belongs to PTI's user CR3. */
+    u64 v = root | (pcid & 0x3FFu);
+    __asm__ volatile("mov %0, %%cr3" ::"r"(v) : "memory");
+}
+
+/* INVPCID.type=1: drop every translation tagged with `pcid` on THIS cpu
+ * (non-global only).  Requires INVPCID; only called when PCID is live.
+ * Hand-assembled (66 0F 38 82 /r): rax=type 1, (%rsi)=descriptor {pcid,0}. */
+void invpcid_single_context(u64 pcid)
+{
+    u64 d[2] = { pcid & 0xFFFULL, 0 };
+    __asm__ volatile("mov $1, %%rax\n\t"
+                     ".byte 0x66, 0x0f, 0x38, 0x82, 0x06"
+                     :: "S"(d) : "rax", "memory");
+}
+
+/* P2: INVPCID.type=2 -- drop every non-global translation on this cpu no
+ * matter which PCID tagged it.  PTI's user-CR3 tags make CR3-reload flushes
+ * insufficient (they only clear the live tag). */
+void invpcid_all_non_global(void)
+{
+    u64 d[2] = { 0, 0 };
+    __asm__ volatile("mov $2, %%rax\n\t"
+                     ".byte 0x66, 0x0f, 0x38, 0x82, 0x06"
+                     :: "S"(d) : "rax", "memory");
+}
+
+/* ---- P1 pcid allocator: sequential 1..0x3FF, bit11 (the P2 user-tag bit)
+ * never set.  Kernel side uses the plain tag; PTI uses tag|0x800 for the
+ * user CR3, so an mm owns two adjacent TLB namespaces under one pcid.
+ * Freed pcids go back to the free list only after every cpu has executed
+ * INVPCID.type1 for them (see mm_put -> tlb_flush_pcid_all_cpus). */
+#define PCID_MAX 0x3FFu
+static u16 pcid_next = 1;
+static u16 pcid_free_stack[PCID_MAX];
+static u32 pcid_free_n;
+static spinlock_t pcid_lock = SPINLOCK_INIT;
+
+u16 pcid_alloc(void)
+{
+    u64 fl;
+    spin_lock_irqsave(&pcid_lock, &fl);
+    u16 p;
+    if (pcid_free_n) {
+        p = pcid_free_stack[--pcid_free_n];
+    } else if (pcid_next <= PCID_MAX) {
+        p = pcid_next++;
+    } else {
+        spin_unlock_irqrestore(&pcid_lock, fl);
+        return 0; /* exhausted: caller falls back to PCID 0 (legacy flush) */
+    }
+    spin_unlock_irqrestore(&pcid_lock, fl);
+    return p;
+}
+
+void pcid_free(u16 p)
+{
+    if (!p) return;
+    u64 fl;
+    spin_lock_irqsave(&pcid_lock, &fl);
+    if (pcid_free_n < PCID_MAX) pcid_free_stack[pcid_free_n++] = p;
+    spin_unlock_irqrestore(&pcid_lock, fl);
+}
+
+/* ---- P2 KPTI trampoline ----
+ *
+ * On every ring3<->ring0 door the CPU itself walks the LIVE page tables to
+ * fetch the IDT gate, the GDT descriptors and the TSS (rsp0/ist) -- and on
+ * entry it must be able to execute the stub and touch the trampoline stack
+ * BEFORE the kernel CR3 is loaded.  So the user CR3 maps: IDT, GDT/TSS,
+ * per-cpu data, DF stack, trampoline stacks and the entry stubs -- all
+ * supervisor-only (U=0), nothing else of the kernel. */
+
+static void pti_map_range(u64 lo, u64 hi, bool nx)
+{
+    lo &= ~0xfffULL;
+    hi = ALIGN_UP(hi, PAGE_SIZE);
+    volatile u64 *pd = ptable_ptr(tramp_pd_phys);
+
+    for (u64 va = lo; va < hi; va += PAGE_SIZE) {
+        u64 i2 = (va >> 21) & 511;
+        if (!(pd[i2] & PG_P)) {
+            u64 pt = pmm_alloc();
+            if (!pt) panic("pti: no frame for trampoline PT");
+            memset(ptable_ptr(pt), 0, PAGE_SIZE);
+            pd[i2] = pt | PG_P | PG_W;
+        }
+        u64 pa = vmm_translate_in(master_pml4_phys(), va);
+        if (!pa) panic("pti: no kernel mapping for va %#lx", va);
+        /* U=0: ring 3 faults on any explicit access; only the CPU's
+         * implicit CPL0 fetches and the entry stubs ever touch these. */
+        ptable_ptr(pd[i2] & ~0xfffULL)[(va >> 12) & 511] =
+            pa | PG_P | PG_W | (nx ? PG_NX : 0);
+    }
+}
+
+/* PG_G survives CR3 writes (and INVPCID type2), so a global kernel entry
+ * could be served under the user CR3/PCID.  Clear G from every kernel
+ * mapping once; later splits inherit the cleared dflags.  Runs before any
+ * AP exists, so only the BSP's TLB could hold G entries and PGE is off
+ * (the bit was inert anyway) -- no TLB dance needed. */
+static void pti_sweep_global(void)
+{
+    static const u64 dirs[] = { PD_M, PD_M2, PD_HI, PD_HI2 };
+    for (u32 d = 0; d < 4; d++) {
+        u64 *pd = ptable_ptr(dirs[d]);
+        for (int i = 0; i < 512; i++) {
+            if (!(pd[i] & PG_P)) continue;
+            if (pd[i] & PG_PS) {
+                pd[i] &= ~PG_G;
+                continue;
+            }
+            u64 *pt = ptable_ptr(pd[i] & ~0xfffULL);
+            for (int j = 0; j < 512; j++)
+                if (pt[j] & PG_P) pt[j] &= ~PG_G;
+        }
+    }
+}
+
+/* Per-cpu TSS/entry-stack fixup: TSS.rsp0 parks on the trampoline stack for
+ * the life of the cpu (the per-task stack moves to cur_kstack_top). */
+void pti_cpu_init(u32 cpu)
+{
+    if (!g_pti_on || cpu >= MAX_CPUS) return;
+    tss_set_rsp0(0); /* PTI on: tss_set_rsp0 ignores the arg, see cpu.c */
+}
+
+void pti_init(void)
+{
+    if (!g_pti_on) {
+        kprintf("[pti] off (cmdline)\n");
+        return;
+    }
+    tramp_pdpt_phys = pmm_alloc();
+    tramp_pd_phys = pmm_alloc();
+    if (!tramp_pdpt_phys || !tramp_pd_phys)
+        panic("pti: no frames for trampoline tables");
+    memset(ptable_ptr(tramp_pdpt_phys), 0, PAGE_SIZE);
+    memset(ptable_ptr(tramp_pd_phys), 0, PAGE_SIZE);
+    /* trampoline VAs live in PDPT_HI slot 510: 0xffffffff8xxxxxxx */
+    ptable_ptr(tramp_pdpt_phys)[510] = tramp_pd_phys | PG_P | PG_W;
+
+    pti_map_range((u64)idt_va, (u64)idt_va + idt_bytes, true);
+    pti_map_range((u64)gdt_tab_va, (u64)gdt_tab_va + gdt_tab_bytes, true);
+    pti_map_range((u64)df_istack_va, (u64)df_istack_va + df_istack_bytes, true);
+    pti_map_range((u64)cpu_table, (u64)cpu_table + MAX_CPUS * CPU_DATA_SIZE,
+                  true);
+    pti_map_range((u64)entry_tramp,
+                  (u64)entry_tramp + MAX_CPUS * sizeof(entry_tramp[0]), true);
+    pti_map_range((u64)__pti_text_start, (u64)__pti_text_end, false);
+
+    pti_sweep_global();
+
+    /* BSP preset: interrupts before the first switch_to are ring0-only
+     * (the entry macro tests cs&3), but keep the slots sane; the APs stay
+     * 0 -- ring 3 is unreachable on them before a switch_to fills these. */
+    pti_cpu_init(0);
+    cpu_table[0].pti_kcr3 = master_pml4_phys(); /* untagged: PCID not up yet */
+    cpu_table[0].cur_kstack_top = (u64)__boot_stack_top;
+
+    kprintf("[pti] on: tramp pdpt=%#lx pd=%#lx, kernel PG_G swept\n",
+            tramp_pdpt_phys, tramp_pd_phys);
+}
+
+u64 vmm_new_uroot(u64 root)
+{
+    if (!g_pti_on) return 0;
+    u64 u = pmm_alloc();
+    if (!u) return 0;
+    memset(ptable_ptr(u), 0, PAGE_SIZE);
+    /* [255] mirrors the kernel root's user subtree (kept in step by
+     * vmm_uroot_sync); [511] is the shared global trampoline PDPT. */
+    ptable_ptr(u)[USER_SLOT] = ptable_ptr(root)[USER_SLOT];
+    ptable_ptr(u)[511] = tramp_pdpt_phys | PG_P | PG_W;
+    return u;
+}
+
+void vmm_uroot_sync(struct mm_struct *mm)
+{
+    if (!g_pti_on || !mm || !mm->uroot || !mm->pml4) return;
+    ptable_ptr(mm->uroot)[USER_SLOT] = ptable_ptr(mm->pml4)[USER_SLOT];
+}
+
+/* P2: (re)fill THIS cpu's PTI CR3 slots for task t.  Called from switch_to
+ * and from exec_commit -- exec rebuilds the address space in place, so the
+ * slots would otherwise keep naming the just-freed roots. */
+void pti_refresh_current(struct task *t)
+{
+    struct cpu_info *ci = this_cpu_data();
+    extern bool g_pcid_on;
+    if (!ci) return;
+    if (g_pti_on && t && t->mm && t->mm->uroot) {
+        u64 nocrit = g_pcid_on ? (1ULL << 63) : 0;
+        ci->pti_kcr3 = t->mm->pml4 | (g_pcid_on ? t->mm->pcid : 0) | nocrit;
+        ci->pti_ucr3 = t->mm->uroot |
+                       (g_pcid_on ? ((t->mm->pcid & 0x3FF) | 0x800) : 0) | nocrit;
+        vmm_uroot_sync(t->mm);
+    } else {
+        ci->pti_kcr3 = 0;
+        ci->pti_ucr3 = 0;
+    }
+}
 
 u64 vmm_new_user_aspace(void)
 {
@@ -313,6 +559,13 @@ void vmm_destroy_user_aspace(struct mm_struct *mm, u64 root)
         pmm_free(pml4[i4] & ~0xfff);
     }
     pmm_free(root);
+    /* P2: the user-only root dies with the kernel root it mirrors.  Callers
+     * tearing down a root that is NOT mm->pml4 (exec rebuild) manage the
+     * uroot themselves. */
+    if (root == mm->pml4 && mm->uroot) {
+        pmm_free(mm->uroot);
+        mm->uroot = 0;
+    }
     spin_unlock_irqrestore(&mm->pt_lock, fl);
 }
 
@@ -420,11 +673,14 @@ void vmm_init(void)
             if (fb_hi && pa < fb_hi && pa + 0x200000UL > fb_lo)
                 continue; /* LFB page range */
         }
-        pd[idx] = pa | PG_P | PG_W | PG_PS | PG_NX;
+        /* P1: PG_G -- the direct RAM alias is permanent (VA->PA never
+         * changes), so its translations must survive every CR3 write. */
+        pd[idx] = pa | PG_P | PG_W | PG_PS | PG_NX | PG_G;
     }
 
     for (int i = 0; i < 16; i++)
-        pdhi[256 + i] = (heap_phys + i * 0x200000UL) | PG_P | PG_W | PG_PS | PG_NX;
+        pdhi[256 + i] =
+            (heap_phys + i * 0x200000UL) | PG_P | PG_W | PG_PS | PG_NX | PG_G;
 
     load_cr3(pml4_phys);
     kprintf("[vmm] CR3=0x%lx, RAM aliased up to 0x%lx\n", pml4_phys, hi);
@@ -459,12 +715,21 @@ void vmm_map_kernel_page(u64 va, u64 pa, u64 flags)
         for (int i = 0; i < 512; i++)
             newpt[i] = (base + (u64)i * PAGE_SIZE) | pte_flags;
         pdhi[pd_idx] = pt_pa | (dflags & ~PG_PS);
+        /* P1: a 2 MiB -> 4 KiB split changes translations for the whole
+         * slot (peers may hold the large-page entry cached, G bit or not). */
+        tlb_shootdown_kernel(va & ~0x1fffffUL, 0x200000UL);
         __asm__ volatile("invlpg (%0)" ::"r"((va) & ~0x1fffffUL) : "memory");
     }
     u64 *pt = ptable_ptr(pdhi[pd_idx] & ~0xfffUL);
     u64 pt_idx = (va >> 12) & 511;
+    u64 old = pt[pt_idx];
     pt[pt_idx] = (pa & ~0xfffUL) | PG_P | PG_W | flags;
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+    /* P1: overwriting a live kernel VA (ACPI scratch reuse, kstack slots)
+     * leaves peers with the old translation cached -- broadcast after the
+     * new PTE is in place.  A fresh mapping needs no broadcast. */
+    if ((old & PG_P) && (old & PTE_PA_MASK) != (pa & ~0xfffUL))
+        tlb_shootdown_kernel(va, PAGE_SIZE);
 }
 
 u64 vmm_unmap_kernel_page(u64 va)
@@ -478,6 +743,10 @@ u64 vmm_unmap_kernel_page(u64 va)
     u64 pa = pt[pt_idx] & PTE_PA_MASK;
     pt[pt_idx] = 0;
     __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
+    /* P1: peers may hold this translation cached (kstack slot reuse maps
+     * the same VA to a new frame); drop it everywhere before returning --
+     * the caller frees the frame right after. */
+    tlb_shootdown_kernel(va, PAGE_SIZE);
     return pa;
 }
 

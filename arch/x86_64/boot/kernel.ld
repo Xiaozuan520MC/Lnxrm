@@ -43,6 +43,16 @@ SECTIONS
          * lives here too and scripts/bzimage.py patch-setup needs BOTH
          * symbols to compute the setup.bin long-mode jump target. */
         KEEP(*entry64.o(.text.prologue))
+        /* P2 KPTI: the entry stubs (.text.isr) and first-entry glue
+         * (.text.glue) must live inside a page-aligned window that pti_init
+         * maps into the user CR3 -- left here explicitly, BEFORE the .text.*
+         * glob would swallow them. */
+        . = ALIGN(4096);
+        __pti_text_start = .;
+        KEEP(*entry64.o(.text.isr))
+        KEEP(*entry64.o(.text.glue))
+        . = ALIGN(4096);
+        __pti_text_end = .;
         *(.text .text.*)
 
         /* W^X (GAP 3.4): vmm.c needs to know where the executable part of

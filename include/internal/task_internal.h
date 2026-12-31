@@ -38,6 +38,12 @@ struct exec_args {
     int envc;
 };
 
+struct exec_seg {
+    u64 va;    /* page-aligned segment start, load bias applied */
+    u64 memsz; /* page-aligned span */
+    u32 prot;  /* LNXRM_PROT_* */
+};
+
 struct exec_images {
     u64 entry;           /* AT_ENTRY: the program's entry, bias applied */
     u64 start;           /* where ring 3 begins: the interpreter's entry,
@@ -47,6 +53,8 @@ struct exec_images {
     u64 ibias;           /* interpreter load bias, 0 when there is none */
     struct elf_phdrs ph; /* the program's header table, in LINK addresses */
     struct vfs_attr attr; /* the PROGRAM's identity: mode carries set-id */
+    struct exec_seg segs[12]; /* every PT_LOAD of program + interpreter */
+    u32 nsegs;
 };
 
 /* Auxiliary vector entries execve publishes after envp. */

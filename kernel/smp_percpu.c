@@ -32,6 +32,19 @@ LNXRM_STATIC_ASSERT(offsetof(struct cpu_info, entry_stack_top) == 0,
                     "entry64.S CPU_OFF_ENTRY_STACK_TOP must stay 0");
 LNXRM_STATIC_ASSERT(offsetof(struct cpu_info, entry_scratch) == 8,
                     "entry64.S CPU_OFF_ENTRY_SCRATCH must stay 8");
+LNXRM_STATIC_ASSERT(offsetof(struct cpu_info, pti_kcr3) == 16,
+                    "entry64.S CPU_OFF_PTI_KCR3 must stay 16");
+LNXRM_STATIC_ASSERT(offsetof(struct cpu_info, pti_ucr3) == 24,
+                    "entry64.S CPU_OFF_PTI_UCR3 must stay 24");
+LNXRM_STATIC_ASSERT(offsetof(struct cpu_info, cur_kstack_top) == 32,
+                    "entry64.S CPU_OFF_CUR_KSTACK_TOP must stay 32");
+
+/* P2 KPTI: per-cpu trampoline stack.  With PTI on, TSS.rsp0 points here so
+ * a ring3 interrupt/syscall builds its frame on a page that is mapped in
+ * BOTH the kernel CR3 and the user CR3; entry64.S then copies the frame to
+ * the task's real kernel stack.  One page per cpu, page-aligned so the
+ * pti_init mapping can treat it as a plain range. */
+u8 entry_tramp[MAX_CPUS][4096] __attribute__((aligned(4096)));
 
 struct cpu_info cpu_table[MAX_CPUS] __attribute__((aligned(CPU_DATA_SIZE)));
 
@@ -277,6 +290,13 @@ void ap_main(u32 ap_id)
     __asm__ volatile("mov %0,%%cr4" ::"r"(cr4));
 
     cpu_protect_init();
+
+    /* P2 KPTI: fix TSS.rsp0/entry_stack_top on the trampoline stack before
+     * ring 3 can ever be reached on this cpu.  No-op when PTI is off. */
+    {
+        extern void pti_cpu_init(u32 cpu);
+        pti_cpu_init(ap_id);
+    }
 
     c->runq_head.pid = 0;
     c->runq_head.state = T_UNUSED;

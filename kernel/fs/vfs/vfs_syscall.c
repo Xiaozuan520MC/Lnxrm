@@ -509,13 +509,20 @@ long sys_read(int fd, void *ubuf, size_t n)
 long sys_write(int fd, const void *ubuf, size_t n)
 {
     struct file *f = fd_get(fd);
-    if (!f) return LNXRM_EBADF;
+    if (!f) {
+        if (fd == 1)
+            kprintf("[wr] fd=1 badf pid=%u\n", current ? current->pid : 0);
+        return LNXRM_EBADF;
+    }
     if (!f->ops->write) return LNXRM_EBADF;
     if (!n) return 0;
     char kbuf[4096];
     if (n > sizeof(kbuf)) n = sizeof(kbuf);
     if (copy_from_user(kbuf, ubuf, n) < 0) return LNXRM_EFAULT;
-    return f->ops->write(f, kbuf, n);
+    long r = f->ops->write(f, kbuf, n);
+    if (fd == 1 && r < 0)
+        kprintf("[wr] fd=1 ret=%ld pid=%u\n", r, current ? current->pid : 0);
+    return r;
 }
 
 long sys_ioctl(int fd, u64 req, u64 arg)

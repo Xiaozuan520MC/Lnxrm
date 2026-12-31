@@ -203,15 +203,26 @@ out:
 /* ---- fixer: copy-on-write */
 bool page_cow_break(struct task *t, u64 page)
 {
-    if (!t) return false;
+    if (!t || !t->mm) return false;
     u64 lockf;
     spin_lock_irqsave(&t->mm->pt_lock, &lockf);
-    u64 pte = vmm_user_pte(t->mm->pml4, page);
+    u64 pte = vmm_user_pte_raw(t->mm->pml4, page);
     if (!(pte & PG_P)) {
+        bool entry = swap_pte_is_entry(pte);
         spin_unlock_irqrestore(&t->mm->pt_lock, lockf);
-        return false;
+        /* kswapd can store a swap entry between the fault and this lock;
+         * bring the page back instead of failing the fix. */
+        if (!entry) return false;
+        int r = swap_in_page(t, page, true);
+        if (r < 0) r = swap_in_page(t, page, true); /* oom kill freed frames */
+        return r > 0;
     }
-    if (!(pte & PG_COW)) { /* not COW: nothing to resolve here */
+    if (!(pte & PG_COW)) {
+        /* Already writable: the fault hit a stale TLB entry (possible under
+         * PCID).  Drain it locally so the retried store succeeds. */
+        vmm_user_pte_write(t->mm->pml4, page, pte);
+        extern void vmm_switch_to_pcid(u64 root, u16 pcid);
+        vmm_switch_to_pcid(t->mm->pml4, t->mm->pcid);
         spin_unlock_irqrestore(&t->mm->pt_lock, lockf);
         return true;
     }
@@ -219,6 +230,8 @@ bool page_cow_break(struct task *t, u64 page)
     u64 npa = pmm_alloc();
     if (!npa && mm_reclaim()) npa = pmm_alloc();
     if (!npa) {
+        kprintf("[cow] break oom pid=%u page=%#lx pte=%#lx\n", t->pid,
+                (unsigned long)page, (unsigned long)pte);
         oom_kill_largest();
         spin_unlock_irqrestore(&t->mm->pt_lock, lockf);
         return false;
@@ -227,6 +240,8 @@ bool page_cow_break(struct task *t, u64 page)
     u64 fresh = (pte & ~PTE_PA_MASK) | (npa & PTE_PA_MASK); /* same flags, new frame */
     fresh = (fresh | PG_W) & ~PG_COW;                       /* ours to write now */
     if (vmm_user_pte_write(t->mm->pml4, page, fresh) < 0) {
+        kprintf("[cow] break pte-vanish pid=%u page=%#lx\n", t->pid,
+                (unsigned long)page);
         pmm_free(npa); /* PTE vanished under us: keep the old mapping as-is */
         spin_unlock_irqrestore(&t->mm->pt_lock, lockf);
         return false;
@@ -259,6 +274,11 @@ static bool cow_fault(struct intr_frame *f, u64 cr2)
     }
     if (pte & PG_W) {
         vmm_user_pte_write(t->mm->pml4, page, pte); /* rewrite == invlpg */
+        /* A stale TLB entry can also survive invlpg on some paths; a full
+         * CR3 reload of the SAME tagged space drains it reliably (P1 keeps
+         * the tag: only this pcid's non-global entries are dropped). */
+        extern void vmm_switch_to_pcid(u64 root, u16 pcid);
+        vmm_switch_to_pcid(t->mm->pml4, t->mm->pcid);
         spin_unlock_irqrestore(&t->mm->pt_lock, fl);
         return true;
     }

@@ -77,11 +77,18 @@ u64 rdtsc(void);
 #define CR4_SMAP       (1UL << 21) /* supervisor-mode access prevention:
                                     * CPL=0 cannot LOAD/STORE a user page
                                     * (U/S=1) unless EFLAGS.AC=1 via STAC */
+#define CR4_PCIDE      (1UL << 17) /* process-context identifiers: CR3[11:0]
+                                    * selects a tagged address space so a
+                                    * switch keeps the old PCID's TLB warm */
 
 bool cpu_has_smep(void);
 bool cpu_has_smap(void);
 /* CPUID.7.0:ECX.UMIP (bit 2) -- same reserved-bit trap as SMEP/SMAP. */
 bool cpu_has_umip(void);
+/* CPUID.1:ECX.[17]=PCID, [27]=INVPCID -- P1's tagged-CR3 pair. */
+bool cpu_has_pcid(void);
+bool cpu_has_invpcid(void);
+extern bool g_pcid_on; /* CR4.PCIDE live: CR3 writes carry mm->pcid */
 bool cpu_has_x2apic(void);
 void cpu_protect_init(void);
 

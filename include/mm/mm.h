@@ -26,6 +26,9 @@ struct mm_struct;
 void tlb_shootdown_mm(struct mm_struct *mm, u64 va, u64 len);
 /* Bounded wait: false = the peer has not acknowledged yet (IPI still live). */
 bool tlb_shootdown_mm_try(struct mm_struct *mm, u64 va, u64 len, u64 max_spins);
+/* P1: kernel-half VAs are shared by every address space -- broadcast the
+ * range to all started cpus and wait for every ack before returning. */
+void tlb_shootdown_kernel(u64 va, u64 len);
 
 
 #define PMM_WINDOW_TOP 0x80000000UL
@@ -129,7 +132,27 @@ int vmm_user_pte_write(u64 pml4, u64 va, u64 pte);
 u64 vmm_user_pte_raw(u64 pml4, u64 va); /* leaf value even when not present */
 int vmm_user_pte_store(u64 pml4, u64 va, u64 val);
 bool vmm_writable_in(u64 root, u64 va);
-void vmm_switch_to(u64 pml4);
+void vmm_switch_to(u64 root);
+/* P1 tagged switch: CR3[11:0] = pcid (requires CR4.PCIDE on every cpu). */
+void vmm_switch_to_pcid(u64 root, u16 pcid);
+/* P1: INVPCID.type=1 -- drop every non-global translation tagged with
+ * `pcid` on THIS cpu.  Requires CPUID.INVPCID; only called when PCID is on. */
+void invpcid_single_context(u64 pcid);
+u16 pcid_alloc(void); /* 1..0x7FF, bit11 (KTAG) reserved; 0 = exhausted */
+void pcid_free(u16 pcid); /* caller must have run tlb_flush_pcid_all_cpus */
+/* P2 KPTI: allocate the user-only CR3 root for `root` (mirrors its USER_SLOT
+ * subtree + the trampoline PDPT at [511]); 0 when PTI is off or OOM. */
+u64 vmm_new_uroot(u64 root);
+/* Re-sync uroot[255] with pml4[255] (the shared user subtree pointer moves
+ * on first map / full reclaim / exec rebuild). */
+void vmm_uroot_sync(struct mm_struct *mm);
+/* P2: (re)fill this cpu's PTI CR3 slots for task t (switch_to + exec). */
+void pti_refresh_current(struct task *t);
+/* P2: INVPCID.type=2 -- drop every non-global translation on THIS cpu,
+ * regardless of PCID tag (needed once user-tagged entries exist). */
+void invpcid_all_non_global(void);
+/* P2: per-cpu trampoline/TSS setup; no-op unless PTI is on. */
+void pti_cpu_init(u32 cpu);
 bool vmm_is_user_range(u64 lo, u64 hi);
 int dup_user_aspace(u64 src, u64 dst);
 u64 vmm_count_user_pages(u64 root);
@@ -141,6 +164,7 @@ u64 vmm_count_user_pages(u64 root);
 #define PG_PCD 0x010
 #define PG_D   0x040
 #define PG_PS  0x080
+#define PG_G   0x100 /* global: survives every CR3 write, dropped only by invlpg */
 #define PG_COW 0x200
 #define PG_DEV 0x400
 #define PG_PAT PG_PS
